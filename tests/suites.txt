@@ -1,0 +1,9 @@
+tests/test_auth.js
+tests/test_nip02.js
+tests/test_nip13.js
+tests/test_integration.js
+tests/test_hotreload_integration.js
+tests/test_ws.js
+tests/test_ws2.js
+tests/test_hotreload_ws.js
+tests/test_nip28.js
