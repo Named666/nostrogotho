@@ -23,10 +23,14 @@
 /* Maximum length for a single JSON string value */
 #define MAX_JSON_STRING_VALUE 65536
 
-/* Size of json_builder_t's internal buffer. Responses larger than this are
- * impossible to render, so events whose serialization would exceed it must
- * be rejected before they are stored or broadcast. */
-#define JSON_BUILDER_BUFFER_SIZE 65536
+/* Initial capacity of json_builder_t's heap-backed buffer. Small on
+ * purpose: the delivery path builds one builder per event, and a 64 KiB
+ * first allocation cost 64 KiB of fresh pages per event -- the dominant
+ * cost of serving a feed. The builder grows on demand (doubling), so any
+ * accepted event is still rendered in full: NIP-02 follow lists with
+ * thousands of entries (hundreds of KiB of tags) serialize without
+ * degrading to "tags":null. */
+#define JSON_BUILDER_BUFFER_SIZE 4096
 
 /* ============================================================================
  * JSON Value Types
@@ -117,10 +121,14 @@ bool json_array_get_number(const json_value_t *values, size_t count, size_t inde
  * Example: ["EVENT", "sub-123", {"id": "...", "pubkey": "...", ...}]
  * ============================================================================ */
 
-/* An in-progress JSON array being built */
+/* An in-progress JSON array being built. The buffer is heap-backed and
+ * grows as needed; it is owned by the builder -- json_builder_dup()
+ * consumes (frees) it after copying the result, json_builder_free()
+ * releases it when a build is abandoned. */
 typedef struct {
-    char buffer[65536];
-    size_t pos;
+    char *buffer;
+    size_t cap;   /* allocated bytes */
+    size_t pos;   /* used bytes */
 } json_builder_t;
 
 /* Start building a new JSON array
@@ -160,6 +168,18 @@ void json_builder_append_number(json_builder_t *builder, long long value);
  * Escapes: ", \, /, \b, \f, \n, \r, \t, and control characters
  */
 void json_builder_append_string(json_builder_t *builder, const char *value);
+
+/* Append pre-serialized JSON text without quoting or escaping.
+ *
+ * Args:
+ *   builder - Builder being constructed
+ *   json - Already-valid JSON text (borrowed, must not be NULL)
+ *   len - Bytes to copy from json
+ *
+ * The broadcast path serializes an event object once and reuses the bytes
+ * for every subscriber; only the ["EVENT", sub-id, ...] envelope differs.
+ */
+void json_builder_append_raw(json_builder_t *builder, const char *json, size_t len);
 
 /* Start a nested array
  * 
@@ -228,9 +248,16 @@ void json_builder_end_object(json_builder_t *builder);
  */
 const char *json_builder_finish(json_builder_t *builder);
 
-/* Duplicate finished builder output onto the heap (caller frees).
- * Shared by NIP-45/NIP-67/protocol to avoid triplicated malloc+strcpy. */
+/* Duplicate finished builder output onto the heap (caller frees the copy).
+ * Shared by NIP-45/NIP-67/protocol to avoid triplicated malloc+strcpy.
+ *
+ * CONSUMES the builder: the internal heap buffer is released either way,
+ * so a builder handed to dup() needs no further cleanup. */
 char *json_builder_dup(json_builder_t *builder);
+
+/* Release the internal heap buffer without producing output. Use when a
+ * build is abandoned mid-way instead of json_builder_dup(). */
+void json_builder_free(json_builder_t *builder);
 
 /* ============================================================================
  * Filter Parsing
@@ -240,17 +267,32 @@ char *json_builder_dup(json_builder_t *builder);
  * ============================================================================ */
 
 /* Parse a single filter object from JSON
- * 
+ *
  * Args:
  *   json_str - JSON object string (e.g., from array element)
  *   filter - Output filter structure to populate
- * 
+ *
  * Returns: true on success, false on parse error or memory allocation failure
- * 
+ *
  * Note: This populates the filter structure; caller is responsible for
- *       freeing via filter_free()
+ *       releasing the owned fields via filter_release()
  */
 bool json_parse_filter(const char *json_str, filter_t *filter);
+
+/* Serialize a filter back to a JSON object string.
+ *
+ * The exact inverse of json_parse_filter(): the output re-parses into an
+ * equivalent filter (same ids/authors/kinds/#tags/since/until/limit/search).
+ * Absent criteria are omitted; `limit` is always emitted because 0 means
+ * "no limit" and dropping it would silently restore the parser's default
+ * of 500.
+ *
+ * Args:
+ *   filter - filter to serialize (NULL-safe)
+ *
+ * Returns: malloc'd JSON object string (caller frees), or NULL on failure
+ */
+char *json_serialize_filter(const filter_t *filter);
 
 /* Decode a raw JSON string token (including surrounding quotes) with full
  * escape support (short forms, \/, \uXXXX incl. surrogate pairs as UTF-8).
@@ -261,17 +303,32 @@ size_t json_decode_string_token(const char *start, const char *end, char *dst,
                                 size_t dstsz);
 
 /* Parse event object from JSON
- * 
+ *
  * Args:
  *   json_str - JSON object string
  *   event - Output event structure to populate
- * 
+ *   reason - Optional buffer for the refusal reason (may be NULL)
+ *   reason_size - Size of the reason buffer
+ *
  * Returns: true on success, false on parse error
- * 
+ *
+ * On failure the reason buffer holds why the event was refused ("error:
+ * tags too large", "error: invalid event id", ...), so the relay can tell
+ * the publisher which limit it hit.
+ *
  * Note: This populates the event structure; caller is responsible for
  *       freeing via event_free()
  */
-bool json_parse_event(const char *json_str, event_t *event);
+bool json_parse_event(const char *json_str, event_t *event, char *reason, size_t reason_size);
+
+/* Copy the "id" field of an event payload into out_id.
+ *
+ * Returns true when the payload carried a well-formed id (exactly 64
+ * lowercase hex characters). The relay echoes that id in the OK it sends
+ * for a refused EVENT, so a publisher whose event the relay rejects (too
+ * large, malformed) gets an answer instead of silence.
+ */
+bool json_extract_event_id(const char *event_json, char *out_id, size_t out_id_size);
 
 /* ============================================================================
  * Event Serialization
@@ -290,9 +347,10 @@ void json_serialize_event(const event_t *event, json_builder_t *builder);
 /* Exact size in bytes json_serialize_event() writes for this event
  * (excluding the enclosing ["EVENT", sub, ...] wrapper).
  *
- * Callers can use this to reject, before storing or broadcasting, any event
- * whose serialization could never fit JSON_BUILDER_BUFFER_SIZE -- such
- * events would otherwise be truncated mid-JSON on delivery.
+ * Callers can use this to reserve an exact output buffer, or in tests to
+ * prove the serializer never writes beyond what it advertises. Since the
+ * builder grows on demand, serialization can no longer fail a size
+ * budget; validation caps (MAX_EVENT_SERIALIZED_SIZE) bound input size.
  */
 size_t json_serialized_event_size(const event_t *event);
 

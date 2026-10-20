@@ -244,6 +244,34 @@ size_t event_build_hash_input(const event_t *ev, char *buffer, size_t buffer_siz
  */
 size_t event_hash_input_size(const event_t *ev);
 
+/* event_compute_digest - Build canonical hash input once and hash it
+ *
+ * Single canonical serialization (NIP-01) + SHA256. This is the shared
+ * core behind event_compute_id, check_event_id, check_signature and
+ * check_event_core so callers never serialize+hash the same event twice.
+ *
+ * Args:
+ *   ev     - event to hash (must not be NULL)
+ *   digest - output buffer for 32-byte hash (must be pre-allocated, not NULL)
+ *
+ * Returns: true on success, false if ev/digest is NULL or serialization fails
+ */
+bool event_compute_digest(const event_t *ev, uint8_t digest[32]);
+
+/* event_id_matches_digest - Compare event ID hex against a digest
+ *
+ * Case-sensitive lowercase-hex compare (strcmp semantics for canonical
+ * lowercase IDs): uppercase IDs are rejected, matching check_event_id.
+ * No allocation; safe on short/non-hex input (returns false).
+ *
+ * Args:
+ *   id_hex - 64-char event ID (must not be NULL)
+ *   digest - 32-byte SHA256 digest (must not be NULL)
+ *
+ * Returns: true if id_hex is exactly the lowercase hex of digest
+ */
+bool event_id_matches_digest(const char *id_hex, const uint8_t digest[32]);
+
 /* event_compute_id - Compute event ID from event data
  * 
  * Builds the hash input, computes SHA256, and returns hex-encoded ID.

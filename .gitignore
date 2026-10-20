@@ -13,3 +13,4 @@ node_modules/
 crashes/
 config.json
 .opencode/
+tests/

@@ -27,11 +27,18 @@ typedef enum {
     PROTOCOL_CMD_REQ,
     PROTOCOL_CMD_CLOSE,
     PROTOCOL_CMD_AUTH,
-    PROTOCOL_CMD_COUNT
+    PROTOCOL_CMD_COUNT,
+    PROTOCOL_CMD_WAIT_FOR_SEQ
 } protocol_command_t;
 
 typedef struct {
     protocol_command_t command;
+    /* Set when the frame was an EVENT the relay refused: the event id, but
+     * only when the payload carried a well-formed one. NIP-01 requires an OK
+     * for every EVENT, so the relay answers ["OK", id, false, ...] instead of
+     * leaving the publisher waiting for an OK that never comes. */
+    char rejected_event_id[MAX_ID_SIZE + 1];
+    bool has_rejected_event_id;
     union {
         struct {
             event_t event;  /* OWNED by protocol_message_t */
@@ -54,6 +61,10 @@ typedef struct {
             filter_t *filters;          /* OWNED by protocol_message_t (never transferred) */
             size_t filters_count;
         } count;
+        struct {
+            bool has_seq;               /* Explicit ["WAIT_FOR_SEQ", N] vs bare barrier */
+            uint64_t seq;               /* Target persisted sequence (tip at arm time when bare) */
+        } wait_for_seq;
     } payload;
 } protocol_message_t;
 
@@ -62,9 +73,12 @@ typedef struct {
  * After call, msg is zeroed and no longer owns any resources */
 void protocol_message_free(protocol_message_t *msg);
 
-/* Wire-safety cap on filters per REQ/COUNT; relay policy may enforce a
- * smaller limit via the max_filters argument below. */
-#define PROTOCOL_MAX_FILTERS 10
+/* Reference ceiling for filters per REQ/COUNT: a chunked follow-list feed
+ * needs ceil(N/255) filters, so 64 covers every realistic client. The limit
+ * actually enforced is config limits.max_filters_per_subscription (16 by
+ * default, configurable up to 1000) -- parser.c passes that value in, so an
+ * operator may go above this number. */
+#define PROTOCOL_MAX_FILTERS 64
 
 /* Collect REQ/COUNT filters from parsed wire values (flat or single nested
  * array form). Invalid filters are skipped. Returns false when no usable
@@ -93,6 +107,10 @@ char *protocol_serialize_notice(const char *message);
 
 /* Serialize an AUTH response - caller owns returned string */
 char *protocol_serialize_auth(const char *challenge);
+
+/* Serialize a SEQ_SYNCED response (wait_for_seq barrier reached) -
+ * caller owns returned string, must call protocol_free_string() */
+char *protocol_serialize_seq_synced(uint64_t seq);
 
 /* Free a serialized response string from protocol_serialize_*() */
 void protocol_free_string(char *str);

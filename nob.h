@@ -507,6 +507,11 @@ typedef struct {
 // Wait until the process has finished
 NOBDEF bool nob_proc_wait(Nob_Proc proc);
 
+/* Wait until the process has finished and return its exit code.
+ * Returns the exit code on success, or -1 on error (including if the process
+ * was terminated by a signal). Reaps/closes the handle on exit. */
+NOBDEF int nob_proc_wait_exit_code(Nob_Proc proc);
+
 /* Poll a child process without blocking. Returns 0 while running, 1 when it
  * exited successfully, and -1 on error/nonzero exit. Reaps/closes on exit. */
 NOBDEF int nob_proc_poll(Nob_Proc proc);
@@ -1721,7 +1726,7 @@ NOBDEF Nob_Fd nob_fd_open_for_write(const char *path)
     Nob_Fd result = CreateFile(
                     path,                            // name of the write
                     GENERIC_WRITE,                   // open for writing
-                    0,                               // do not share
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,  // allow sharing
                     &saAttr,                         // default security
                     CREATE_ALWAYS,                   // create always
                     FILE_ATTRIBUTE_NORMAL,           // normal file
@@ -1828,6 +1833,38 @@ NOBDEF bool nob_proc_wait(Nob_Proc proc)
         }
     }
     return true;
+#endif
+}
+
+NOBDEF int nob_proc_wait_exit_code(Nob_Proc proc)
+{
+    if (proc == NOB_INVALID_PROC) return -1;
+#ifdef _WIN32
+    DWORD result = WaitForSingleObject(proc, INFINITE);
+    if (result == WAIT_FAILED) {
+        CloseHandle(proc);
+        return -1;
+    }
+    DWORD exit_status;
+    if (!GetExitCodeProcess(proc, &exit_status)) {
+        CloseHandle(proc);
+        return -1;
+    }
+    CloseHandle(proc);
+    return (int)exit_status;
+#else
+    for (;;) {
+        int status = 0;
+        if (waitpid(proc, &status, 0) < 0) {
+            return -1;
+        }
+        if (WIFEXITED(status)) {
+            return WEXITSTATUS(status);
+        }
+        if (WIFSIGNALED(status)) {
+            return -1;
+        }
+    }
 #endif
 }
 

@@ -91,59 +91,20 @@ static nip01_process_result_t nip01_kind_handler_process_event(
  * ============================================================================ */
 
 /* Helper: Extract indexable tags (e, p, a) from event for tag index.
- * Intentional deviation from NIP-01 (index first value of all a-zA-Z): we index e/p/a (the relay's
- * queryable tags) with ALL values tag[1..] so multi-value filters match event_tag_has_value() semantics.
- * Relay-collected tags mirror this set; expanding to all single-letters is future work, not a silent miss.
- * Uses event_tag_get_all so EVERY tag with a matching name is indexed,
- * not just the first one. The old event_tag_get() version dropped values
- * from repeated tags (e.g. two ["p", ...] tags), making stored multi-value
- * filters unmatchable. All values (tag[1..]) of each tag are indexed so
- * they agree with event_tag_has_value() semantics. */
-static void nip01_index_tag_name(const event_t *event, const char *name,
-                                 storage_tag_match_t *indexed_tags,
-                                 size_t *indexed_tags_count) {
-    size_t tag_count = 0;
-    char ***all = event_tag_get_all(event, name, &tag_count);
-    if (!all) return;
-    for (size_t t = 0; t < tag_count; t++) {
-        if (!all[t]) continue;
-        for (size_t i = 0; all[t][i]; i++) {
-            char *copy;
-            if (*indexed_tags_count >= 64) break;
-            copy = strdup(all[t][i]);
-            if (!copy) { event_tag_free_all(all, tag_count); return; }
-            indexed_tags[*indexed_tags_count].tag_name = (char *)name;
-            /* Own the copy: event_tag_free_all() below releases the
-             * get_all buffers, so borrowed pointers would dangle. */
-            indexed_tags[*indexed_tags_count].tag_value = copy;
-            indexed_tags[*indexed_tags_count].filter_index = 0;
-            (*indexed_tags_count)++;
-        }
-        if (*indexed_tags_count >= 64) break;
-    }
-    event_tag_free_all(all, tag_count);
-}
+ * The extraction itself lives in event_tags.c (shared with event_cache.c):
+ * grows with the event (no 64-entry clip), and skips non-hex64 e/p values
+ * since the filter parser can never query them under #e/#p. Intentional
+ * deviation from NIP-01 (index first value of all a-zA-Z) remains: we index
+ * e/p/a with ALL queryable values so multi-value filters match
+ * event_tag_has_value() semantics. Relay-collected tags mirror this set;
+ * expanding to all single-letters is future work, not a silent miss. */
 
-static void nip01_extract_indexed_tags(const event_t *event,
-                                       storage_tag_match_t *indexed_tags,
-                                       size_t *indexed_tags_count) {
-    nip01_index_tag_name(event, "e", indexed_tags, indexed_tags_count);
-    nip01_index_tag_name(event, "p", indexed_tags, indexed_tags_count);
-    nip01_index_tag_name(event, "a", indexed_tags, indexed_tags_count);
-}
+/* Release copies made by event_tags_collect_indexed (call after insert). */
 
-/* Release copies made by nip01_extract_indexed_tags (call after insert). */
-static void nip01_free_indexed_tags(storage_tag_match_t *indexed_tags,
-                                    size_t indexed_tags_count) {
-    size_t i;
-    if (!indexed_tags) return;
-    for (i = 0; i < indexed_tags_count; i++) free(indexed_tags[i].tag_value);
-}
-
-static nip01_process_result_t nip01_upsert_common(storage_tag_match_t *indexed_tags, size_t indexed_tags_count,
+static nip01_process_result_t nip01_upsert_common(event_tags_index_list_t *indexed,
                                                    storage_insert_result_t insert_result) {
     nip01_process_result_t result = {0};
-    nip01_free_indexed_tags(indexed_tags, indexed_tags_count);
+    event_tags_index_free(indexed);
     if (insert_result.result == STORAGE_OK) {
         result.accepted = true;
         result.should_store = true;
@@ -163,19 +124,22 @@ static nip01_process_result_t nip01_upsert_common(storage_tag_match_t *indexed_t
 }
 
 static nip01_process_result_t nip01_replaceable_listener(const event_t *event, storage_context_t *storage) {
-    storage_tag_match_t indexed_tags[64];
-    size_t indexed_tags_count = 0;
+    event_tags_index_list_t indexed = {0};
     if (!event || !storage || !storage->upsert_replaceable) {
         nip01_process_result_t result = {0};
         result.accepted = false;
         snprintf(result.response_msg, sizeof(result.response_msg), "error: storage unavailable");
         return result;
     }
-    /* Extract indexed tags for tag index */
-    nip01_extract_indexed_tags(event, indexed_tags, &indexed_tags_count);
+    if (!event_tags_collect_indexed(event, &indexed)) {
+        nip01_process_result_t result = {0};
+        result.accepted = false;
+        snprintf(result.response_msg, sizeof(result.response_msg), "error: out of memory");
+        return result;
+    }
     /* Use new atomic upsert for replaceable events */
-    return nip01_upsert_common(indexed_tags, indexed_tags_count,
-                               storage->upsert_replaceable(event, indexed_tags, indexed_tags_count));
+    return nip01_upsert_common(&indexed,
+                               storage->upsert_replaceable(event, indexed.items, indexed.count));
 }
 
 /* ============================================================================
@@ -184,8 +148,7 @@ static nip01_process_result_t nip01_replaceable_listener(const event_t *event, s
 
 static nip01_process_result_t nip01_addressable_listener(const event_t *event, storage_context_t *storage) {
     char *dvalue;
-    storage_tag_match_t indexed_tags[64];
-    size_t indexed_tags_count = 0;
+    event_tags_index_list_t indexed = {0};
     storage_insert_result_t insert_result;
     nip01_process_result_t result;
     if (!event || !storage || !storage->upsert_addressable) {
@@ -206,21 +169,24 @@ static nip01_process_result_t nip01_addressable_listener(const event_t *event, s
         }
     }
     /* Extract indexed tags for tag index */
-    nip01_extract_indexed_tags(event, indexed_tags, &indexed_tags_count);
+    if (!event_tags_collect_indexed(event, &indexed)) {
+        free(dvalue);
+        result.accepted = false;
+        snprintf(result.response_msg, sizeof(result.response_msg), "error: out of memory");
+        return result;
+    }
     /* Storage matches deletions on tag_name='d': index it or old versions never get replaced. */
-    if (indexed_tags_count < 64) {
-        char *dcopy = strdup(dvalue);
-        if (dcopy) {
-            indexed_tags[indexed_tags_count].tag_name = (char *)"d";
-            indexed_tags[indexed_tags_count].tag_value = dcopy;
-            indexed_tags[indexed_tags_count].filter_index = 0;
-            indexed_tags_count++;
-        }
+    if (!event_tags_index_push(&indexed, "d", dvalue)) {
+        event_tags_index_free(&indexed);
+        free(dvalue);
+        result.accepted = false;
+        snprintf(result.response_msg, sizeof(result.response_msg), "error: out of memory");
+        return result;
     }
     /* Use new atomic upsert for addressable events */
-    insert_result = storage->upsert_addressable(event, dvalue, indexed_tags, indexed_tags_count);
+    insert_result = storage->upsert_addressable(event, dvalue, indexed.items, indexed.count);
     free(dvalue);
-    result = nip01_upsert_common(indexed_tags, indexed_tags_count, insert_result);
+    result = nip01_upsert_common(&indexed, insert_result);
     return result;
 }
 

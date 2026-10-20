@@ -17,13 +17,9 @@
  * - event_alloc() -> caller owns, must call event_free()
  * - event_release() -> releases fields only, does NOT free struct (for stack events)
  * - event_free() -> releases fields AND frees struct (for heap events from event_alloc())
- * - filter_alloc() -> caller owns, must call filter_free()
  * - filter_release() -> releases fields only, does NOT free struct (for stack filters)
- * - filter_free() -> releases fields AND frees struct (for heap filters from filter_alloc())
  * - tag_alloc() -> caller owns, must call tag_free()
  * - tag_free() -> releases elements AND frees struct
- * - tags_array_alloc() -> caller owns, must call tags_array_free()
- * - tags_array_free() -> releases tags AND frees struct
  * ============================================================================ */
 
 /* Maximum sizes for string fields - must fit in stack-allocated arrays */
@@ -31,9 +27,15 @@
 #define MAX_PUBKEY_SIZE 64      /* Public key (hex) */
 #define MAX_SIG_SIZE 128        /* Schnorr signature (hex) */
 #define MAX_CONTENT_SIZE 65536  /* Event content payload */
-#define MAX_TAGS_SIZE 65536     /* Full tags JSON size */
+#define MAX_TAGS_SIZE (1024 * 1024) /* Full tags JSON size: bounds multi-thousand-entry follow lists (NIP-02) */
 #define MAX_TAG_ELEMENTS 256    /* Maximum elements in a single tag */
 #define MAX_TAG_SIZE 512        /* Maximum size of a tag element */
+/* Absolute parse-time tag-count ceiling (DoS bound for the tag scanner);
+ * the operator-facing cap is limits.max_event_tags at validation time. */
+#define MAX_EVENT_TAGS_PARSE 25000
+/* Validation-time serialized event bound: replaces 64 KiB so follow lists
+ * of several thousand entries publish; WS message cap stays 5 MiB. */
+#define MAX_EVENT_SERIALIZED_SIZE (1024 * 1024)
 
 /* ============================================================================
  * event_t - Represents a single Nostr event
@@ -109,7 +111,7 @@ typedef struct {
  * 
  * Memory management:
  *   - All pointer arrays and strings are malloc'd
- *   - Use filter_alloc() and filter_free() for proper lifecycle management
+ *   - Use filter_release() to release the owned fields
  * ============================================================================ */
 typedef struct {
     char **ids;
@@ -117,6 +119,14 @@ typedef struct {
     
     char **authors;
     size_t authors_count;
+    /* Membership index over `authors` (open addressing; a slot holds the
+     * author index + 1, 0 = empty). The matching path runs per event, so a
+     * linear scan over the authors made every REQ cost
+     * O(cached events x authors) -- the reason a follow feed of a few
+     * thousand people missed its latency budget. NULL = no index, and the
+     * matcher falls back to a linear scan. */
+    uint32_t *author_slots;
+    size_t author_slots_mask;
     
     int *kinds;
     size_t kinds_count;
@@ -130,25 +140,6 @@ typedef struct {
     
     char *search;
 } filter_t;
-
-/* ============================================================================
- * tags_array_t - Collection of tags for easier bulk manipulation
- * 
- * A helper structure for storing and iterating over multiple tags,
- * typically used when parsing tags from an event's JSON.
- * 
- * Fields:
- *   tags  - Array of tag_t structures (malloc'd array)
- *   count - Number of tags currently in array (0 to MAX_TAG_ELEMENTS)
- * 
- * Memory management:
- *   - Both array and contained tags are malloc'd
- *   - Use tags_array_alloc() and tags_array_free()
- * ============================================================================ */
-typedef struct {
-    tag_t *tags;
-    size_t count;
-} tags_array_t;
 
 /* ============================================================================
  * Memory Management Functions
@@ -175,26 +166,37 @@ void event_release(event_t *ev);
  * OWNERSHIP: TAKES ownership - caller must not use after call */
 void event_free(event_t *ev);
 
-/* filter_alloc - Allocate and zero-initialize a filter structure
- * Returns: pointer to new filter, or NULL on allocation failure
- * OWNERSHIP: TRANSFERS ownership to caller
- * Caller: must call filter_free() to release */
-filter_t *filter_alloc(void);
+/* event_dup - Deep-copy an event onto the heap
+ * Args: src - event to copy (NULL-safe) - BORROWED
+ * Returns: new heap event owned by caller, or NULL on failure/OOM
+ * OWNERSHIP: TRANSFERS ownership of the copy to caller.
+ * Thread safety: pure (malloc/memcpy only); safe when src is exclusively
+ * owned by the calling thread. Used to hand events to worker threads. */
+event_t *event_dup(const event_t *src);
 
 /* filter_release - Release a filter's dynamically allocated fields
  * Args: f - pointer to filter (NULL-safe) - BORROWED
  * Note: Frees ids/authors/kinds/tags/search but does NOT free the filter_t
  *       struct itself. Use this for stack-allocated filters (e.g. those
- *       filled by json_parse_filter()). For heap-allocated filters from
- *       filter_alloc(), use filter_free().
+ *       filled by json_parse_filter()).
  * OWNERSHIP: BORROWS filter - does NOT take ownership */
 void filter_release(filter_t *f);
 
-/* filter_free - Free a filter and all its dynamically allocated fields
- * Args: f - pointer to filter (NULL-safe) - OWNED
- * Note: Recursively frees all string arrays and tag arrays
- * OWNERSHIP: TAKES ownership - caller must not use after call */
-void filter_free(filter_t *f);
+/* filter_build_author_index - Build the O(1) author membership index.
+ *
+ * Call it once the filter's authors are final (after parsing or building
+ * them). Returns false when the filter has no authors or holds a value too
+ * short to hash; the matcher then keeps the linear scan.
+ * OWNERSHIP: BORROWS filter - the index is freed by filter_release() */
+bool filter_build_author_index(filter_t *f);
+
+/* filter_has_author - Is `pubkey` one of the filter's authors?
+ *
+ * A filter value matches when it is a prefix of the pubkey (the values the
+ * parser accepts are full 64-char hex, so this is an exact match). With an
+ * index the answer costs one probe; without one it costs a scan.
+ * OWNERSHIP: BORROWS filter and pubkey */
+bool filter_has_author(const filter_t *f, const char *pubkey);
 
 /* tag_alloc - Allocate a tag structure with capacity for element_count strings
  * Args: element_count - maximum elements this tag can hold
@@ -208,17 +210,5 @@ tag_t *tag_alloc(size_t element_count);
  * Note: Frees both the elements array and each element string
  * OWNERSHIP: TAKES ownership - caller must not use after call */
 void tag_free(tag_t *tag);
-
-/* tags_array_alloc - Allocate a tags array structure with capacity for tag_count tags
- * Args: tag_count - maximum tags this array can hold
- * Returns: pointer to new tags array with count=0, or NULL on failure
- * OWNERSHIP: TRANSFERS ownership to caller */
-tags_array_t *tags_array_alloc(size_t tag_count);
-
-/* tags_array_free - Free a tags array and all its contained tags
- * Args: tags - pointer to tags array (NULL-safe) - OWNED
- * Note: Recursively frees all tag structures in the array
- * OWNERSHIP: TAKES ownership - caller must not use after call */
-void tags_array_free(tags_array_t *tags);
 
 #endif /* NOSTROGOTHO_H_ */

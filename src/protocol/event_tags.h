@@ -4,6 +4,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "nostrogotho.h"
+#include "storage.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -59,6 +60,39 @@ size_t event_tag_count(const event_t *event, const char *name);
 
 void event_tag_free(char **values);              // for event_tag_get()
 void event_tag_free_all(char ***values, size_t count); // for event_tag_get_all()
+
+/* ---- Tag Index Extraction (NIP-01 queryable set: e, p, a) ----
+ *
+ * Growable list of (tag_name, tag_value) entries fed to the storage
+ * event_tag_index. tag_name points to a static string; tag_value owns a
+ * heap copy. Unlike the old fixed 64-slot stack extractors in nip01.c /
+ * event_cache.c, the list grows with the event, so multi-thousand-entry
+ * follow lists (NIP-02 kind 3) stay fully searchable via #p at every
+ * position.
+ *
+ * e/p policy: values that are not 64-char lowercase hex are skipped. The
+ * filter parser accepts only hex64 values for #e/#p, so a non-hex element
+ * (relay URL, petname) can never match a parsed filter and would only
+ * amplify index rows; event_tag_has_value() live matching keeps the full
+ * semantics. All 'a' values are indexed (addressable ids are not hex).
+ */
+
+typedef struct event_tags_index_list {
+    storage_tag_match_t *items; /* owned array; freed by event_tags_index_free */
+    size_t count;
+    size_t capacity;
+} event_tags_index_list_t;
+
+/* Append one entry: name is borrowed (static), value is strdup'd.
+ * Returns false on allocation failure; the list stays valid for freeing. */
+bool event_tags_index_push(event_tags_index_list_t *list, const char *name, const char *value);
+
+/* Collect the queryable index entries of event (e/p/a). Returns false only
+ * on allocation failure, in which case *list is reset to empty. */
+bool event_tags_collect_indexed(const event_t *event, event_tags_index_list_t *list);
+
+/* Release list contents (call after the storage insert). */
+void event_tags_index_free(event_tags_index_list_t *list);
 
 #ifdef __cplusplus
 }

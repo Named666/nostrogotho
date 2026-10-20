@@ -1,10 +1,9 @@
 #include "protocol/parser.h"
 #include "protocol/protocol.h"
 #include "json_util.h"
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <stdio.h>
 
 bool protocol_parse_client_message(const char *data, size_t length,
                                    const relay_config_t *config,
@@ -12,7 +11,11 @@ bool protocol_parse_client_message(const char *data, size_t length,
                                    char *reject_reason, size_t reason_size) {
     if (!data || !out || !config) return false;
 
-    if (length > config->max_ws_message_length) {
+    /* Zero the envelope up front: callers read has_rejected_event_id even on
+     * the failure paths below, and those return before the frame is parsed. */
+    memset(out, 0, sizeof(*out));
+
+    if (length > (size_t)config->max_ws_message_length) {
         if (reject_reason && reason_size) {
             snprintf(reject_reason, reason_size, "error: message too large");
         }
@@ -29,21 +32,19 @@ bool protocol_parse_client_message(const char *data, size_t length,
     const char *method = json_array_get_string(values, count, 0);
 
     bool result = false;
-    if (!method || count < 2) {
+    if (!method || count < 1) {
         if (reject_reason && reason_size) {
             snprintf(reject_reason, reason_size, "error: invalid request");
         }
         goto cleanup;
     }
 
-    memset(out, 0, sizeof(*out));
-
     if (strcmp(method, "REQ") == 0) {
         const char *sub = json_array_get_string(values, count, 1);
         filter_t *filters = NULL;
         size_t filter_count = 0;
 
-        if (!sub || strlen(sub) > config->max_subscription_id_length || count < 3 ||
+        if (!sub || strlen(sub) > (size_t)config->max_subscription_id_length || count < 3 ||
             !protocol_collect_filters(values, count, &filters, &filter_count,
                                       (size_t)config->max_filters_per_subscription)) {
             if (reject_reason && reason_size) {
@@ -63,7 +64,7 @@ bool protocol_parse_client_message(const char *data, size_t length,
         filter_t *filters = NULL;
         size_t filter_count = 0;
 
-        if (!sub || strlen(sub) > config->max_subscription_id_length || count < 3 ||
+        if (!sub || strlen(sub) > (size_t)config->max_subscription_id_length || count < 3 ||
             !protocol_collect_filters(values, count, &filters, &filter_count,
                                       (size_t)config->max_filters_per_subscription)) {
             if (reject_reason && reason_size) {
@@ -92,9 +93,22 @@ bool protocol_parse_client_message(const char *data, size_t length,
 
     } else if (strcmp(method, "EVENT") == 0) {
         event_t event;
-        if (count != 2 || values[1].type != JSON_TYPE_OBJECT || !json_parse_event(values[1].value.string_val, &event)) {
+        char parse_reason[128] = {0};
+        if (count != 2 || values[1].type != JSON_TYPE_OBJECT ||
+            !json_parse_event(values[1].value.string_val, &event,
+                              parse_reason, sizeof(parse_reason))) {
             if (reject_reason && reason_size) {
-                snprintf(reject_reason, reason_size, "error: invalid event");
+                snprintf(reject_reason, reason_size, "%s",
+                         parse_reason[0] ? parse_reason : "error: invalid event");
+            }
+            /* The event is refused, but the publisher is still owed an OK.
+             * Remember the id (when the payload carried a well-formed one)
+             * so the caller can reject with ["OK", id, false, ...]. */
+            if (count == 2 && values[1].type == JSON_TYPE_OBJECT) {
+                out->has_rejected_event_id =
+                    json_extract_event_id(values[1].value.string_val,
+                                          out->rejected_event_id,
+                                          sizeof(out->rejected_event_id));
             }
             goto cleanup;
         }
@@ -102,18 +116,52 @@ bool protocol_parse_client_message(const char *data, size_t length,
         out->payload.event.event = event;
         result = true;
 
-    } else if (strcmp(method, "AUTH") == 0) {
-        if (count != 2) {
+    } else if (strcmp(method, "WAIT_FOR_SEQ") == 0) {
+        /* Test barrier: ["WAIT_FOR_SEQ"] syncs to the current tip,
+         * ["WAIT_FOR_SEQ", N] waits for persisted_seq >= N. */
+        if (count == 1) {
+            out->command = PROTOCOL_CMD_WAIT_FOR_SEQ;
+            out->payload.wait_for_seq.has_seq = false;
+            out->payload.wait_for_seq.seq = 0;
+            result = true;
+        } else if (count == 2 && values[1].type == JSON_TYPE_NUMBER) {
+            long long n = 0;
+            if (!json_array_get_number(values, count, 1, &n) || n < 0) {
+                if (reject_reason && reason_size) {
+                    snprintf(reject_reason, reason_size, "error: invalid wait_for_seq");
+                }
+                goto cleanup;
+            }
+            out->command = PROTOCOL_CMD_WAIT_FOR_SEQ;
+            out->payload.wait_for_seq.has_seq = true;
+            out->payload.wait_for_seq.seq = (uint64_t)n;
+            result = true;
+        } else {
+            if (reject_reason && reason_size) {
+                snprintf(reject_reason, reason_size, "error: invalid wait_for_seq");
+            }
+            goto cleanup;
+        }
+    } else if (strcmp(method, "AUTH") == 0) {        if (count != 2) {
             if (reject_reason && reason_size) {
                 snprintf(reject_reason, reason_size, "error: invalid auth");
             }
             goto cleanup;
         }
         if (values[1].type == JSON_TYPE_OBJECT) {
-            if (!json_parse_event(values[1].value.string_val, &out->payload.auth.event)) {
+            char parse_reason[128] = {0};
+            if (!json_parse_event(values[1].value.string_val, &out->payload.auth.event,
+                                  parse_reason, sizeof(parse_reason))) {
                 if (reject_reason && reason_size) {
-                    snprintf(reject_reason, reason_size, "error: invalid auth event");
+                    snprintf(reject_reason, reason_size, "%s",
+                             parse_reason[0] ? parse_reason : "error: invalid auth event");
                 }
+                /* NIP-42 answers an AUTH with an OK; a refused AUTH event
+                 * still gets one, as long as its id can be trusted. */
+                out->has_rejected_event_id =
+                    json_extract_event_id(values[1].value.string_val,
+                                          out->rejected_event_id,
+                                          sizeof(out->rejected_event_id));
                 goto cleanup;
             }
             out->payload.auth.has_event = true;

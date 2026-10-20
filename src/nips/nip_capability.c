@@ -330,3 +330,76 @@ void nip_capability_clear_providers(void) {
     }
     providers = NULL;
 }
+
+/* Parse NIP number from capability name.
+ * Expected format: "nipXX-..." where XX is the NIP number (1-99).
+ * Returns 0 if format doesn't match. */
+static int nip_parse_nip_number(const char *name) {
+    if (!name || strnlen(name, 8) < 6) return 0;
+    if (strncmp(name, "nip", 3) != 0) return 0;
+    
+    char *end = NULL;
+    long nip = strtol(name + 3, &end, 10);
+    if (end == name + 3 || nip < 1 || nip > 99) return 0;
+    if (*end != '-') return 0;
+    return (int)nip;
+}
+
+/* Get sorted unique NIP numbers from all registered capabilities.
+ * Parses capability names like "nip26-pub-policy" -> 26.
+ * Returns malloc'd array (caller must free), count via out_count.
+ * Returns NULL on allocation failure; *out_count = 0 on empty. */
+int *nip_registry_get_supported_nips(nip_registry_t *registry, size_t *out_count) {
+    if (!registry || !out_count) {
+        if (out_count) *out_count = 0;
+        return NULL;
+    }
+    
+    /* First pass: count unique NIPs */
+    int nip_nums[100] = {0};  /* NIPs 1-99, index = nip number */
+    size_t unique_count = 0;
+    
+    for (nip_capability_t *cap = registry->capabilities; cap; cap = cap->next) {
+        int nip = nip_parse_nip_number(cap->name);
+        if (nip > 0 && nip_nums[nip] == 0) {
+            nip_nums[nip] = 1;
+            unique_count++;
+        }
+    }
+    
+    if (unique_count == 0) {
+        *out_count = 0;
+        return NULL;
+    }
+    
+    /* Allocate result array */
+    int *result = malloc(unique_count * sizeof(int));
+    if (!result) {
+        *out_count = 0;
+        return NULL;
+    }
+    
+    /* Second pass: collect sorted NIPs */
+    size_t idx = 0;
+    for (int nip = 1; nip <= 99; nip++) {
+        if (nip_nums[nip]) {
+            result[idx++] = nip;
+        }
+    }
+    
+    *out_count = unique_count;
+    return result;
+}
+
+/* Set the context for the NIP-11 lifecycle capability only.
+ * Called after nip_registry_register_providers() and before nip_composition_run_init()
+ * so NIP-11 can access the registry to generate dynamic supported_nips list. */
+void nip_registry_set_nip11_lifecycle_context(nip_registry_t *registry, void *ctx) {
+    if (!registry) return;
+    for (nip_capability_t *cap = registry->capabilities; cap; cap = cap->next) {
+        if (cap->type == NIP_CAP_LIFECYCLE && cap->name && strncmp(cap->name, "nip11-lifecycle", 15) == 0) {
+            cap->ctx = ctx;
+            break;
+        }
+    }
+}

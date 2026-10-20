@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <stdint.h>
 
 #include <mongoose.h>
 
@@ -562,12 +563,34 @@ bool json_array_get_number(const json_value_t *values, size_t count, size_t inde
 
 void json_builder_start(json_builder_t *builder) {
     memset(builder, 0, sizeof(*builder));
+    builder->buffer = (char *) malloc(JSON_BUILDER_BUFFER_SIZE);
+    if (!builder->buffer) return; /* OOM: ensure_space appends will refuse */
+    builder->cap = JSON_BUILDER_BUFFER_SIZE;
     builder->buffer[0] = '[';
     builder->pos = 1;
 }
 
 static bool json_builder_ensure_space(json_builder_t *builder, size_t needed) {
-    return builder->pos + needed < sizeof(builder->buffer);
+    if (needed > SIZE_MAX - builder->pos - 1) return false;
+    if (builder->pos + needed < builder->cap) return true;
+    /* Grow (doubling): the builder must render any accepted event in
+     * full, including multi-hundred-KiB NIP-02 follow-list tags. */
+    size_t want = builder->pos + needed + 1; /* +1: NUL room */
+    size_t next = builder->cap ? builder->cap : JSON_BUILDER_BUFFER_SIZE;
+    while (next < want) {
+        if (next == 0) {
+            next = JSON_BUILDER_BUFFER_SIZE;
+        } else if (next > SIZE_MAX / 2) {
+            next = want;
+        } else {
+            next *= 2;
+        }
+    }
+    char *grown = (char *) realloc(builder->buffer, next);
+    if (!grown) return false;
+    builder->buffer = grown;
+    builder->cap = next;
+    return true;
 }
 
 static void json_builder_add_comma(json_builder_t *builder) {
@@ -680,6 +703,15 @@ void json_builder_append_string(json_builder_t *builder, const char *value) {
     }
 }
 
+void json_builder_append_raw(json_builder_t *builder, const char *json, size_t len) {
+    if (!builder || !json || len == 0) return;
+    json_builder_add_comma(builder);
+    if (json_builder_ensure_space(builder, len)) {
+        memcpy(&builder->buffer[builder->pos], json, len);
+        builder->pos += len;
+    }
+}
+
 void json_builder_start_array(json_builder_t *builder) {
     json_builder_add_comma(builder);
     if (json_builder_ensure_space(builder, 1)) {
@@ -702,22 +734,22 @@ void json_builder_start_object(json_builder_t *builder) {
 
 void json_builder_object_key_string(json_builder_t *builder, const char *key, const char *value) {
     json_builder_add_comma(builder);
-    /* The key write must never run past the 64 KiB buffer: previously the
-     * guard only checked 4 bytes while snprintf was handed a fixed 128-byte
-     * budget, so keys written near the end of the buffer overflowed into
-     * adjacent memory. */
+    /* The key write must never run past the allocated buffer: previously
+     * the guard only checked 4 bytes while snprintf was handed a fixed
+     * 128-byte budget, so keys written near the end of the buffer
+     * overflowed into adjacent memory. */
     if (!json_builder_ensure_space(builder, 4)) return;
 
     builder->buffer[builder->pos++] = '"';
     if (json_builder_ensure_space(builder, 1)) {
         int written = snprintf(&builder->buffer[builder->pos],
-                               sizeof(builder->buffer) - builder->pos,
+                               builder->cap - builder->pos,
                                "%s\":", key);
         if (written > 0) {
             /* snprintf returns the would-be length, which can exceed what
              * was actually written when truncated -- clamp so pos never
              * passes the buffer end. */
-            size_t space = sizeof(builder->buffer) - builder->pos - 1;
+            size_t space = builder->cap - builder->pos - 1;
             builder->pos += ((size_t) written > space) ? space : (size_t) written;
         }
     }
@@ -750,7 +782,7 @@ json_builder_object_key_number(json_builder_t *builder, const char *key, long lo
     if (!json_builder_ensure_space(builder, 128)) {
         return;
     }
-    space = sizeof(builder->buffer) - builder->pos;
+    space = builder->cap - builder->pos;
     written = snprintf(&builder->buffer[builder->pos], space, "\"%s\":%lld", key, value);
     if (written > 0) {
         size_t avail = space - 1;
@@ -775,7 +807,7 @@ json_builder_object_key_bool(json_builder_t *builder, const char *key, bool valu
     if (!json_builder_ensure_space(builder, 128)) {
         return;
     }
-    space = sizeof(builder->buffer) - builder->pos;
+    space = builder->cap - builder->pos;
     written = snprintf(&builder->buffer[builder->pos], space, "\"%s\":%s",
                        key, value ? "true" : "false");
     if (written > 0) {
@@ -800,7 +832,7 @@ json_builder_object_start_nested(json_builder_t *builder, const char *key) {
     if (!json_builder_ensure_space(builder, 128)) {
         return;
     }
-    space = sizeof(builder->buffer) - builder->pos;
+    space = builder->cap - builder->pos;
     written = snprintf(&builder->buffer[builder->pos], space, "\"%s\":{", key);
     if (written > 0) {
         size_t avail = space - 1;
@@ -818,14 +850,16 @@ const char *json_builder_finish(json_builder_t *builder) {
     if (json_builder_ensure_space(builder, 2)) {
         builder->buffer[builder->pos++] = ']';
         builder->buffer[builder->pos] = '\0';
-    } else if (json_builder_ensure_space(builder, 1)) {
-        builder->buffer[builder->pos++] = ']';
-        builder->buffer[builder->pos] = '\0';
-    } else {
-        /* Buffer completely full: overwrite the last content byte rather
-         * than returning an unterminated string (the old code could return
-         * a buffer without a NUL, causing an out-of-bounds strlen). */
-        builder->buffer[sizeof(builder->buffer) - 1] = '\0';
+        return builder->buffer;
+    }
+    /* Allocation failed even for the closing pair: replace the last
+     * content byte with a terminator rather than returning an
+     * unterminated string (the old code could return a buffer without
+     * a NUL, causing an out-of-bounds strlen). */
+    if (builder->pos > 0) {
+        builder->buffer[builder->pos - 1] = '\0';
+    } else if (builder->cap > 0) {
+        builder->buffer[0] = '\0';
     }
     return builder->buffer;
 }
@@ -1011,7 +1045,7 @@ static bool validate_event_tags(struct mg_str tags) {
         struct mg_str element_key, element;
         size_t element_offset = 0;
         size_t element_count = 0;
-        if (key.buf != NULL || ++tag_count > 100 || tag.len < 2 || tag.buf[0] != '[') return false;
+        if (key.buf != NULL || ++tag_count > MAX_EVENT_TAGS_PARSE || tag.len < 2 || tag.buf[0] != '[') return false;
         /* Per-tag element cap must match tag_find() in tag_iter.c: its
          * scanner aborts (returning NULL) beyond MAX_TAG_ELEMENTS elements,
          * which used to silently skip delegation-tag verification while the
@@ -1092,10 +1126,135 @@ bool json_parse_filter(const char *json_str, filter_t *filter) {
         free(field);
         if (!ok) break;
     }
+    /* The authors are final: build the membership index the matching path
+     * uses (one probe per event instead of a scan over every author). */
+    if (ok) filter_build_author_index(filter);
     return ok;
 }
 
-bool json_parse_event(const char *json_str, event_t *event) {
+/* ============================================================================
+ * Filter Serialization
+ *
+ * The exact inverse of json_parse_filter(): the emitted object re-parses
+ * into an equivalent filter. Key order matches the parser's expectations
+ * (any order parses, but a stable order keeps the output diffable).
+ * ============================================================================ */
+
+/* Write `"<prefix><name>":` with the name escaped, then an opening bracket.
+ * The name comes from a parsed filter, so it is attacker-controlled and
+ * must be escaped like any other string. */
+static void json_filter_begin_array(json_builder_t *builder, const char *prefix,
+                                    const char *name) {
+    json_builder_add_comma(builder);
+    if (!json_builder_ensure_space(builder, 128)) return;
+    builder->buffer[builder->pos++] = '"';
+    if (prefix && prefix[0]) {
+        for (size_t i = 0; prefix[i]; i++) {
+            if (!json_builder_ensure_space(builder, 1)) return;
+            builder->buffer[builder->pos++] = prefix[i];
+        }
+    }
+    json_builder_escape_string(builder, name);
+    if (!json_builder_ensure_space(builder, 3)) return;
+    builder->buffer[builder->pos++] = '"';
+    builder->buffer[builder->pos++] = ':';
+    builder->buffer[builder->pos++] = '[';
+}
+
+/* Append a JSON array of strings under `key`. */
+static void json_filter_append_string_array(json_builder_t *builder, const char *key,
+                                            char *const *values, size_t count) {
+    json_filter_begin_array(builder, NULL, key);
+    for (size_t i = 0; i < count; i++) {
+        json_builder_append_string(builder, values[i]);
+    }
+    if (json_builder_ensure_space(builder, 1)) {
+        builder->buffer[builder->pos++] = ']';
+    }
+}
+
+/* Append a JSON array of integers under `key`. */
+static void json_filter_append_int_array(json_builder_t *builder, const char *key,
+                                         const int *values, size_t count) {
+    json_filter_begin_array(builder, NULL, key);
+    for (size_t i = 0; i < count; i++) {
+        json_builder_append_number(builder, values[i]);
+    }
+    if (json_builder_ensure_space(builder, 1)) {
+        builder->buffer[builder->pos++] = ']';
+    }
+}
+
+char *json_serialize_filter(const filter_t *filter) {
+    json_builder_t builder;
+    char *out;
+    size_t body_len;
+
+    if (!filter) return NULL;
+
+    json_builder_start(&builder);
+    if (!builder.buffer) return NULL;
+
+    /* The builder emits a JSON array ("[...]"); a filter is an object, so
+     * the leading '[' becomes '{' and the body is closed with '}' instead
+     * of ']'. The comma logic tolerates both brackets. */
+    builder.buffer[0] = '{';
+
+    if (filter->ids_count > 0) {
+        json_filter_append_string_array(&builder, "ids", filter->ids, filter->ids_count);
+    }
+    if (filter->authors_count > 0) {
+        json_filter_append_string_array(&builder, "authors", filter->authors,
+                                        filter->authors_count);
+    }
+    if (filter->kinds_count > 0) {
+        json_filter_append_int_array(&builder, "kinds", filter->kinds, filter->kinds_count);
+    }
+    /* Tag filters use the "#<name>" key form the parser reads. */
+    for (size_t i = 0; i < filter->tags_count; i++) {
+        const tag_t *tag = &filter->tags[i];
+        if (!tag->elements || tag->count < 2 || !tag->elements[0]) continue;
+        json_filter_begin_array(&builder, "#", tag->elements[0]);
+        for (size_t j = 1; j < tag->count; j++) {
+            json_builder_append_string(&builder, tag->elements[j]);
+        }
+        if (json_builder_ensure_space(&builder, 1)) {
+            builder.buffer[builder.pos++] = ']';
+        }
+    }
+    /* since/until of 0 mean "no bound" (the parser's default), so they are
+     * omitted. limit is always emitted when non-negative: the parser
+     * defaults it to 500, but an explicit "limit":0 means "no limit" and
+     * would otherwise be lost. */
+    if (filter->since != 0) {
+        json_builder_object_key_number(&builder, "since", (long long) filter->since);
+    }
+    if (filter->until != 0) {
+        json_builder_object_key_number(&builder, "until", (long long) filter->until);
+    }
+    if (filter->limit >= 0) {
+        json_builder_object_key_number(&builder, "limit", filter->limit);
+    }
+    if (filter->search) {
+        json_builder_object_key_string(&builder, "search", filter->search);
+    }
+
+    /* Close the object by hand: json_builder_finish() would append ']'. */
+    body_len = builder.pos - 1; /* bytes after the leading bracket */
+    out = (char *) malloc(body_len + 3); /* '{' + body + '}' + NUL */
+    if (!out) {
+        json_builder_free(&builder);
+        return NULL;
+    }
+    out[0] = '{';
+    memcpy(out + 1, builder.buffer + 1, body_len);
+    out[body_len + 1] = '}';
+    out[body_len + 2] = '\0';
+    json_builder_free(&builder);
+    return out;
+}
+
+bool json_parse_event(const char *json_str, event_t *event, char *reason, size_t reason_size) {
     struct mg_str json;
     struct mg_str tags;
     char *id, *pubkey, *content, *sig;
@@ -1127,14 +1286,30 @@ bool json_parse_event(const char *json_str, event_t *event) {
     }
     sig = mg_json_get_str(json, "$.sig");
     tags = mg_json_get_tok(json, "$.tags");
-    if (!id || !pubkey || !content || !sig || !tags.buf ||
-        strlen(id) != MAX_ID_SIZE || strlen(pubkey) != MAX_PUBKEY_SIZE ||
-        strlen(sig) != MAX_SIG_SIZE || tags.len > MAX_TAGS_SIZE ||
-        !is_lower_hex(id, MAX_ID_SIZE) || !is_lower_hex(pubkey, MAX_PUBKEY_SIZE) ||
-        !is_lower_hex(sig, MAX_SIG_SIZE) ||
-        strlen(content) > MAX_CONTENT_SIZE || !mg_json_get_num(json, "$.created_at", &created_at) ||
-        !mg_json_get_num(json, "$.kind", &kind) || created_at != (double)(time_t)created_at || kind != (int) kind ||
-        !validate_event_tags(tags)) {
+    /* Every structural check, in the order the flat condition used, but with
+     * the reason attached: a publisher that is refused learns which limit it
+     * hit instead of a generic "invalid event". */
+    const char *why = NULL;
+    if (!id || !pubkey || !content || !sig || !tags.buf) {
+        why = "error: invalid event";
+    } else if (strlen(id) != MAX_ID_SIZE || !is_lower_hex(id, MAX_ID_SIZE)) {
+        why = "error: invalid event id";
+    } else if (strlen(pubkey) != MAX_PUBKEY_SIZE || !is_lower_hex(pubkey, MAX_PUBKEY_SIZE)) {
+        why = "error: invalid pubkey";
+    } else if (strlen(sig) != MAX_SIG_SIZE || !is_lower_hex(sig, MAX_SIG_SIZE)) {
+        why = "error: invalid signature";
+    } else if (tags.len > MAX_TAGS_SIZE) {
+        why = "error: tags too large";
+    } else if (strlen(content) > MAX_CONTENT_SIZE) {
+        why = "error: content too large";
+    } else if (!mg_json_get_num(json, "$.created_at", &created_at) ||
+               !mg_json_get_num(json, "$.kind", &kind) ||
+               created_at != (double)(time_t)created_at || kind != (int)kind ||
+               !validate_event_tags(tags)) {
+        why = "error: invalid event";
+    }
+    if (why) {
+        if (reason && reason_size > 0) snprintf(reason, reason_size, "%s", why);
         free(id); free(pubkey); free(content); free(sig);
         return false;
     }
@@ -1155,6 +1330,29 @@ bool json_parse_event(const char *json_str, event_t *event) {
         return false;
     }
     return true;
+}
+
+/* json_extract_event_id - Copy the "id" field of an event payload.
+ *
+ * Returns true when the payload carried a well-formed id (exactly 64
+ * lowercase hex characters) and copies it into out_id.
+ *
+ * The relay echoes this id in the OK it sends for a refused EVENT: NIP-01
+ * requires an OK for every EVENT, so a publisher whose event the relay will
+ * not accept (too large, malformed) learns why instead of waiting forever
+ * for an OK that never comes.
+ */
+bool json_extract_event_id(const char *event_json, char *out_id, size_t out_id_size) {
+    if (!event_json || !out_id || out_id_size < MAX_ID_SIZE + 1) return false;
+    char *id = mg_json_get_str(mg_str(event_json), "$.id");
+    if (!id) return false;
+    bool usable = strlen(id) == MAX_ID_SIZE && is_lower_hex(id, MAX_ID_SIZE);
+    if (usable) {
+        memcpy(out_id, id, MAX_ID_SIZE);
+        out_id[MAX_ID_SIZE] = '\0';
+    }
+    free(id);
+    return usable;
 }
 
 /* escaped_length - Number of bytes json_builder_escape_string writes for s */
@@ -1224,12 +1422,22 @@ void json_serialize_event(const event_t *event, json_builder_t *builder) {
 
 char *json_builder_dup(json_builder_t *builder) {
     const char *tmp = json_builder_finish(builder);
-    char *dup;
-    size_t len;
-    if (!tmp) return NULL;
-    len = strlen(tmp);
-    dup = (char *)malloc(len + 1);
-    if (!dup) return NULL;
-    memcpy(dup, tmp, len + 1);
+    char *dup = NULL;
+    size_t len = tmp ? strlen(tmp) : 0;
+    if (tmp) {
+        dup = (char *) malloc(len + 1);
+        if (dup) memcpy(dup, tmp, len + 1);
+    }
+    /* Consumes the builder: the internal buffer is released either way,
+     * making start/append/.../dup a leak-free lifecycle. */
+    json_builder_free(builder);
     return dup;
+}
+
+void json_builder_free(json_builder_t *builder) {
+    if (!builder) return;
+    free(builder->buffer);
+    builder->buffer = NULL;
+    builder->cap = 0;
+    builder->pos = 0;
 }

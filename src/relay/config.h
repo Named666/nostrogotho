@@ -45,6 +45,24 @@ typedef struct {
     int max_query_limit;
     bool hot_reload_enabled;
     char hot_reload_module_path[1024];
+    /* Write-behind event cache bounds (0 = compiled default). */
+    int cache_capacity;
+    int cache_flush_ms;
+    int cache_flush_batch;
+    /* OK coalescing (0 = compiled default). */
+    int ok_batch_size;
+    int ok_batch_timeout_us;
+    /* Durability (default: true): false = ack after cache-append (50ms
+     * loss window), true = ack after flush commits (adds up to 50ms
+     * latency). */
+    bool durable_writes;
+    /* Worker threads (0 = disabled, single-threaded loop path).
+     * validation_workers: crypto-only EVENT validation pool (bounds +
+     *   id + Schnorr). Suggested: CPU count - 1. 0 keeps the loop path.
+     * fanout_workers: live-broadcast match+serialize worker (0/1).
+     *   1 hands frames back to the loop for veto+send. */
+    int threads_validation_workers;
+    int threads_fanout_workers;
     storage_context_t *storage;
 } relay_config_t;
 
@@ -54,6 +72,10 @@ void relay_config_init(relay_config_t *config);
 /* Validate a fully-assembled config. Returns true when valid; on failure
  * writes a human-readable reason (e.g. "port: must be 1-65535"). */
 bool relay_config_validate(const relay_config_t *config, char *err, size_t errsz);
+
+/* Default validation pool size (CPUs - 1, min 1). Used by init and by
+ * write_defaults so fresh configs record this machine's default. */
+int relay_config_default_validation_workers(void);
 
 /* Load config.json over defaults. Unknown keys are ignored (warns);
  * wrong-type values are hard errors. Precedence handled by caller:

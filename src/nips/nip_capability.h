@@ -293,20 +293,21 @@ void nip_registry_register_providers(nip_registry_t *registry);
 /* Clear the provider list (for tests / shutdown). */
 void nip_capability_clear_providers(void);
 
+/* Set the context for the NIP-11 lifecycle capability only.
+ * Called after nip_registry_register_providers() and before nip_composition_run_init()
+ * so NIP-11 can access the registry to generate dynamic supported_nips list. */
+void nip_registry_set_nip11_lifecycle_context(nip_registry_t *registry, void *ctx);
+
+/* Get sorted unique NIP numbers from all registered capabilities.
+ * Parses capability names like "nip26-pub-policy" -> 26.
+ * Returns malloc'd array (caller must free), count via out_count.
+ * Returns NULL on allocation failure; *out_count = 0 on empty. */
+int *nip_registry_get_supported_nips(nip_registry_t *registry, size_t *out_count);
+
 /* ============================================================================
  * Registration Boilerplate Macro
  * ============================================================================
- * 
- * Reduces NIP file boilerplate. Usage in nipXX.c:
- * 
- *   static nip_capability_t nipXX_caps[] = { ... };
- *   
- *   NIP_REGISTER(nipXX, nipXX_caps)
- * 
- * Expands to:
- *   void nipXX_register(nip_registry_t *registry) { ... }
- *   __attribute__((constructor)) static void nipXX_register_provider(void) { ... }
- * ============================================================================ */
+ */
 
 #define NIP_REGISTER(nip_name, caps_array) \
     void nip_name##_register(nip_registry_t *registry) { \

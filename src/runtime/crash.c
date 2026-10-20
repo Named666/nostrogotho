@@ -18,7 +18,7 @@
 #define _GNU_SOURCE
 #endif
 
-#include "crash.h"
+#include "runtime/crash.h"
 
 #ifndef CRASH_DEBUG
 

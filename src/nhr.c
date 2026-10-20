@@ -52,7 +52,10 @@ static storage_insert_result_t NHR_CALL host_storage_insert(void *userdata, cons
     result.result = STORAGE_ERROR;
     snprintf(result.error_message, sizeof(result.error_message), "not implemented");
     if (runtime && runtime->storage && runtime->storage->insert_record) {
-        return runtime->storage->insert_record(event, tags, tags_count);
+        storage_write_lock_acquire();
+        result = runtime->storage->insert_record(event, tags, tags_count);
+        storage_write_lock_release();
+        return result;
     }
     return result;
 }
@@ -60,18 +63,28 @@ static storage_insert_result_t NHR_CALL host_storage_insert(void *userdata, cons
 static int NHR_CALL host_storage_delete_id(void *userdata, const char *id,
                                           const char *pubkey) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
+    storage_delete_result_t result;
+    int deleted;
     if (!runtime || !runtime->storage || !runtime->storage->delete_record_by_id_and_pubkey) return -1;
-    storage_delete_result_t result = runtime->storage->delete_record_by_id_and_pubkey(id, pubkey);
-    return result.result == STORAGE_OK ? result.deleted_count : -1;
+    storage_write_lock_acquire();
+    result = runtime->storage->delete_record_by_id_and_pubkey(id, pubkey);
+    storage_write_lock_release();
+    deleted = result.result == STORAGE_OK ? result.deleted_count : -1;
+    return deleted;
 }
 
 static int NHR_CALL host_storage_delete_kind(void *userdata, int kind,
                                             const char *pubkey,
                                             time_t created_at) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
+    storage_delete_result_t result;
+    int deleted;
     if (!runtime || !runtime->storage || !runtime->storage->delete_record_by_kind_and_pubkey) return -1;
-    storage_delete_result_t result = runtime->storage->delete_record_by_kind_and_pubkey(kind, pubkey, created_at);
-    return result.result == STORAGE_OK ? result.deleted_count : -1;
+    storage_write_lock_acquire();
+    result = runtime->storage->delete_record_by_kind_and_pubkey(kind, pubkey, created_at);
+    storage_write_lock_release();
+    deleted = result.result == STORAGE_OK ? result.deleted_count : -1;
+    return deleted;
 }
 
 /* host_storage_delete_matching deleted with the legacy predicate API. */
@@ -99,29 +112,40 @@ static bool NHR_CALL host_storage_delete_events(void *userdata,
                                                 const storage_event_scope_t *scope,
                                                 size_t *out_deleted) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
-    return runtime && runtime->storage
+    storage_write_lock_acquire();
+    bool ok_del = runtime && runtime->storage
         ? storage_delete_events(scope, out_deleted)
         : false;
+    storage_write_lock_release();
+    return ok_del;
 }
 
 static storage_transaction_t *NHR_CALL host_storage_transaction_begin(void *userdata) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
-    return runtime && runtime->storage
+    storage_write_lock_acquire();
+    storage_transaction_t *tx = runtime && runtime->storage
         ? storage_transaction_begin()
         : NULL;
+    storage_write_lock_release();
+    return tx;
 }
 
 static bool NHR_CALL host_storage_transaction_commit(void *userdata, storage_transaction_t *tx) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
-    return runtime && runtime->storage
+    storage_write_lock_acquire();
+    bool ok_commit = runtime && runtime->storage
         ? storage_transaction_commit(tx)
         : false;
+    storage_write_lock_release();
+    return ok_commit;
 }
 
 static void NHR_CALL host_storage_transaction_rollback(void *userdata, storage_transaction_t *tx) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
     if (runtime && runtime->storage) {
+        storage_write_lock_acquire();
         storage_transaction_rollback(tx);
+        storage_write_lock_release();
     }
 }
 
@@ -130,9 +154,12 @@ static bool NHR_CALL host_storage_delete_events_tx(void *userdata,
                                                    storage_transaction_t *tx,
                                                    size_t *out_deleted) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
-    return runtime && runtime->storage
+    storage_write_lock_acquire();
+    bool ok_dtx = runtime && runtime->storage
         ? storage_delete_events_tx(scope, tx, out_deleted)
         : false;
+    storage_write_lock_release();
+    return ok_dtx;
 }
 
 static bool NHR_CALL host_storage_find_events_tx(void *userdata,
@@ -141,9 +168,12 @@ static bool NHR_CALL host_storage_find_events_tx(void *userdata,
                                                  event_t ***out_events,
                                                  size_t *out_count) {
     Nhr_Runtime *runtime = (Nhr_Runtime *)userdata;
-    return runtime && runtime->storage
+    storage_write_lock_acquire();
+    bool ok_ftx = runtime && runtime->storage
         ? storage_find_events_tx(scope, tx, out_events, out_count)
         : false;
+    storage_write_lock_release();
+    return ok_ftx;
 }
 
 static storage_insert_result_t NHR_CALL host_storage_upsert_replaceable(void *userdata,
@@ -155,7 +185,10 @@ static storage_insert_result_t NHR_CALL host_storage_upsert_replaceable(void *us
     result.result = STORAGE_ERROR;
     snprintf(result.error_message, sizeof(result.error_message), "not implemented");
     if (runtime && runtime->storage) {
-        return storage_upsert_replaceable(event, indexed_tags, indexed_tags_count);
+        storage_write_lock_acquire();
+        storage_insert_result_t r = storage_upsert_replaceable(event, indexed_tags, indexed_tags_count);
+        storage_write_lock_release();
+        return r;
     }
     return result;
 }
@@ -170,7 +203,10 @@ static storage_insert_result_t NHR_CALL host_storage_upsert_addressable(void *us
     result.result = STORAGE_ERROR;
     snprintf(result.error_message, sizeof(result.error_message), "not implemented");
     if (runtime && runtime->storage) {
-        return storage_upsert_addressable(event, d_tag_value, indexed_tags, indexed_tags_count);
+        storage_write_lock_acquire();
+        storage_insert_result_t r = storage_upsert_addressable(event, d_tag_value, indexed_tags, indexed_tags_count);
+        storage_write_lock_release();
+        return r;
     }
     return result;
 }

@@ -8,6 +8,9 @@
 #include "relay/connection_session.h"
 #include "storage.h"
 
+/* Forward declaration for event cache */
+typedef struct event_cache event_cache_t;
+
 /* ============================================================================
  * SUBSCRIPTION_MANAGER.H - Subscription Lifecycle Management
  * 
@@ -56,12 +59,46 @@ void subscription_manager_remove_connection(subscription_manager_t *manager,
                                             connection_id_t connection_id);
 
 /* Check if an event matches any subscription filters and deliver if so
- * BORROWS event - does NOT take ownership */
+ * BORROWS event - does NOT take ownership
+ * Optimized: the pubkey/kind indexes narrow candidates before full filter
+ * matching, and the event object is serialized once and reused for every
+ * delivery (only the ["EVENT", sub-id, ...] envelope is built per sub). */
 void subscription_manager_match_and_deliver(subscription_manager_t *manager,
                                             const event_t *event,  /* BORROWED */
                                             bool (*can_deliver)(const event_t *, connection_id_t, void *),
                                             void *can_deliver_ctx,
-                                            void (*send_event)(connection_id_t connection_id, const char *, const event_t *));
+                                            void (*send_event_json)(connection_id_t connection_id, const char *, const char *json));
+
+/* One matched delivery: fully serialized ["EVENT", sub-id, {...}] frame.
+ * Produced by match_collect (worker-safe under the manager lock); the veto
+ * (can_deliver) and socket send stay on the loop. */
+typedef struct {
+    connection_id_t connection_id;
+    char *sub_id;     /* OWNED */
+    char *frame_json; /* OWNED */
+} sub_delivery_t;
+
+/* Match + serialize only (no veto, no send): the fanout worker's entry
+ * point. BORROWS event. Returns heap array (caller frees with
+ * subscription_manager_free_deliveries); empty match yields NULL/0.
+ * Thread-safe against concurrent create/close/remove (manager lock). */
+void subscription_manager_match_collect(subscription_manager_t *manager,
+                                        const event_t *event,  /* BORROWED */
+                                        sub_delivery_t **out_deliveries,
+                                        size_t *out_count);
+
+/* Free a collect result (frames + ids + array). NULL-safe. */
+void subscription_manager_free_deliveries(sub_delivery_t *deliveries,
+                                          size_t count);
+
+/* Batch OK response - coalesce multiple OKs into single WS frame */
+void subscription_manager_batch_ok(subscription_manager_t *manager,
+                                    connection_id_t connection_id,
+                                    const char *const *event_ids,
+                                    size_t count,
+                                    bool accepted,
+                                    const char *message,
+                                    void (*send_json)(connection_id_t, const char *));
 
 /* Execute a stored query for a subscription.
  * BORROWS filters - caller retains ownership.
@@ -77,6 +114,7 @@ void subscription_manager_match_and_deliver(subscription_manager_t *manager,
  * Returns true to proceed, false to reject (caller should send CLOSED). */
 bool subscription_manager_query(subscription_manager_t *manager,
                                 storage_context_t *storage,
+                                event_cache_t *event_cache,
                                 connection_id_t connection_id,
                                 const char *sub,
                                 filter_t *filters,  /* BORROWED */
@@ -103,5 +141,12 @@ bool subscription_manager_query(subscription_manager_t *manager,
 /* Get subscription count for a connection */
 size_t subscription_manager_count_for_connection(subscription_manager_t *manager,
                                                  connection_id_t connection_id);
+
+/* Total live subscriptions (introspection / fanout fast path). */
+size_t subscription_manager_count_total(subscription_manager_t *manager);
+
+/* Public filter matching function for cache scan reuse.
+ * BORROWS filter and event - does NOT take ownership. */
+bool event_matches_filter(const filter_t *filter, const event_t *event);
 
 #endif /* SUBSCRIPTION_MANAGER_H_ */

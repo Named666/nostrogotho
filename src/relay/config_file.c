@@ -241,7 +241,9 @@ static const char *known_keys[] = {
     "max_event_content_length", "max_event_tags", "max_ws_message_length",
     "min_pow_difficulty", "created_at_lower_limit", "created_at_upper_limit",
     "limits", "hot_reload", "enabled",
-    "module_path",
+    "module_path", "cache", "capacity", "flush_ms", "flush_batch",
+    "ok_batch_size", "ok_batch_timeout_us", "durable_writes",
+    "threads", "validation_workers", "fanout_workers",
 };
 
 static bool is_known_key(const char *key, size_t len) {
@@ -399,6 +401,52 @@ bool relay_config_load(const char *path, relay_config_t *config, char *err,
                           errsz)) goto fail;
     }
 
+    /* cache.* scope (absent keeps compiled defaults; 0 is clamped to
+     * defaults by event_cache_create). */
+    {
+        const char *cache_b, *cache_e;
+        bool has_cache = find_object_span(doc, end, "cache", &cache_b, &cache_e);
+        if (!has_cache && find_key(doc, end, "cache")) {
+            snprintf(err, errsz, "cache: expected object");
+            free(doc);
+            return false;
+        }
+        if (has_cache) {
+            if (!apply_int(cache_b, cache_e, "capacity",
+                           &config->cache_capacity, err, errsz)) goto fail;
+            if (!apply_int(cache_b, cache_e, "flush_ms",
+                           &config->cache_flush_ms, err, errsz)) goto fail;
+            if (!apply_int(cache_b, cache_e, "flush_batch",
+                           &config->cache_flush_batch, err, errsz)) goto fail;
+            if (!apply_int(cache_b, cache_e, "ok_batch_size",
+                           &config->ok_batch_size, err, errsz)) goto fail;
+            if (!apply_int(cache_b, cache_e, "ok_batch_timeout_us",
+                           &config->ok_batch_timeout_us, err, errsz)) goto fail;
+            if (!apply_bool(cache_b, cache_e, "durable_writes",
+                           &config->durable_writes, err, errsz)) goto fail;
+        }
+    }
+
+    /* threads.* scope (absent keeps compiled defaults: 0 = disabled,
+     * single-threaded loop path). */
+    {
+        const char *threads_b, *threads_e;
+        bool has_threads = find_object_span(doc, end, "threads", &threads_b, &threads_e);
+        if (!has_threads && find_key(doc, end, "threads")) {
+            snprintf(err, errsz, "threads: expected object");
+            free(doc);
+            return false;
+        }
+        if (has_threads) {
+            if (!apply_int(threads_b, threads_e, "validation_workers",
+                           &config->threads_validation_workers, err,
+                           errsz)) goto fail;
+            if (!apply_int(threads_b, threads_e, "fanout_workers",
+                           &config->threads_fanout_workers, err,
+                           errsz)) goto fail;
+        }
+    }
+
     free(doc);
     return true;
 
@@ -409,37 +457,76 @@ fail:
 
 bool relay_config_write_defaults(const char *path) {
     FILE *f;
+    relay_config_t defaults;
     if (!path) return false;
     if (file_exists(path)) return false; /* never overwrite */
     f = fopen(path, "w");
     if (!f) return false;
+    /* Emit the compiled defaults instead of a second, hand-maintained copy
+     * of every literal: relay_config_init() is the single source of truth,
+     * so a default change can no longer drift between the runtime config
+     * and the generated file. The layout (key order, section nesting) and
+     * every value stay exactly as before. */
+    relay_config_init(&defaults);
     fprintf(f,
             "{\n"
-            "  \"database\": \"./nostrogotho.sqlite\",\n"
-            "  \"port\": 7447,\n"
-            "  \"service_url\": \"wss://relay.example.com\",\n"
-            "  \"verbosity\": 0,\n"
+            "  \"database\": \"%s\",\n"
+            "  \"port\": %d,\n"
+            "  \"service_url\": \"%s\",\n"
+            "  \"verbosity\": %d,\n"
             "  \"limits\": {\n"
-            "    \"max_subscriptions_per_connection\": 50,\n"
-            "    \"max_filters_per_subscription\": 10,\n"
-            "    \"max_subscription_id_length\": 100,\n"
-            "    \"max_query_limit\": 500,\n"
-            "    \"max_event_content_length\": 65536,\n"
-            "    \"max_event_tags\": 100,\n"
-            "    \"max_ws_message_length\": 5242880,\n"
-            "    \"min_pow_difficulty\": 0,\n"
-            "    \"created_at_lower_limit\": 0,\n"
-            "    \"created_at_upper_limit\": 900\n"
+            "    \"max_subscriptions_per_connection\": %d,\n"
+            "    \"max_filters_per_subscription\": %d,\n"
+            "    \"max_subscription_id_length\": %d,\n"
+            "    \"max_query_limit\": %d,\n"
+            "    \"max_event_content_length\": %d,\n"
+            "    \"max_event_tags\": %d,\n"
+            "    \"max_ws_message_length\": %d,\n"
+            "    \"min_pow_difficulty\": %d,\n"
+            "    \"created_at_lower_limit\": %lld,\n"
+            "    \"created_at_upper_limit\": %lld\n"
+            "  },\n"
+            "  \"cache\": {\n"
+            "    \"capacity\": %d,\n"
+            "    \"flush_ms\": %d,\n"
+            "    \"flush_batch\": %d,\n"
+            "    \"ok_batch_size\": %d,\n"
+            "    \"ok_batch_timeout_us\": %d,\n"
+            "    \"durable_writes\": %s\n"
+            "  },\n"
+            "  \"threads\": {\n"
+            "    \"validation_workers\": %d,\n"
+            "    \"fanout_workers\": %d\n"
             "  },\n"
             "  \"hot_reload\": {\n"
-            "    \"enabled\": false,\n"
-#ifdef _WIN32
-            "    \"module_path\": \"build/nostrogotho.dll\"\n"
-#else
-            "    \"module_path\": \"build/nostrogotho.so\"\n"
-#endif
+            "    \"enabled\": %s,\n"
+            "    \"module_path\": \"%s\"\n"
             "  }\n"
-            "}\n");
+            "}\n",
+            defaults.database_path,
+            defaults.port,
+            defaults.service_url,
+            defaults.verbosity,
+            defaults.max_subscriptions_per_connection,
+            defaults.max_filters_per_subscription,
+            defaults.max_subscription_id_length,
+            defaults.max_query_limit,
+            defaults.max_event_content_length,
+            defaults.max_event_tags,
+            defaults.max_ws_message_length,
+            defaults.min_pow_difficulty,
+            (long long)defaults.created_at_lower_limit,
+            (long long)defaults.created_at_upper_limit,
+            defaults.cache_capacity,
+            defaults.cache_flush_ms,
+            defaults.cache_flush_batch,
+            defaults.ok_batch_size,
+            defaults.ok_batch_timeout_us,
+            defaults.durable_writes ? "true" : "false",
+            defaults.threads_validation_workers,
+            defaults.threads_fanout_workers,
+            defaults.hot_reload_enabled ? "true" : "false",
+            defaults.hot_reload_module_path);
     if (fclose(f) != 0) return false;
     return file_exists(path);
 }

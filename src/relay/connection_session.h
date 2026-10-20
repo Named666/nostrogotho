@@ -7,6 +7,8 @@
 #include <time.h>
 #include <mongoose.h>
 #include "nostrogotho.h"
+#include "relay/connection_id.h"
+#include "runtime/validation_pool.h"
 
 /* ============================================================================
  * CONNECTION_SESSION.H - Connection/Session Abstraction
@@ -17,8 +19,7 @@
 
 typedef struct connection_session connection_session_t;
 
-/* Opaque connection ID type */
-typedef uintptr_t connection_id_t;
+/* Opaque connection ID type (see relay/connection_id.h) */
 
 /* Connection snapshot for hot-reload state preservation */
 typedef struct connection_snapshot {
@@ -79,6 +80,9 @@ void *connection_session_get_protocol_state(connection_session_t *session);
 /* Get connection ID */
 uintptr_t connection_session_get_id(connection_session_t *session);
 
+/* Async-validation reorder inbox (loop-thread only). NULL when no session. */
+vpool_inbox_t *connection_session_validation_inbox(connection_session_t *session);
+
 /* Get Mongoose connection */
 struct mg_connection *connection_session_get_mg_connection(connection_session_t *session);
 
@@ -94,5 +98,53 @@ size_t connection_session_snapshot(connection_snapshot_t *connections, size_t ca
 
 /* Restore connections from snapshot after hot-reload */
 bool connection_session_restore(const connection_snapshot_t *connections, size_t count);
+
+/* OK coalescing: enqueue OK for batch send */
+void connection_session_enqueue_ok(connection_session_t *session,
+                                   const char *event_id,
+                                   bool accepted,
+                                   const char *message);
+
+/* Flush a specific session's OK batch */
+void connection_session_flush_ok_batch(connection_session_t *session);
+
+/* Flush all expired OK batches (call from event loop) */
+void connection_session_flush_expired_ok_batches(void *arg);
+
+/* Durable-at-ack OKs: accepted-but-unflushed events wait here until the
+ * flush containing their sequence commits. Single-threaded: entries are
+ * appended in monotonic sequence order per connection and released in
+ * order. Bounded by the event-cache capacity (one entry per unflushed
+ * event at most); dropped with the session on disconnect. */
+typedef void (*connection_session_ok_fn)(connection_id_t connection_id,
+                                         const char *event_id,
+                                         bool accepted,
+                                         const char *message);
+
+/* Enqueue an OK that waits for durability (seq assigned by event cache) */
+void connection_session_enqueue_durable_ok(connection_session_t *session,
+                                           const char *event_id,
+                                           uint64_t seq);
+
+/* Send every pending durable OK with seq <= persisted_seq (in order) */
+void connection_session_flush_durable_oks(uint64_t persisted_seq,
+                                          connection_session_ok_fn send_ok);
+
+/* Pending durable OK count (introspection for tests/backpressure) */
+size_t connection_session_durable_pending_count(connection_session_t *session);
+
+/* wait_for_seq test barrier: at most one armed waiter per connection
+ * (later arms overwrite). Released from the flush path when the persisted
+ * sequence reaches the target; dropped with the session on disconnect. */
+typedef void (*connection_session_seq_fn)(connection_id_t connection_id,
+                                          uint64_t seq);
+
+/* Arm the barrier (overwrite any pending one) */
+void connection_session_arm_seq_waiter(connection_session_t *session,
+                                      uint64_t target_seq);
+
+/* Reply to every armed waiter with target <= persisted_seq, then disarm */
+void connection_session_release_seq_waiters(uint64_t persisted_seq,
+                                           connection_session_seq_fn send_synced);
 
 #endif /* CONNECTION_SESSION_H_ */

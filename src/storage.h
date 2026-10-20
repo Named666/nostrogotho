@@ -6,14 +6,20 @@
 
 /* ============================================================================
  * STORAGE.H - Event Storage Backend Interface
- * 
+ *
  * Defines the abstract storage interface that can be implemented by
  * different backends (SQLite3, PostgreSQL, etc.). Events are stored
  * persistently and queried via filters.
- * 
- * All storage operations are synchronous and NOT thread-safe. A mutex
- * should be used at the application level if concurrent access is needed.
- * 
+ *
+ * Threading: single-writer / multiple-reader. One SQLite write connection
+ * is owned by the storage writer thread; a second connection serves
+ * concurrent loop-thread reads (WAL). ALL write-connection uses must hold
+ * storage_write_lock: the writer holds it across whole flush transactions;
+ * the loop holds it across kind-handler sections and the durable fallback
+ * insert; NHR write shims take it per call. Recursive: a section may
+ * re-enter through a module shim. Reads never take it and never touch the
+ * write connection.
+ *
  * OWNERSHIP MODEL:
  * - storage_find_events() TRANSFERS ownership of returned events to CALLER
  *   (caller MUST call event_free() on each event, then free() the array)
@@ -119,6 +125,12 @@ typedef struct {
 
     /* Offset for pagination (0 = no offset) */
     size_t offset;
+
+    /* Full-text search term (NIP-50). When set, events whose content
+     * contains this term (case-insensitive substring match) will be
+     * included in results. This is applied as a SQL LIKE condition
+     * alongside the other scope filters. */
+    const char *search;
 } storage_event_scope_t;
 
 /* Legacy storage_event_predicate_t (delete_matching callback) deleted with
@@ -400,6 +412,20 @@ bool storage_find_ids_by_tags(const char *const *tag_names,
 /* Free ID list from storage_find_ids_by_tag or storage_find_ids_by_tags
  * OWNERSHIP: Caller owns the ID list, this frees it */
 void storage_free_id_list(char **ids, size_t count);
+
+/* Meta table helpers for event cache sequence persistence */
+uint64_t storage_load_max_seq(void);
+bool storage_save_max_seq(uint64_t max_seq);
+
+/* Single-writer lock for the write connection (recursive). Every
+ * write-connection use must hold it; see the threading contract above.
+ * No-op before storage init. */
+void storage_write_lock_acquire(void);
+void storage_write_lock_release(void);
+
+/* Save max_seq inside an explicit transaction (folds the meta write into
+ * the flush COMMIT: one flush = one fsync). BORROWS tx. */
+bool storage_save_max_seq_tx(storage_transaction_t *tx, uint64_t max_seq);
 
 /* ============================================================================
  * Backend Initialization

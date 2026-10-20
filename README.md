@@ -31,7 +31,7 @@ nostrogotho/
 │   ├── protocol/               Generic event/tag utilities
 │   ├── validation/          Event validation pipeline
 │   ├── subscriptions/       Subscription lifecycle + matching
-│   └── nips/                NIP capability modules (01, 09, 11, 13, 17, 26, 40, 42, 45, 62, 67)
+│   └── nips/                NIP capability modules (01, 09, 11, 13, 17, 26, 28, 40, 42, 45, 62, 67)
 │       ├── nip_capability.c/h  Capability registry + composition
 │       └── nip_template.c      New-NIP scaffold (excluded from build)
 ├── thirdparty/              Bundled dependencies
@@ -87,12 +87,11 @@ up its own database files.
 |---|---|---|
 | crypto | `tests/test_crypto.c` | 83 checks: SHA-256 NIST vectors; hex conversion edge cases; event-ID canonical serialization byte-identical to OS-hashed vectors; in-test libsecp256k1 signing vs `crypto.c` verification with tamper matrix; full `check_event` incl. NIP-26 delegation; `json_escape` table; NIP-13 difficulty |
 | sha256 | `tests/test_sha256.c` | FIPS 180-4 vectors (`""`, `"abc"`, 56-byte, 1M `'a'`) through the public `sha256()` API |
-| storage | `tests/test_storage.c` | `escape_like` boundaries; `filter_free` ownership |
+| storage | `tests/test_storage.c` | `escape_like` boundaries; `filter_release` ownership |
 | json_util | `tests/test_json_util.c` | 7 security regressions: 40-id filter intactness, ~65 KB builder boundedness, oversized-tag rejection, size prediction, hex64 enforcement, empty-filter defaults, builder number format |
 | json_fuzz | `tests/test_json_fuzz.c` | Deterministic structured fuzzing of `json_array_parse`, `json_parse_event`, `json_parse_filter` (200k mutated frames; bounds, free-safety, determinism, heap integrity). Reproduce case N: `build/test_json_fuzz 1 <seed> -v <N>` |
 | composition | `tests/test_nip_composition.c` | 47 checks of `nip_capability.c` rules with two conflicting mock policies per type |
 | hotreload | `tests/test_hotreload.c` + `tests/hr_test_policy.c` | Real module DLL build → load with ABI-symbol validation → policy check → rebuild with flipped policy while loaded → reload → new policy active; bad-ABI and missing-file refusal |
-| relay | `tests/test_relay.c` | Boot smoke test: storage init + `relay_create` + listen on `:7457` |
 
 ### Node.js suites (`node tests/<script>`, helpers in `tests/relay.js`)
 
@@ -117,6 +116,26 @@ The suites have caught real bugs: a NIP-26 delegation-verification bypass
 kind-handler composition, unindexed stored tag queries, and silent filter-list
 truncation -- all fixed with regression coverage above.
 
+### Follow feeds at scale
+
+A NIP-02 kind-3 follow list holds hundreds to thousands of `p` tags, and
+the feed a client builds from it is the query that matters. Measured on
+the dev box (`nob -bench`, the follow-list bench):
+
+| Workload | Result |
+|---|---|
+| One list of 10,900 follows | published, fetched back with every tag intact |
+| 100 users x 10,000 follows (1M tag-index rows) | published, reverse `#p` returns every author's list |
+| Feed of 4,000 follows (one note each) | 52-91 ms -- inside the 100 ms budget |
+| Feed of 10,000 follows | 110-176 ms -- over budget (the cost is linear: ~12-20 us per follow) |
+
+Reaching that took four fixes in the query path: filter authors are
+matched through a hash index instead of a linear scan, an author-scoped
+query forces the pubkey index instead of walking every event of that
+kind, the cache scan stops at the persisted frontier (the storage query
+already covers the rest), and the per-event JSON buffer no longer
+allocates 64 KiB (and no longer leaks it).
+
 ## Configuration
 
 | Option | Environment Variable | Default | Description |
@@ -132,7 +151,7 @@ Run `.\build\main.exe --help` for the built executable's options.
 
 ## NIP Support Status
 
-The relay implements 11 NIPs via the capability interface. Status as of 2026-09-26:
+The relay implements 12 NIPs via the capability interface. Status as of 2026-10-19:
 
 | NIP | Title | Capabilities | Status |
 |-----|-------|--------------|--------|
@@ -142,13 +161,16 @@ The relay implements 11 NIPs via the capability interface. Status as of 2026-09-
 | 13 | Proof of Work | lifecycle + publication_policy (PoW) | ✅ Complete |
 | 17 | Private Direct Messages | delivery_policy + protocol_response (auth hint) | ✅ Complete |
 | 26 | Delegated Event Signing | publication_policy (delegation) | ✅ Complete |
+| 28 | Public Chat Channels | kind_handler (kinds 40-44 validation) | ✅ Complete |
 | 40 | Expiration Timestamp | publication_policy + delivery_policy + maintenance (expiry/GC) | ✅ Complete |
 | 42 | Client Authentication | lifecycle + connection + message_intercept + publication_policy + delivery_policy (kind-4 DM gating) + query_policy (DM early-reject) + protocol_response (challenge) | ✅ Complete |
 | 45 | Event Counts | protocol_response (COUNT) | ✅ Complete |
 | 62 | Request to Vanish | kind_handler (kind 62 vanish) | ✅ Complete |
 | 67 | EOSE Completeness Hint | protocol_response (EOSE hints) | ✅ Complete |
 
-**Target `supported_nips`:** `[1, 9, 11, 13, 17, 26, 40, 42, 45, 62, 67]`
+NIP-28 is relay-side validation only. Kind 40 `content` must be a JSON object; kinds 41/42/43 require at least one non-empty `e` tag (marker-agnostic, with no referent lookup); kind 44 requires at least one non-empty `p` tag. Kind 41 events are stored and queried as normal events — there is no latest-per-channel replacement. The NIP-42 write gate still applies.
+
+**NIP-11 `supported_nips`:** `[1, 5, 9, 10, 11, 12, 13, 17, 18, 20, 25, 26, 28, 32, 38, 40, 42, 45, 51, 62, 67, 70, 88]`
 
 All NIPs are implemented as single-file capability providers in `src/nips/nipXX.c` with self-registration. No per-NIP headers, no `*_capability.*` split, no `nip_plugin_t` — deleted. `nip_capability.h` holds the registry plus the kind-handler result type and the nip26/nip42 decls shared with core code.
 
@@ -196,6 +218,7 @@ time ranges, and content search; stored events are delivered before EOSE.
 | 16 | Supported | Replaces older events for replaceable event kinds. |
 | 17 | Supported | Restricts gift-wrap delivery, including stored query replay, to authenticated `p`-tag recipients. |
 | 26 | Supported | Verifies delegation signatures and delegation conditions. |
+| 28 | Supported | Supports kinds 40-44 with relay-side validation; kind 41 events are stored as normal events (no per-channel replacement). |
 | 33 | Supported | Replaces parameterized replaceable events using their `d` tag. |
 | 40 | Supported | Omits expired events from stored event queries. |
 | 42 | Supported | Issues cryptographically random single-use challenges and verifies signed client authentication events with relay-tag binding (wrong-relay and tagless AUTH is rejected; replays fail). Kind-4 DMs are gated per-event to authenticated participants (author or `p` tag) across live, stored, and COUNT queries, with query-time early rejection. |
@@ -208,9 +231,9 @@ time ranges, and content search; stored events are delivered before EOSE.
 
 Protocol policy is isolated under [src/nips](src/nips). `server.c` owns the
 Mongoose event loop, WebSocket framing, subscription lifecycle, and dispatch;
-NIP modules own protocol-specific decisions. Every supported server-side NIP has
-its own implementation and header: `nip09`, `nip11`, `nip13`, `nip17`, `nip33`,
-`nip62`, and `nip40`/`nip45`/`nip67`. Shared event-tag inspection lives in
+NIP modules own protocol-specific decisions. NIP implementations include
+`nip09`, `nip11`, `nip13`, `nip17`, `nip28`, `nip33`, `nip62`, and
+`nip40`/`nip45`/`nip67`. Shared event-tag inspection lives in
 `nip_event`. Add new NIP behavior in this directory and expose a small,
 documented interface rather than growing the transport loop.
 

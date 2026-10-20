@@ -65,26 +65,48 @@ void event_free(event_t *ev) {
     free(ev);
 }
 
-/* ============================================================================
- * Filter Allocation and Deallocation
- * ============================================================================ */
+/* event_dup - Deep-copy an event onto the heap. The single deep-copy
+ * implementation in the codebase: the event cache and the worker threads
+ * both use it to take ownership across a handoff. */
+event_t *event_dup(const event_t *src) {
+    event_t *dst;
+    if (!src) return NULL;
 
-/* filter_alloc - Allocate a new zero-initialized filter structure
- * 
- * Creates a new filter_t on the heap with all fields initialized to zero:
- * pointer arrays are NULL, counts are 0, and limit defaults to 0.
- * 
- * Returns: pointer to new filter_t on success, NULL on malloc failure
- * 
- * Caller responsibility: Must call filter_free() to release memory
- */
-filter_t *filter_alloc(void) {
-    filter_t *f = (filter_t *)malloc(sizeof(filter_t));
-    if (!f) return NULL;
-    
-    memset(f, 0, sizeof(filter_t));
-    return f;
+    dst = event_alloc();
+    if (!dst) return NULL;
+
+    memcpy(dst->id, src->id, sizeof(dst->id));
+    memcpy(dst->pubkey, src->pubkey, sizeof(dst->pubkey));
+    memcpy(dst->sig, src->sig, sizeof(dst->sig));
+    dst->created_at = src->created_at;
+    dst->kind = src->kind;
+
+    if (src->tags_json && src->tags_json_len > 0) {
+        dst->tags_json = (char *)malloc(src->tags_json_len + 1);
+        if (!dst->tags_json) {
+            event_free(dst);
+            return NULL;
+        }
+        memcpy(dst->tags_json, src->tags_json, src->tags_json_len + 1);
+        dst->tags_json_len = src->tags_json_len;
+    }
+
+    if (src->content && src->content_len > 0) {
+        dst->content = (char *)malloc(src->content_len + 1);
+        if (!dst->content) {
+            event_free(dst);
+            return NULL;
+        }
+        memcpy(dst->content, src->content, src->content_len + 1);
+        dst->content_len = src->content_len;
+    }
+
+    return dst;
 }
+
+/* ============================================================================
+ * Filter Deallocation
+ * ============================================================================ */
 
 /* filter_release - Release a filter's dynamically allocated fields
  *
@@ -112,6 +134,10 @@ void filter_release(filter_t *f) {
         f->authors_count = 0;
     }
 
+    free(f->author_slots);
+    f->author_slots = NULL;
+    f->author_slots_mask = 0;
+
     if (f->kinds) {
         free(f->kinds);
         f->kinds = NULL;
@@ -133,23 +159,106 @@ void filter_release(filter_t *f) {
     }
 }
 
-/* filter_free - Free a filter and all its dynamically allocated memory
- * 
- * Recursively frees all arrays and strings within a filter:
- * - Frees each id string, then ids array
- * - Frees each author string, then authors array
- * - Frees kinds array
- * - Frees each tag and tags array
- * - Frees search string
- * - Frees the filter structure itself
- * 
- * Args: f - pointer to filter (NULL-safe, does nothing if NULL)
+/* ============================================================================
+ * Author membership index
+ * ============================================================================
+ *
+ * A filter's author values are 64-char lowercase hex (the parser rejects
+ * anything else), so their first 16 bytes carry 64 bits of entropy: enough
+ * to hash them. The index turns "is this event's author in the filter?"
+ * from a scan over every author into one probe.
+ *
+ * The matching path runs once per event per filter, so this is the
+ * difference between a follow feed of a few thousand people arriving in
+ * milliseconds and arriving in seconds.
  */
-void filter_free(filter_t *f) {
-    if (!f) return;
 
-    filter_release(f);
-    free(f);
+/* Author values shorter than this cannot be hashed safely (the hash reads
+ * the first 16 bytes). Such a filter keeps the linear scan. */
+#define FILTER_AUTHOR_HASH_BYTES 16
+
+/* author_hash - Hash a 64-char hex value by its leading bytes.
+ *
+ * Reads FILTER_AUTHOR_HASH_BYTES bytes: callers guarantee the value is
+ * long enough (the parser's values are 64 chars).
+ */
+static uint64_t author_hash(const char *value) {
+    uint64_t low, high;
+    memcpy(&low, value, 8);
+    memcpy(&high, value + 8, 8);
+    uint64_t h = low ^ (high * 0x9E3779B97F4A7C15ULL);
+    h ^= h >> 29;
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= h >> 32;
+    return h;
+}
+
+/* filter_build_author_index - Build the author membership index.
+ *
+ * Returns true when the index was built. A filter without authors, or with
+ * an author value too short to hash, keeps the linear scan (the matcher
+ * falls back to it).
+ */
+bool filter_build_author_index(filter_t *f) {
+    if (!f) return false;
+    free(f->author_slots);
+    f->author_slots = NULL;
+    f->author_slots_mask = 0;
+    if (!f->authors || f->authors_count == 0) return false;
+
+    for (size_t i = 0; i < f->authors_count; i++) {
+        if (!f->authors[i] || strlen(f->authors[i]) < FILTER_AUTHOR_HASH_BYTES) {
+            return false;
+        }
+    }
+
+    size_t slots = 16;
+    while (slots < f->authors_count * 2) slots *= 2;
+    uint32_t *table = (uint32_t *)calloc(slots, sizeof(uint32_t));
+    if (!table) return false;
+
+    for (size_t i = 0; i < f->authors_count; i++) {
+        size_t slot = (size_t)author_hash(f->authors[i]) & (slots - 1);
+        while (table[slot] != 0) {
+            slot = (slot + 1) & (slots - 1);
+        }
+        table[slot] = (uint32_t)(i + 1);
+    }
+
+    f->author_slots = table;
+    f->author_slots_mask = slots - 1;
+    return true;
+}
+
+/* filter_has_author - Is `pubkey` one of the filter's authors?
+ *
+ * A filter value matches when it is a prefix of the pubkey (the values the
+ * parser accepts are full 64-char hex, so this is an exact match). With an
+ * index the answer is one probe; without one it is a scan.
+ */
+bool filter_has_author(const filter_t *f, const char *pubkey) {
+    if (!f || !f->authors || f->authors_count == 0) return true;
+    if (!pubkey) return false;
+
+    if (f->author_slots) {
+        /* The hash reads 16 bytes: a shorter pubkey cannot be hashed (and
+         * cannot match a 64-char filter value either). */
+        if (memchr(pubkey, '\0', FILTER_AUTHOR_HASH_BYTES) != NULL) {
+            return false;
+        }
+        size_t slot = (size_t)author_hash(pubkey) & f->author_slots_mask;
+        while (f->author_slots[slot] != 0) {
+            const char *value = f->authors[f->author_slots[slot] - 1];
+            if (strncmp(pubkey, value, strlen(value)) == 0) return true;
+            slot = (slot + 1) & f->author_slots_mask;
+        }
+        return false;
+    }
+
+    for (size_t i = 0; i < f->authors_count; i++) {
+        if (strncmp(pubkey, f->authors[i], strlen(f->authors[i])) == 0) return true;
+    }
+    return false;
 }
 
 /* ============================================================================
@@ -212,55 +321,4 @@ void tag_free(tag_t *tag) {
     if (!tag) return;
     tag_release(tag);
     free(tag);
-}
-
-/* ============================================================================
- * Tag Array Allocation and Deallocation
- * ============================================================================ */
-
-/* tags_array_alloc - Allocate a tags array with capacity for tag_count tags
- * 
- * Creates a new tags_array_t with a pre-allocated tags array. The array is
- * initialized with count=0 (no tags yet), but can hold up to tag_count
- * tag_t structures.
- * 
- * Args: tag_count - maximum number of tags this array can hold
- * Returns: pointer to new tags_array_t on success, NULL on malloc failure
- * 
- * Caller responsibility: Must call tags_array_free() to release memory
- */
-tags_array_t *tags_array_alloc(size_t tag_count) {
-    tags_array_t *tags = (tags_array_t *)malloc(sizeof(tags_array_t));
-    if (!tags) return NULL;
-    
-    tags->tags = (tag_t *)malloc(tag_count * sizeof(tag_t));
-    if (!tags->tags) {
-        free(tags);
-        return NULL;
-    }
-    
-    tags->count = 0;
-    memset(tags->tags, 0, tag_count * sizeof(tag_t));
-    return tags;
-}
-
-/* tags_array_free - Free a tags array and all its contained tags
- * 
- * Recursively releases a tags_array_t and all its contents:
- * - Frees each tag_t in the tags array
- * - Frees the tags array itself
- * - Frees the tags_array_t structure
- * 
- * Args: tags - pointer to tags array (NULL-safe, does nothing if NULL)
- */
-void tags_array_free(tags_array_t *tags) {
-    if (!tags) return;
-    
-    if (tags->tags) {
-        for (size_t i = 0; i < tags->count; i++) {
-            tag_release(&tags->tags[i]);
-        }
-        free(tags->tags);
-    }
-free(tags);
 }

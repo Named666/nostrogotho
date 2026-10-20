@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "runtime/threadsync.h"
 #include "json_util.h"
 #include "log.h"
 #include <sqlite3.h>
@@ -16,11 +17,48 @@
  * - PRAGMA configurations for performance
  * - Support for full-text search via LIKE clause
  * 
- * Thread safety: NOT thread-safe; mutex required at application level
+ * Thread safety: single-writer/multiple-reader. Exactly one thread owns
+ * all writes (the storage writer; rare synchronous kind-handler writes on
+ * the loop take storage_write_lock). Reads never touch the write
+ * connection. See storage_write_lock_acquire.
  * ============================================================================ */
 
-/* Global SQLite3 connection (single instance) */
+/* Write connection: SOLE writer (storage writer thread, plus loop-held
+ * kind-handler sections under storage_write_lock). Never touched by
+ * readers. */
 static sqlite3 *db_conn = NULL;
+
+/* Read connection: loop-thread REQ/history reads run here concurrently
+ * with writer commits (WAL). Prepared fresh per call (no shared stmts);
+ * never written. Opened lazily on first read (post-init, loop only). */
+static sqlite3 *db_read_conn = NULL;
+static char db_dsn_copy[1024] = {0};
+
+/* Single recursive write lock for the write connection. Held across whole
+ * flush transactions (writer) and whole kind-handler sections (loop), plus
+ * briefly by NHR write shims and the durable fallback insert. Recursive:
+ * a handler under the relay section may re-enter through a module shim. */
+static rmutex_t storage_write_lock;
+static bool storage_write_lock_live = false;
+
+void storage_write_lock_acquire(void) {
+    if (storage_write_lock_live) rmutex_lock(&storage_write_lock);
+}
+
+void storage_write_lock_release(void) {
+    if (storage_write_lock_live) rmutex_unlock(&storage_write_lock);
+}
+
+/* Prepared statements cache for batch operations */
+static sqlite3_stmt *stmt_insert_event = NULL;
+static sqlite3_stmt *stmt_insert_tag_index = NULL;
+static sqlite3_stmt *stmt_delete_event = NULL;
+static sqlite3_stmt *stmt_delete_tag_index = NULL;
+
+/* Forward declarations */
+static void storage_free_prepared_statements(void);
+static bool storage_prepare_statements(void);
+static void storage_deinit_sqlite3(void);
 
 /* Parameter types for bound SQL statements. All values are borrowed
  * (e.g. they point into a filter_t) and are never freed here. The legacy
@@ -74,6 +112,107 @@ static bool append_condition(char *conditions, size_t conditions_size,
  *
  * Returns: true on success, false on buffer/parameter overflow or error
  */
+
+/* Bound-variable budget for scope queries. A follow-feed author chunk is
+ * 255 authors + kinds + timestamp bounds (~259), so it must exceed 256;
+ * 512 stays under the vendored SQLite variable cap (999, sqlite3.c). */
+#define STORAGE_MAX_QUERY_PARAMS 512
+
+/* event_from_clause - FROM clause for a scope query.
+ *
+ * An author-scoped query must use the pubkey index. Without the hint
+ * SQLite picks the kind index and walks every event of that kind: a feed
+ * query for 256 followed authors then cost O(relay size) instead of
+ * O(followed authors) -- 23ms against 20k events where the indexed plan
+ * took 0ms. A query without an author list keeps the kind index (that is
+ * the "latest events" shape, where the kind index is the right one).
+ *
+ * Deep-feed exception (find_events_time_plan below): when a feed's follows
+ * each have many posts, scanning every matching row and sorting costs
+ * O(authors * posts-per-author), while walking (kind, created_at DESC) and
+ * filtering authors costs O(limit / author-density). The time plan runs
+ * first with a bounded window and falls back to this pubkey plan whenever
+ * the window cannot prove the page complete.
+ */
+static const char *event_from_clause(const storage_event_scope_t *scope) {
+    if (!scope) return "FROM event";
+    if (scope->pubkey || (scope->pubkeys && scope->pubkeys_count > 0)) {
+        return "FROM event INDEXED BY pubkeyprefix";
+    }
+    return "FROM event";
+}
+
+/* Time-plan window bounds: how many newest same-kind events the fast path
+ * may walk before giving up and using the pubkey index. */
+#define STORAGE_TIME_PLAN_MIN_WINDOW 4096
+#define STORAGE_TIME_PLAN_MAX_WINDOW 65536
+
+/* scope_can_use_time_plan - Author-scoped page with a single kind.
+ *
+ * Restricted to the plain feed shape (authors + kind + time window +
+ * limit): tag filters and NIP-50 search keep the original plan so their
+ * semantics are untouched. COUNT (limit 0) and OFFSET also stay on the
+ * original plan.
+ */
+static bool scope_can_use_time_plan(const storage_event_scope_t *scope) {
+    if (!scope || scope->limit == 0 || scope->offset > 0) return false;
+    if (scope->tag_count > 0 || scope->search) return false;
+    if (!scope->pubkey && (!scope->pubkeys || scope->pubkeys_count == 0)) return false;
+    if (scope->has_kind) return true;
+    return scope->kinds && scope->kinds_count == 1;
+}
+
+static size_t time_plan_window(const storage_event_scope_t *scope) {
+    size_t window = STORAGE_TIME_PLAN_MIN_WINDOW;
+    if (scope->limit > 0 && scope->limit * 16 > window) window = scope->limit * 16;
+    if (window > STORAGE_TIME_PLAN_MAX_WINDOW) window = STORAGE_TIME_PLAN_MAX_WINDOW;
+    return window;
+}
+
+/* build_time_window_floor - "created_at >= <window floor>" condition.
+ *
+ * The floor is the created_at of the window-th newest event of the same
+ * kind (bounded by the scope's own time window), or INT64_MIN when the
+ * kind has fewer rows than the window. Written as a literal-only subquery
+ * so the outer statement's parameter order is untouched.
+ */
+static bool build_time_window_floor(const storage_event_scope_t *scope,
+                                    size_t window,
+                                    char *out, size_t out_size) {
+    int kind = scope->has_kind ? scope->kind : scope->kinds[0];
+    char inner[768];
+    int n = snprintf(inner, sizeof(inner),
+                     "SELECT created_at FROM event INDEXED BY kindtimeidx WHERE kind = %d",
+                     kind);
+    if (n < 0 || (size_t)n >= sizeof(inner)) return false;
+    if (scope->has_created_at_before) {
+        n += snprintf(inner + n, sizeof(inner) - (size_t)n,
+                      " AND created_at < %lld", (long long)scope->created_at_before);
+    }
+    if (n < 0 || (size_t)n >= sizeof(inner)) return false;
+    if (scope->has_created_at_at_or_before) {
+        n += snprintf(inner + n, sizeof(inner) - (size_t)n,
+                      " AND created_at <= %lld", (long long)scope->created_at_at_or_before);
+    }
+    if (n < 0 || (size_t)n >= sizeof(inner)) return false;
+    if (scope->has_created_at_after) {
+        n += snprintf(inner + n, sizeof(inner) - (size_t)n,
+                      " AND created_at > %lld", (long long)scope->created_at_after);
+    }
+    if (n < 0 || (size_t)n >= sizeof(inner)) return false;
+    if (scope->has_created_at_at_or_after) {
+        n += snprintf(inner + n, sizeof(inner) - (size_t)n,
+                      " AND created_at >= %lld", (long long)scope->created_at_at_or_after);
+    }
+    if (n < 0 || (size_t)n >= sizeof(inner)) return false;
+    n += snprintf(inner + n, sizeof(inner) - (size_t)n,
+                  " ORDER BY created_at DESC LIMIT 1 OFFSET %zu", window - 1);
+    if (n < 0 || (size_t)n >= sizeof(inner)) return false;
+    int written = snprintf(out, out_size,
+                           "created_at >= COALESCE((%s), -9223372036854775807)", inner);
+    return written > 0 && (size_t)written < out_size;
+}
+
 static bool build_where_clause(const storage_event_scope_t *scope,
                                char *conditions, size_t conditions_size,
                                param_t *params, size_t *param_count,
@@ -303,6 +442,23 @@ static bool build_where_clause(const storage_event_scope_t *scope,
         }
     }
 
+    /* NIP-50 search term: match against event content via LIKE */
+    if (scope->search && scope->search[0]) {
+        if (*param_count >= max_params) return false;
+        if (!append_condition(conditions, conditions_size, "content LIKE ?", &first)) return false;
+        /* Wrap the search term in % wildcards for substring matching */
+        size_t search_len = strlen(scope->search);
+        char *like_term = (char *)malloc(search_len + 3);
+        if (!like_term) return false;
+        like_term[0] = '%';
+        memcpy(like_term + 1, scope->search, search_len);
+        like_term[search_len + 1] = '%';
+        like_term[search_len + 2] = '\0';
+        params[*param_count].type = PARAM_TYPE_STRING;
+        params[*param_count].value.string = like_term;
+        (*param_count)++;
+    }
+
     return true;
 }
 
@@ -310,16 +466,69 @@ static bool build_where_clause(const storage_event_scope_t *scope,
  * pairs; interpretation of those pairs belongs to NIP-level query code. */
 static bool index_event_tag(const char *event_id, const char *tag_name,
                             const char *tag_value) {
-    sqlite3_stmt *stmt = NULL;
-    const char *sql = "INSERT OR IGNORE INTO event_tag_index (event_id, tag_name, tag_value) VALUES (?, ?, ?)";
     if (!db_conn || !event_id || !tag_name || !tag_value) return false;
-    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) return false;
-    sqlite3_bind_text(stmt, 1, event_id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, tag_name, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, tag_value, -1, SQLITE_TRANSIENT);
-    bool ok = sqlite3_step(stmt) == SQLITE_DONE;
-    sqlite3_finalize(stmt);
-    return ok;
+    if (!stmt_insert_tag_index) return false;
+    sqlite3_reset(stmt_insert_tag_index);
+    sqlite3_clear_bindings(stmt_insert_tag_index);
+    sqlite3_bind_text(stmt_insert_tag_index, 1, event_id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_insert_tag_index, 2, tag_name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_insert_tag_index, 3, tag_value, -1, SQLITE_TRANSIENT);
+    return sqlite3_step(stmt_insert_tag_index) == SQLITE_DONE;
+}
+
+/* Prepared statement management for batch operations */
+static void storage_free_prepared_statements(void) {
+    if (stmt_insert_event) {
+        sqlite3_finalize(stmt_insert_event);
+        stmt_insert_event = NULL;
+    }
+    if (stmt_insert_tag_index) {
+        sqlite3_finalize(stmt_insert_tag_index);
+        stmt_insert_tag_index = NULL;
+    }
+    if (stmt_delete_event) {
+        sqlite3_finalize(stmt_delete_event);
+        stmt_delete_event = NULL;
+    }
+    if (stmt_delete_tag_index) {
+        sqlite3_finalize(stmt_delete_tag_index);
+        stmt_delete_tag_index = NULL;
+    }
+}
+
+static bool storage_prepare_statements(void) {
+    if (!db_conn) return false;
+    
+    const char *insert_event_sql = 
+        "INSERT INTO event (id, pubkey, created_at, kind, tags, content, sig) VALUES (?, ?, ?, ?, ?, ?, ?)";
+    const char *insert_tag_sql = 
+        "INSERT OR IGNORE INTO event_tag_index (event_id, tag_name, tag_value) VALUES (?, ?, ?)";
+    const char *delete_event_sql = 
+        "DELETE FROM event WHERE id = ?";
+    const char *delete_tag_sql = 
+        "DELETE FROM event_tag_index WHERE event_id = ?";
+    
+    if (sqlite3_prepare_v2(db_conn, insert_event_sql, -1, &stmt_insert_event, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "Failed to prepare insert_event: %s", sqlite3_errmsg(db_conn));
+        storage_free_prepared_statements();
+        return false;
+    }
+    if (sqlite3_prepare_v2(db_conn, insert_tag_sql, -1, &stmt_insert_tag_index, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "Failed to prepare insert_tag_index: %s", sqlite3_errmsg(db_conn));
+        storage_free_prepared_statements();
+        return false;
+    }
+    if (sqlite3_prepare_v2(db_conn, delete_event_sql, -1, &stmt_delete_event, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "Failed to prepare delete_event: %s", sqlite3_errmsg(db_conn));
+        storage_free_prepared_statements();
+        return false;
+    }
+    if (sqlite3_prepare_v2(db_conn, delete_tag_sql, -1, &stmt_delete_tag_index, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "Failed to prepare delete_tag_index: %s", sqlite3_errmsg(db_conn));
+        storage_free_prepared_statements();
+        return false;
+    }
+    return true;
 }
 
 /* Legacy single-tag lookup (find_ids_by_tag_sqlite3/free_id_list_sqlite3)
@@ -416,13 +625,15 @@ char *escape_like(const char *str, size_t len) {
  * Database columns retrieved: id, pubkey, created_at, kind, tags, content, sig
  */
 static event_t *get_event_by_id(const char *id) {
-    if (!db_conn || !id) return NULL;
-    
+    /* Loop-thread read: runs on the read connection concurrently with
+     * writer commits (WAL). */
+    if (!db_read_conn || !id) return NULL;
+
     const char *sql = "SELECT id, pubkey, created_at, kind, tags, content, sig FROM event WHERE id = ?";
     sqlite3_stmt *stmt = NULL;
-    
-    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        log_storage_error("GET_EVENT", "SQL error: %s", sqlite3_errmsg(db_conn));
+
+    if (sqlite3_prepare_v2(db_read_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        log_storage_error("GET_EVENT", "SQL error: %s", sqlite3_errmsg(db_read_conn));
         return NULL;
     }
     
@@ -499,25 +710,20 @@ static storage_insert_result_t insert_record(const event_t *ev,
     snprintf(result.error_message, sizeof(result.error_message), "not implemented");
     
     if (!db_conn || !ev) return result;
+    if (!stmt_insert_event) return result;
     
-    const char *sql = "INSERT INTO event (id, pubkey, created_at, kind, tags, content, sig) VALUES (?, ?, ?, ?, ?, ?, ?)";
-    sqlite3_stmt *stmt = NULL;
+    sqlite3_reset(stmt_insert_event);
+    sqlite3_clear_bindings(stmt_insert_event);
     
-    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        log_storage_error("INSERT", "SQL error: %s", sqlite3_errmsg(db_conn));
-        snprintf(result.error_message, sizeof(result.error_message), "SQL error: %s", sqlite3_errmsg(db_conn));
-        return result;
-    }
+    sqlite3_bind_text(stmt_insert_event, 1, ev->id, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_insert_event, 2, ev->pubkey, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt_insert_event, 3, (sqlite3_int64)ev->created_at);
+    sqlite3_bind_int(stmt_insert_event, 4, ev->kind);
+    sqlite3_bind_text(stmt_insert_event, 5, ev->tags_json ? ev->tags_json : "[]", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_insert_event, 6, ev->content ? ev->content : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt_insert_event, 7, ev->sig, -1, SQLITE_TRANSIENT);
     
-    sqlite3_bind_text(stmt, 1, ev->id, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, ev->pubkey, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int64(stmt, 3, (sqlite3_int64)ev->created_at);
-    sqlite3_bind_int(stmt, 4, ev->kind);
-    sqlite3_bind_text(stmt, 5, ev->tags_json ? ev->tags_json : "[]", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 6, ev->content ? ev->content : "", -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 7, ev->sig, -1, SQLITE_TRANSIENT);
-    
-    int step_result = sqlite3_step(stmt);
+    int step_result = sqlite3_step(stmt_insert_event);
     if (step_result == SQLITE_DONE) {
         result.result = STORAGE_OK;
     } else if (step_result == SQLITE_CONSTRAINT) {
@@ -527,8 +733,6 @@ static storage_insert_result_t insert_record(const event_t *ev,
         result.result = STORAGE_ERROR;
         snprintf(result.error_message, sizeof(result.error_message), "SQL error: %s", sqlite3_errmsg(db_conn));
     }
-    
-    sqlite3_finalize(stmt);
 
     /* Index generic tag key/value pairs only after the event row exists so
      * the foreign key is satisfied. */
@@ -754,31 +958,123 @@ static event_t **materialize_events(sqlite3_stmt *stmt, size_t *out_count) {
         events[*out_count] = ev;
         (*out_count)++;
     }
-    
     return events;
 }
 
-/* storage_find_events - Find events matching scope */
+/* run_find_sql - prepare/bind/step one SELECT built by the find paths.
+ * OWNERSHIP: on success *out_events owns the rows (caller frees each and
+ * the array); on failure nothing is allocated. */
+static bool run_find_sql(const char *sql, const param_t *params, size_t param_count,
+                         event_t ***out_events, size_t *out_count) {
+    *out_events = NULL;
+    *out_count = 0;
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db_read_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_read_conn));
+        return false;
+    }
+
+    for (size_t i = 0; i < param_count; i++) {
+        if (params[i].type == PARAM_TYPE_NUMBER) {
+            sqlite3_bind_int(stmt, i + 1, params[i].value.number);
+        } else {
+            sqlite3_bind_text(stmt, i + 1, params[i].value.string, -1, SQLITE_TRANSIENT);
+        }
+    }
+
+    event_t **events = materialize_events(stmt, out_count);
+    sqlite3_finalize(stmt);
+    if (!events) {
+        *out_count = 0;
+        return false;
+    }
+    *out_events = events;
+    return true;
+}
+
+/* find_events_time_plan - Walk (kind, created_at DESC) and keep author
+ * matches until `limit` rows or the window floor is reached.
+ *
+ * Returns true only when the walk produced a FULL page: all `limit` rows
+ * sit inside the newest `window` same-kind events, so any older author
+ * match would sort below them and the page is exact. A short page proves
+ * nothing (older matches may exist outside the window), so the caller
+ * falls back to the pubkey-index plan. */
+static bool find_events_time_plan(const storage_event_scope_t *scope,
+                                  event_t ***out_events, size_t *out_count) {
+    char conditions[2048];
+    param_t params[STORAGE_MAX_QUERY_PARAMS];
+    size_t param_count = 0;
+    if (!build_where_clause(scope, conditions, sizeof(conditions), params,
+                            &param_count, STORAGE_MAX_QUERY_PARAMS)) {
+        return false;
+    }
+
+    char floor[1024];
+    if (!build_time_window_floor(scope, time_plan_window(scope), floor, sizeof(floor))) {
+        return false;
+    }
+
+    char sql[4096];
+    if (conditions[0]) {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id, pubkey, created_at, kind, tags, content, sig "
+                 "FROM event INDEXED BY kindtimeidx WHERE %s AND %s "
+                 "ORDER BY created_at DESC LIMIT %zu",
+                 conditions, floor, scope->limit);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "SELECT id, pubkey, created_at, kind, tags, content, sig "
+                 "FROM event INDEXED BY kindtimeidx WHERE %s "
+                 "ORDER BY created_at DESC LIMIT %zu",
+                 floor, scope->limit);
+    }
+
+    event_t **events = NULL;
+    size_t count = 0;
+    if (!run_find_sql(sql, params, param_count, &events, &count)) return false;
+    if (count == scope->limit) {
+        *out_events = events;
+        *out_count = count;
+        return true;
+    }
+    for (size_t i = 0; i < count; i++) event_free(events[i]);
+    free(events);
+    return false;
+}
+
+/* storage_find_events - Find events matching scope.
+ * Loop-thread read on the read connection (see get_event_by_id). */
 bool storage_find_events(const storage_event_scope_t *scope,
                          event_t ***out_events, size_t *out_count) {
-    if (!db_conn || !out_events || !out_count) return false;
-    
+    if (!db_read_conn || !out_events || !out_count) return false;
+
+    /* Deep author feeds: try the time walk first (see find_events_time_plan);
+     * it returns only a proven-complete page, so falling through to the
+     * pubkey plan below is always correct. */
+    if (scope_can_use_time_plan(scope) &&
+        find_events_time_plan(scope, out_events, out_count)) {
+        return true;
+    }
+
     char conditions[2048];
-    param_t params[256];
+    param_t params[STORAGE_MAX_QUERY_PARAMS];
     size_t param_count = 0;
     
-    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, 256)) {
+    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, STORAGE_MAX_QUERY_PARAMS)) {
         return false;
     }
     
     char sql[4096];
+    const char *from = event_from_clause(scope);
     if (conditions[0]) {
         snprintf(sql, sizeof(sql),
-                 "SELECT id, pubkey, created_at, kind, tags, content, sig FROM event WHERE %s ORDER BY created_at DESC, id DESC",
-                 conditions);
+                 "SELECT id, pubkey, created_at, kind, tags, content, sig %s WHERE %s ORDER BY created_at DESC, id DESC",
+                 from, conditions);
     } else {
         snprintf(sql, sizeof(sql),
-                 "SELECT id, pubkey, created_at, kind, tags, content, sig FROM event ORDER BY created_at DESC, id DESC");
+                 "SELECT id, pubkey, created_at, kind, tags, content, sig %s ORDER BY created_at DESC, id DESC", from);
     }
     
     /* Add LIMIT if specified */
@@ -799,53 +1095,36 @@ bool storage_find_events(const storage_event_scope_t *scope,
         }
     }
     
-    sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_conn));
-        return false;
-    }
-    
-    /* Bind parameters */
-    for (size_t i = 0; i < param_count; i++) {
-        if (params[i].type == PARAM_TYPE_NUMBER) {
-            sqlite3_bind_int(stmt, i + 1, params[i].value.number);
-        } else {
-            sqlite3_bind_text(stmt, i + 1, params[i].value.string, -1, SQLITE_TRANSIENT);
-        }
-    }
-    
-    event_t **events = materialize_events(stmt, out_count);
-    sqlite3_finalize(stmt);
-    
-    *out_events = events;
-    return events != NULL;
+    return run_find_sql(sql, params, param_count, out_events, out_count);
 }
 
-/* storage_count_events - Count events matching scope */
+/* storage_count_events - Count events matching scope.
+ * Loop-thread read on the read connection (see get_event_by_id). */
 bool storage_count_events(const storage_event_scope_t *scope,
                           size_t *out_count) {
-    if (!db_conn || !out_count) return false;
+    if (!db_read_conn || !out_count) return false;
     
     char conditions[2048];
-    param_t params[256];
+    param_t params[STORAGE_MAX_QUERY_PARAMS];
     size_t param_count = 0;
     
-    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, 256)) {
+    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, STORAGE_MAX_QUERY_PARAMS)) {
         return false;
     }
     
     char sql[4096];
+    const char *from = event_from_clause(scope);
     if (conditions[0]) {
         snprintf(sql, sizeof(sql),
-                 "SELECT COUNT(id) FROM event WHERE %s", conditions);
+                 "SELECT COUNT(id) %s WHERE %s", from, conditions);
     } else {
         snprintf(sql, sizeof(sql),
-                 "SELECT COUNT(id) FROM event");
+                 "SELECT COUNT(id) %s", from);
     }
-    
+
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_conn));
+    if (sqlite3_prepare_v2(db_read_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_read_conn));
         return false;
     }
     
@@ -876,10 +1155,10 @@ bool storage_delete_events(const storage_event_scope_t *scope,
     if (!db_conn || !out_deleted) return false;
     
     char conditions[2048];
-    param_t params[256];
+    param_t params[STORAGE_MAX_QUERY_PARAMS];
     size_t param_count = 0;
     
-    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, 256)) {
+    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, STORAGE_MAX_QUERY_PARAMS)) {
         return false;
     }
     
@@ -1025,21 +1304,22 @@ bool storage_find_events_tx(const storage_event_scope_t *scope,
     if (!db_conn || !out_events || !out_count) return false;
     
     char conditions[2048];
-    param_t params[256];
+    param_t params[STORAGE_MAX_QUERY_PARAMS];
     size_t param_count = 0;
     
-    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, 256)) {
+    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, STORAGE_MAX_QUERY_PARAMS)) {
         return false;
     }
     
     char sql[4096];
+    const char *from = event_from_clause(scope);
     if (conditions[0]) {
         snprintf(sql, sizeof(sql),
-                 "SELECT id, pubkey, created_at, kind, tags, content, sig FROM event WHERE %s ORDER BY created_at DESC, id DESC",
-                 conditions);
+                 "SELECT id, pubkey, created_at, kind, tags, content, sig %s WHERE %s ORDER BY created_at DESC, id DESC",
+                 from, conditions);
     } else {
         snprintf(sql, sizeof(sql),
-                 "SELECT id, pubkey, created_at, kind, tags, content, sig FROM event ORDER BY created_at DESC, id DESC");
+                 "SELECT id, pubkey, created_at, kind, tags, content, sig %s ORDER BY created_at DESC, id DESC", from);
     }
     
     if (scope && scope->limit > 0) {
@@ -1085,10 +1365,10 @@ bool storage_delete_events_tx(const storage_event_scope_t *scope,
     if (!db_conn || !tx || !tx->active || tx->db != db_conn || !out_deleted) return false;
     
     char conditions[2048];
-    param_t params[256];
+    param_t params[STORAGE_MAX_QUERY_PARAMS];
     size_t param_count = 0;
     
-    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, 256)) {
+    if (!build_where_clause(scope, conditions, sizeof(conditions), params, &param_count, STORAGE_MAX_QUERY_PARAMS)) {
         return false;
     }
     
@@ -1127,21 +1407,26 @@ bool storage_delete_events_tx(const storage_event_scope_t *scope,
  * Atomic Upserts
  * ============================================================================ */
 
-/* Helper: Delete older replaceable events (same pubkey, kind, created_at < new) */
-static bool delete_older_replaceable(const char *pubkey, int kind, time_t created_at) {
+/* Helper: Delete superseded replaceable events (same pubkey, kind,
+ * created_at <= new, distinct id). Same-second ties are DELETEd so the
+ * most recently published event wins - otherwise a fast same-second
+ * replacement keeps BOTH rows and the old tag-index rows leak (NIP-02
+ * follow lists replaced within one second stayed stale). */
+static bool delete_older_replaceable(const char *pubkey, int kind, time_t created_at, const char *new_id) {
     char sql[512];
     snprintf(sql, sizeof(sql),
-             "DELETE FROM event WHERE pubkey = ? AND kind = ? AND created_at < ?");
-    
+             "DELETE FROM event WHERE pubkey = ? AND kind = ? AND created_at <= ? AND id != ?");
+
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_conn));
         return false;
     }
-    
+
     sqlite3_bind_text(stmt, 1, pubkey, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 2, kind);
     sqlite3_bind_int64(stmt, 3, (sqlite3_int64)created_at);
+    sqlite3_bind_text(stmt, 4, new_id, -1, SQLITE_TRANSIENT);
     
     bool ok = false;
     if (sqlite3_step(stmt) == SQLITE_DONE) {
@@ -1154,24 +1439,27 @@ static bool delete_older_replaceable(const char *pubkey, int kind, time_t create
     return ok;
 }
 
-/* Helper: Delete older addressable events (same pubkey, kind, d tag, created_at < new) */
-static bool delete_older_addressable(const char *pubkey, int kind, const char *d_value, time_t created_at) {
+/* Helper: Delete superseded addressable events (same pubkey, kind, d tag,
+ * created_at <= new, distinct id); same-second ties follow the newer event. */
+static bool delete_older_addressable(const char *pubkey, int kind, const char *d_value,
+                                     time_t created_at, const char *new_id) {
     char sql[512];
     snprintf(sql, sizeof(sql),
              "DELETE FROM event WHERE pubkey = ? AND kind = ? AND "
              "id IN (SELECT event_id FROM event_tag_index WHERE tag_name = 'd' AND tag_value = ?) "
-             "AND created_at < ?");
-    
+             "AND created_at <= ? AND id != ?");
+
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
         log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_conn));
         return false;
     }
-    
+
     sqlite3_bind_text(stmt, 1, pubkey, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int(stmt, 2, kind);
     sqlite3_bind_text(stmt, 3, d_value, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 4, (sqlite3_int64)created_at);
+    sqlite3_bind_text(stmt, 5, new_id, -1, SQLITE_TRANSIENT);
     
     bool ok = false;
     if (sqlite3_step(stmt) == SQLITE_DONE) {
@@ -1222,8 +1510,9 @@ storage_insert_result_t storage_upsert_replaceable(const event_t *ev,
         return result;
     }
     
-    /* Delete older events with same pubkey + kind + created_at < ev->created_at */
-    if (!delete_older_replaceable(ev->pubkey, ev->kind, ev->created_at)) {
+    /* Delete superseded events with same pubkey + kind (created_at <= new,
+     * distinct id), then insert the new event */
+    if (!delete_older_replaceable(ev->pubkey, ev->kind, ev->created_at, ev->id)) {
         sqlite3_exec(db_conn, "ROLLBACK", NULL, NULL, NULL);
         snprintf(result.error_message, sizeof(result.error_message), "failed to delete older events");
         return result;
@@ -1308,8 +1597,9 @@ storage_insert_result_t storage_upsert_addressable(const event_t *ev,
         return result;
     }
     
-    /* Delete older events with same pubkey + kind + d tag + created_at < ev->created_at */
-    if (!delete_older_addressable(ev->pubkey, ev->kind, d_tag_value, ev->created_at)) {
+    /* Delete superseded events with same pubkey + kind + d tag
+     * (created_at <= new, distinct id), then insert the new event */
+    if (!delete_older_addressable(ev->pubkey, ev->kind, d_tag_value, ev->created_at, ev->id)) {
         sqlite3_exec(db_conn, "ROLLBACK", NULL, NULL, NULL);
         snprintf(result.error_message, sizeof(result.error_message), "failed to delete older events");
         return result;
@@ -1374,7 +1664,8 @@ bool storage_find_ids_by_tags(const char *const *tag_names,
                               const char *const *tag_values,
                               size_t tag_count,
                               char ***ids_out, size_t *count_out) {
-    if (!db_conn || !tag_names || !tag_values || tag_count == 0 || !ids_out || !count_out) {
+    /* Loop-thread read on the read connection (see get_event_by_id). */
+    if (!db_read_conn || !tag_names || !tag_values || tag_count == 0 || !ids_out || !count_out) {
         return false;
     }
 
@@ -1437,8 +1728,8 @@ bool storage_find_ids_by_tags(const char *const *tag_names,
     strcat(sql, " ORDER BY event_id");
 
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
-        log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_conn));
+    if (sqlite3_prepare_v2(db_read_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        log_storage_error("STORAGE", "SQL error: %s", sqlite3_errmsg(db_read_conn));
         return false;
     }
 
@@ -1545,7 +1836,16 @@ static bool storage_init_sqlite3(const char *dsn) {
     if (db_conn) {
         sqlite3_close_v2(db_conn);
     }
-    
+    if (db_read_conn) {
+        sqlite3_close_v2(db_read_conn);
+        db_read_conn = NULL;
+    }
+    if (dsn) snprintf(db_dsn_copy, sizeof(db_dsn_copy), "%s", dsn);
+    if (!storage_write_lock_live) {
+        rmutex_init_recursive(&storage_write_lock);
+        storage_write_lock_live = true;
+    }
+
     int ret = sqlite3_open_v2(dsn, &db_conn,
                          SQLITE_OPEN_URI | SQLITE_OPEN_READWRITE |
                          SQLITE_OPEN_CREATE,
@@ -1557,16 +1857,19 @@ static bool storage_init_sqlite3(const char *dsn) {
     }
     
     /* Page size must be set before the first table is created (it is baked
-     * into the database file on creation). 1MB is the SQLite maximum and
-     * suits large Nostr payloads; existing databases keep their page size. */
+     * into the database file on creation). 8KB keeps large-event overflow
+     * chains short while bounding write amplification for the generic tag
+     * index: with 1MB pages a single 500-tag follow list dirties hundreds of
+     * leaves, and the WAL rewrites a full page per leaf. */
     const char *pragmas_sql =
-        "PRAGMA page_size = 1048576;"
+        "PRAGMA page_size = 8192;"
         "PRAGMA journal_mode = WAL;"
         "PRAGMA synchronous = NORMAL;"
         "PRAGMA busy_timeout = 5000;"
         "PRAGMA cache_size = -262144;"
         "PRAGMA foreign_keys = true;"
-        "PRAGMA temp_store = memory;";
+        "PRAGMA temp_store = memory;"
+        "PRAGMA wal_autocheckpoint = 1000;";
 
     char *errmsg = NULL;
     if (sqlite3_exec(db_conn, pragmas_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
@@ -1600,7 +1903,11 @@ static bool storage_init_sqlite3(const char *dsn) {
         "    PRIMARY KEY (event_id, tag_name, tag_value)"
         ");"
         "CREATE INDEX IF NOT EXISTS event_tag_index_lookup "
-        "    ON event_tag_index(tag_name, tag_value, event_id);";
+        "    ON event_tag_index(tag_name, tag_value, event_id);"
+        "CREATE TABLE IF NOT EXISTS meta ("
+        "    key TEXT PRIMARY KEY,"
+        "    value TEXT NOT NULL"
+        ");";
     
     errmsg = NULL;
     if (sqlite3_exec(db_conn, schema_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
@@ -1613,7 +1920,39 @@ static bool storage_init_sqlite3(const char *dsn) {
 
     index_legacy_delegations();
     if (!db_conn) return false;
-    
+
+    /* Second connection for concurrent readers (loop REQ/history while the
+     * writer commits). Same file, same pragmas; never written. WAL lets
+     * readers proceed alongside the single writer. */
+    ret = sqlite3_open_v2(dsn, &db_read_conn,
+                     SQLITE_OPEN_URI | SQLITE_OPEN_READWRITE |
+                     SQLITE_OPEN_CREATE,
+                     NULL);
+    if (ret != SQLITE_OK) {
+        log_storage_error("INIT", "Unable to open read connection: %s",
+                          db_read_conn ? sqlite3_errmsg(db_read_conn) : "OOM");
+        if (db_read_conn) {
+            sqlite3_close_v2(db_read_conn);
+            db_read_conn = NULL;
+        }
+        storage_deinit_sqlite3();
+        return false;
+    }
+    errmsg = NULL;
+    if (sqlite3_exec(db_read_conn, pragmas_sql, NULL, NULL, &errmsg) != SQLITE_OK) {
+        log_storage_error("INIT", "Read-conn pragma error: %s", errmsg);
+        sqlite3_free(errmsg);
+        storage_deinit_sqlite3();
+        return false;
+    }
+
+    /* Prepare cached statements for batch operations */
+    if (!storage_prepare_statements()) {
+        log_storage_error("INIT", "Failed to prepare cached statements");
+        storage_deinit_sqlite3();
+        return false;
+    }
+
     return true;
 }
 
@@ -1625,10 +1964,73 @@ static bool storage_init_sqlite3(const char *dsn) {
  * Thread safety: NOT thread-safe; must be called during shutdown
  */
 static void storage_deinit_sqlite3(void) {
+    storage_free_prepared_statements();
+    if (db_read_conn) {
+        sqlite3_close_v2(db_read_conn);
+        db_read_conn = NULL;
+    }
     if (db_conn) {
         sqlite3_close_v2(db_conn);
         db_conn = NULL;
     }
+}
+
+/* Load max_seq from meta table */
+uint64_t storage_load_max_seq(void) {
+    if (!db_conn) return 0;
+    
+    const char *sql = "SELECT value FROM meta WHERE key = 'max_seq'";
+    sqlite3_stmt *stmt = NULL;
+    uint64_t max_seq = 0;
+    
+    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    
+    if (sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *val = (const char *)sqlite3_column_text(stmt, 0);
+        if (val) {
+            max_seq = strtoull(val, NULL, 10);
+        }
+    }
+    
+    sqlite3_finalize(stmt);
+    return max_seq;
+}
+
+/* Save max_seq to meta table */
+bool storage_save_max_seq(uint64_t max_seq) {
+    if (!db_conn) return false;
+    
+    const char *sql = "INSERT OR REPLACE INTO meta (key, value) VALUES ('max_seq', ?)";
+    sqlite3_stmt *stmt = NULL;
+    
+    if (sqlite3_prepare_v2(db_conn, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    
+    char seq_str[32];
+    snprintf(seq_str, sizeof(seq_str), "%llu", (unsigned long long)max_seq);
+    sqlite3_bind_text(stmt, 1, seq_str, -1, SQLITE_TRANSIENT);
+    
+    bool ok = (sqlite3_step(stmt) == SQLITE_DONE);
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
+/* Save max_seq inside an explicit transaction (folds the meta write into
+ * the flush COMMIT so one flush costs exactly one fsync). */
+bool storage_save_max_seq_tx(storage_transaction_t *tx, uint64_t max_seq) {
+    char seq_str[32];
+    param_t params[1];
+    int changes = 0;
+    if (!tx) return false;
+    snprintf(seq_str, sizeof(seq_str), "%llu", (unsigned long long)max_seq);
+    params[0].type = PARAM_TYPE_STRING;
+    params[0].value.string = seq_str;
+    return execute_sql_tx(tx,
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('max_seq', ?)",
+        params, 1, &changes);
 }
 
 /* ============================================================================

@@ -9,7 +9,6 @@
 #include <stdio.h>
 
 static const Nhr_Host *g_host = NULL;
-static relay_config_t g_config = {0};
 static nip_registry_t *g_module_registry = NULL;
 
 /* Session-auth + send shims: thin forwards to host services. Safe to call
@@ -134,170 +133,6 @@ bool nhr_module_send_json(uintptr_t connection_id, const char *json, size_t leng
     return true;
 }
 
-static event_t *module_storage_get_event(const char *id) {
-    event_t *event = g_host && g_host->alloc ? g_host->alloc(sizeof(*event)) : malloc(sizeof(*event));
-    char *tags = NULL, *content = NULL;
-    if (!event || !g_host || !g_host->storage_get_event_copy) {
-        if (event) { if (g_host && g_host->free) g_host->free(event); else free(event); }
-        return NULL;
-    }
-    if (!g_host->storage_get_event_copy(g_host->userdata, id, event, &tags, &content)) {
-        if (g_host && g_host->free) g_host->free(event); else free(event);
-        return NULL;
-    }
-    if (tags) {
-        event->tags_json = tags;
-    }
-    if (content) {
-        event->content = content;
-    }
-    event->tags_json_len = event->tags_json ? strlen(event->tags_json) : 0;
-    event->content_len = event->content ? strlen(event->content) : 0;
-    return event;
-}
-
-static storage_insert_result_t module_storage_insert(const event_t *event,
-                                                      const storage_tag_match_t *tags,
-                                                      size_t count) {
-    storage_insert_result_t result = {0};
-    result.result = STORAGE_ERROR;
-    snprintf(result.error_message, sizeof(result.error_message), "not implemented");
-
-    if (g_host && g_host->storage_insert_record) {
-        return g_host->storage_insert_record(g_host->userdata, event, tags, count);
-    }
-    return result;
-}
-
-static storage_delete_result_t module_storage_delete_id(const char *id, const char *pubkey) {
-    storage_delete_result_t result = {0};
-    result.result = STORAGE_ERROR;
-    snprintf(result.error_message, sizeof(result.error_message), "not implemented");
-
-    if (g_host && g_host->storage_delete_by_id_and_pubkey) {
-        int deleted = g_host->storage_delete_by_id_and_pubkey(g_host->userdata, id, pubkey);
-        result.result = deleted >= 0 ? STORAGE_OK : STORAGE_ERROR;
-        result.deleted_count = deleted >= 0 ? deleted : 0;
-        if (deleted < 0) snprintf(result.error_message, sizeof(result.error_message), "delete failed");
-        return result;
-    }
-    return result;
-}
-
-static storage_delete_result_t module_storage_delete_kind(int kind, const char *pubkey, time_t created_at) {
-    storage_delete_result_t result = {0};
-    result.result = STORAGE_ERROR;
-    snprintf(result.error_message, sizeof(result.error_message), "not implemented");
-
-    if (g_host && g_host->storage_delete_by_kind_and_pubkey) {
-        int deleted = g_host->storage_delete_by_kind_and_pubkey(g_host->userdata, kind, pubkey, created_at);
-        result.result = deleted >= 0 ? STORAGE_OK : STORAGE_ERROR;
-        result.deleted_count = deleted >= 0 ? deleted : 0;
-        if (deleted < 0) snprintf(result.error_message, sizeof(result.error_message), "delete failed");
-        return result;
-    }
-    return result;
-}
-
-/* New unified storage API - forwards to host NHR services */
-static bool module_storage_find_events(const storage_event_scope_t *scope,
-                                       event_t ***out_events,
-                                       size_t *out_count) {
-    return g_host && g_host->storage_find_events
-        ? g_host->storage_find_events(g_host->userdata, scope, out_events, out_count)
-        : false;
-}
-
-static bool module_storage_count_events(const storage_event_scope_t *scope,
-                                        size_t *out_count) {
-    return g_host && g_host->storage_count_events
-        ? g_host->storage_count_events(g_host->userdata, scope, out_count)
-        : false;
-}
-
-static bool module_storage_delete_events(const storage_event_scope_t *scope,
-                                         size_t *out_deleted) {
-    return g_host && g_host->storage_delete_events
-        ? g_host->storage_delete_events(g_host->userdata, scope, out_deleted)
-        : false;
-}
-
-static storage_transaction_t *module_storage_transaction_begin(void) {
-    return g_host && g_host->storage_transaction_begin
-        ? g_host->storage_transaction_begin(g_host->userdata)
-        : NULL;
-}
-
-static bool module_storage_transaction_commit(storage_transaction_t *tx) {
-    return g_host && g_host->storage_transaction_commit
-        ? g_host->storage_transaction_commit(g_host->userdata, tx)
-        : false;
-}
-
-static void module_storage_transaction_rollback(storage_transaction_t *tx) {
-    if (g_host && g_host->storage_transaction_rollback) {
-        g_host->storage_transaction_rollback(g_host->userdata, tx);
-    }
-}
-
-static bool module_storage_delete_events_tx(const storage_event_scope_t *scope,
-                                            storage_transaction_t *tx,
-                                            size_t *out_deleted) {
-    return g_host && g_host->storage_delete_events_tx
-        ? g_host->storage_delete_events_tx(g_host->userdata, scope, tx, out_deleted)
-        : false;
-}
-
-static bool module_storage_find_events_tx(const storage_event_scope_t *scope,
-                                          storage_transaction_t *tx,
-                                          event_t ***out_events,
-                                          size_t *out_count) {
-    return g_host && g_host->storage_find_events_tx
-        ? g_host->storage_find_events_tx(g_host->userdata, scope, tx, out_events, out_count)
-        : false;
-}
-
-static storage_insert_result_t module_storage_upsert_replaceable(const event_t *event,
-                                                                  const storage_tag_match_t *indexed_tags,
-                                                                  size_t indexed_tags_count) {
-    storage_insert_result_t result = {0};
-    result.result = STORAGE_ERROR;
-    snprintf(result.error_message, sizeof(result.error_message), "not implemented");
-    if (g_host && g_host->storage_upsert_replaceable) {
-        return g_host->storage_upsert_replaceable(g_host->userdata, event, indexed_tags, indexed_tags_count);
-    }
-    return result;
-}
-
-static storage_insert_result_t module_storage_upsert_addressable(const event_t *event,
-                                                                  const char *d_tag_value,
-                                                                  const storage_tag_match_t *indexed_tags,
-                                                                  size_t indexed_tags_count) {
-    storage_insert_result_t result = {0};
-    result.result = STORAGE_ERROR;
-    snprintf(result.error_message, sizeof(result.error_message), "not implemented");
-    if (g_host && g_host->storage_upsert_addressable) {
-        return g_host->storage_upsert_addressable(g_host->userdata, event, d_tag_value, indexed_tags, indexed_tags_count);
-    }
-    return result;
-}
-
-static bool module_storage_find_ids_by_tags(const char *const *tag_names,
-                                            const char *const *tag_values,
-                                            size_t tag_count,
-                                            char ***ids_out,
-                                            size_t *count_out) {
-    return g_host && g_host->storage_find_ids_by_tags
-        ? g_host->storage_find_ids_by_tags(g_host->userdata, tag_names, tag_values, tag_count, ids_out, count_out)
-        : false;
-}
-
-static void module_storage_free_id_list(char **ids, size_t count) {
-    if (g_host && g_host->storage_free_id_list) {
-        g_host->storage_free_id_list(g_host->userdata, ids, count);
-    }
-}
-
 static bool module_check_event(const event_t *event) {
     if (!g_host || !g_host->crypto_check_event || !g_host->crypto_check_event(g_host->userdata, event)) return false;
     if (!event->tags_json) return true;
@@ -341,7 +176,6 @@ bool nhr_module_accepts_event(const event_t *event) {
 bool NHR_CALL nhr_module_init(const Nhr_Host *host, const relay_config_t *config, void *storage_handle) {
     if (!host || host->abi_version != NHR_ABI_VERSION || host->struct_size < sizeof(*host) || !config) return false;
     g_host = host;
-    g_config = *config;
     (void)storage_handle;
 
     g_module_registry = nip_registry_create();
@@ -350,6 +184,10 @@ bool NHR_CALL nhr_module_init(const Nhr_Host *host, const relay_config_t *config
     /* Register every capability provider in this module image
      * (constructors registered them at load time). */
     nip_registry_register_providers(g_module_registry);
+
+    /* Set registry as context for NIP-11 lifecycle capability so it can
+     * generate dynamic supported_nips list. */
+    nip_registry_set_nip11_lifecycle_context(g_module_registry, g_module_registry);
 
     nip_composition_run_init(g_module_registry, config);
     return true;
@@ -365,7 +203,6 @@ void NHR_CALL nhr_module_shutdown(void) {
         g_module_registry = NULL;
     }
     g_host = NULL;
-    g_config = (relay_config_t){0};
 }
 
 Nhr_State NHR_CALL nhr_module_pre_reload(void) {

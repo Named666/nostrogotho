@@ -6,13 +6,18 @@
 
 #include "crypto.h"
 #include "relay/relay.h"
-#include "transport/server.h"
 #include "storage.h"
 #include "nhr.h"
-#include "crash.h"
+#include "runtime/crash.h"
 #include "log.h"
 
 static storage_context_t storage_ctx = {0};
+
+/* Published so the signal handler can ask the event loop to stop. The
+ * handler only sets a volatile sig_atomic_t (async-signal-safe) and
+ * relay_stop() does the same, so no allocation happens in signal context. */
+static volatile sig_atomic_t g_stop_requested = 0;
+static relay_t *g_relay = NULL;
 
 static bool parse_int(const char *text, int *value) {
     char *end;
@@ -24,9 +29,24 @@ static bool parse_int(const char *text, int *value) {
     return true;
 }
 
-static void sigint_handler(int sig) {
+/* Parse a non-negative integer option; rejects junk and negatives with a
+ * message naming the option. */
+static bool parse_nonneg_int(const char *text, const char *option, int *value) {
+    if (!parse_int(text, value)) {
+        log_error("MAIN", "CONFIG", "Invalid %s: %s", option, text ? text : "(missing)");
+        return false;
+    }
+    if (*value < 0) {
+        log_error("MAIN", "CONFIG", "Invalid %s: %s (must be >= 0)", option, text);
+        return false;
+    }
+    return true;
+}
+
+static void stop_handler(int sig) {
     (void)sig;
-    /* Note: relay_stop would need a global relay reference or signal-safe way to stop */
+    g_stop_requested = 1;
+    if (g_relay) relay_stop(g_relay);
 }
 
 static void print_usage(const char *prog_name) {
@@ -41,6 +61,10 @@ static void print_usage(const char *prog_name) {
     printf("  -min-pow bits                  Minimum NIP-13 difficulty\n");
     printf("  -created-at-lower-limit sec    Maximum accepted age, 0 disables\n");
     printf("  -created-at-upper-limit sec    Maximum accepted future offset, 0 disables\n");
+    printf("  --durable-writes               Ack EVENT only after its flush commits (adds up to one flush interval of latency)\n");
+    printf("  --no-durable-writes            Ack EVENT right after cache-append (fast, up to one flush interval of loss on crash)\n");
+    printf("  --validation-workers N         Crypto validation pool size, 0 = loop thread (default: CPUs-1)\n");
+    printf("  --fanout-workers 0|1           Live-broadcast match worker, 0 = loop thread (default: 1)\n");
     printf("  --help       Show this help message\n");
 }
 
@@ -98,7 +122,9 @@ int main(int argc, const char **argv) {
     const char *cli_module = NULL;
     bool cli_hot_reload = false;
     bool cli_min_pow = false, cli_lower = false, cli_upper = false;
+    bool cli_durable_writes = false, cli_no_durable_writes = false;
     int cli_port = 0, cli_pow = 0, cli_low = 0, cli_up = 0;
+    int cli_validation_workers = -1, cli_fanout_workers = -1;
     bool cli_debug = false;
     log_verbosity_t cli_verbosity = LOG_VERBOSITY_QUIET;
     int env_overrides = 0, cli_overrides = 0;
@@ -117,7 +143,6 @@ int main(int argc, const char **argv) {
                 log_error("MAIN", "CONFIG", "Invalid port number: %s", argv[i]);
                 return 1;
             }
-            cli_overrides++;
         } else if (strcmp(argv[i], "-service-url") == 0 && i + 1 < argc) {
             cli_service_url = argv[++i];
         } else if (strncmp(argv[i], "--debug", 7) == 0) {
@@ -140,14 +165,28 @@ int main(int argc, const char **argv) {
         } else if (strcmp(argv[i], "--module") == 0 && i + 1 < argc) {
             cli_module = argv[++i];
         } else if (strcmp(argv[i], "-min-pow") == 0 && i + 1 < argc) {
-            if (!parse_int(argv[++i], &cli_pow)) return 1;
+            if (!parse_nonneg_int(argv[++i], "-min-pow", &cli_pow)) return 1;
             cli_min_pow = true;
         } else if (strcmp(argv[i], "-created-at-lower-limit") == 0 && i + 1 < argc) {
-            if (!parse_int(argv[++i], &cli_low)) return 1;
+            if (!parse_nonneg_int(argv[++i], "-created-at-lower-limit", &cli_low)) return 1;
             cli_lower = true;
         } else if (strcmp(argv[i], "-created-at-upper-limit") == 0 && i + 1 < argc) {
-            if (!parse_int(argv[++i], &cli_up)) return 1;
+            if (!parse_nonneg_int(argv[++i], "-created-at-upper-limit", &cli_up)) return 1;
             cli_upper = true;
+        } else if (strcmp(argv[i], "--durable-writes") == 0) {
+            cli_durable_writes = true;
+        } else if (strcmp(argv[i], "--no-durable-writes") == 0) {
+            cli_no_durable_writes = true;
+        } else if (strcmp(argv[i], "--validation-workers") == 0 && i + 1 < argc) {
+            if (!parse_int(argv[++i], &cli_validation_workers)) {
+                log_error("MAIN", "CONFIG", "Invalid --validation-workers: %s", argv[i]);
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--fanout-workers") == 0 && i + 1 < argc) {
+            if (!parse_int(argv[++i], &cli_fanout_workers)) {
+                log_error("MAIN", "CONFIG", "Invalid --fanout-workers: %s", argv[i]);
+                return 1;
+            }
         } else if (strcmp(argv[i], "--help") == 0) {
             print_usage(argv[0]);
             return 0;
@@ -156,7 +195,11 @@ int main(int argc, const char **argv) {
             return 1;
         }
     }
+    /* One counter for every CLI override actually applied below, so the
+     * startup log reports the same number regardless of which branch of
+     * the scan recorded it. */
     if (cli_db) cli_overrides++;
+    if (cli_port) cli_overrides++;
     if (cli_service_url) cli_overrides++;
     if (cli_debug) cli_overrides++;
     if (cli_hot_reload) cli_overrides++;
@@ -164,6 +207,10 @@ int main(int argc, const char **argv) {
     if (cli_min_pow) cli_overrides++;
     if (cli_lower) cli_overrides++;
     if (cli_upper) cli_overrides++;
+    if (cli_durable_writes) cli_overrides++;
+    if (cli_no_durable_writes) cli_overrides++;
+    if (cli_validation_workers >= 0) cli_overrides++;
+    if (cli_fanout_workers >= 0) cli_overrides++;
 
     /* Layer 2: config file (auto-created with defaults when missing). */
     if (!config_path) config_path = "./config.json";
@@ -254,6 +301,10 @@ int main(int argc, const char **argv) {
     if (cli_min_pow) config.min_pow_difficulty = cli_pow;
     if (cli_lower) config.created_at_lower_limit = (time_t)cli_low;
     if (cli_upper) config.created_at_upper_limit = (time_t)cli_up;
+    if (cli_durable_writes) config.durable_writes = true;
+    if (cli_no_durable_writes) config.durable_writes = false;
+    if (cli_validation_workers >= 0) config.threads_validation_workers = cli_validation_workers;
+    if (cli_fanout_workers >= 0) config.threads_fanout_workers = cli_fanout_workers;
 
     /* Validation gate: fail fast before touching storage or sockets. */
     if (!relay_config_validate(&config, errbuf, sizeof(errbuf))) {
@@ -294,11 +345,23 @@ int main(int argc, const char **argv) {
         log_info("MAIN", "HOT_RELOAD", "Hot reload enabled, watching module: %s", config.hot_reload_module_path);
     }
 
-    signal(SIGINT, sigint_handler);
-    bool result = config.hot_reload_enabled
-        ? server_run_hot(config.port, relay, config.hot_reload_module_path)
-        : server_run(config.port, relay);
+    /* SIGINT/SIGTERM ask the event loop to stop so the relay tears down
+     * (workers joined, cache flushed, storage closed) instead of dying
+     * mid-flight. The handler only sets flags, so it stays
+     * async-signal-safe. */
+    g_relay = relay;
+    signal(SIGINT, stop_handler);
+    signal(SIGTERM, stop_handler);
+
+    bool result = relay_run(relay);
+    g_relay = NULL;
     relay_destroy(relay);
     cleanup();
+    if (g_stop_requested) {
+        /* Graceful shutdown: the loop exited on the signal, not on an
+         * error. Report success even if the transport reported a failure
+         * while unwinding. */
+        return 0;
+    }
     return result ? 0 : 1;
 }

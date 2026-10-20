@@ -423,38 +423,18 @@ bool signature_verify(const char *sig_hex, const char *pubkey_hex, const uint8_t
  *       those are checked separately
  */
 bool check_event_core(const event_t *ev) {
-    if (!ev) return false;
-    
-    /* Compute event ID from event data and verify it matches */
-    char *computed_id = event_compute_id(ev);
-    if (!computed_id) return false;
-    
-    bool id_matches = (strcmp(computed_id, ev->id) == 0);
-    free(computed_id);
-    
-    if (!id_matches) return false;
-    
-    /* Verify signature - need to recompute digest for signature verification */
-    size_t buffer_size = event_hash_input_size(ev);
-    if (buffer_size == 0) return false;
-    
-    char *buffer = (char *)malloc(buffer_size);
-    if (!buffer) return false;
-    
-    size_t len = event_build_hash_input(ev, buffer, buffer_size);
-    if (len == 0) {
-        free(buffer);
-        return false;
-    }
-    
     uint8_t digest[32];
-    sha256((const uint8_t *)buffer, len, digest);
-    free(buffer);
-    
+    if (!ev) return false;
+
+    /* Single canonical build + hash; the same digest feeds both the ID
+     * compare and the Schnorr verify below. */
+    if (!event_compute_digest(ev, digest)) return false;
+    if (!event_id_matches_digest(ev->id, digest)) return false;
+
     if (!signature_verify(ev->sig, ev->pubkey, digest)) {
         return false;
     }
-    
+
     return true;
 }
 
@@ -504,15 +484,12 @@ bool check_event(const event_t *ev) { return check_event_core(ev); }
  * Returns: true if ID matches, false otherwise
  */
 bool check_event_id(const event_t *ev) {
+    uint8_t digest[32];
     if (!ev) return false;
-    
-    char *computed_id = event_compute_id(ev);
-    if (!computed_id) return false;
-    
-    bool id_matches = (strcmp(computed_id, ev->id) == 0);
-    free(computed_id);
-    
-    return id_matches;
+
+    if (!event_compute_digest(ev, digest)) return false;
+
+    return event_id_matches_digest(ev->id, digest);
 }
 
 /* check_signature - Verify Schnorr signature
@@ -524,24 +501,11 @@ bool check_event_id(const event_t *ev) {
  * Returns: true if signature is valid, false otherwise
  */
 bool check_signature(const event_t *ev) {
-    if (!ev) return false;
-    
-    size_t buffer_size = event_hash_input_size(ev);
-    if (buffer_size == 0) return false;
-    
-    char *buffer = (char *)malloc(buffer_size);
-    if (!buffer) return false;
-    
-    size_t len = event_build_hash_input(ev, buffer, buffer_size);
-    if (len == 0) {
-        free(buffer);
-        return false;
-    }
-    
     uint8_t digest[32];
-    sha256((const uint8_t *)buffer, len, digest);
-    free(buffer);
-    
+    if (!ev) return false;
+
+    if (!event_compute_digest(ev, digest)) return false;
+
     return signature_verify(ev->sig, ev->pubkey, digest);
 }
 
@@ -855,25 +819,46 @@ size_t event_build_hash_input(const event_t *ev, char *buffer, size_t buffer_siz
     return (size_t)written;
 }
 
-char *event_compute_id(const event_t *ev) {
-    if (!ev) return NULL;
-    
-    size_t buffer_size = event_hash_input_size(ev);
-    if (buffer_size == 0) return NULL;
-    
-    char *buffer = (char *)malloc(buffer_size);
-    if (!buffer) return NULL;
-    
-    size_t len = event_build_hash_input(ev, buffer, buffer_size);
+bool event_compute_digest(const event_t *ev, uint8_t digest[32]) {
+    size_t buffer_size, len;
+    char *buffer;
+    if (!ev || !digest) return false;
+
+    buffer_size = event_hash_input_size(ev);
+    if (buffer_size == 0) return false;
+
+    buffer = (char *)malloc(buffer_size);
+    if (!buffer) return false;
+
+    len = event_build_hash_input(ev, buffer, buffer_size);
     if (len == 0) {
         free(buffer);
-        return NULL;
+        return false;
     }
-    
-    uint8_t digest[32];
+
     sha256((const uint8_t *)buffer, len, digest);
     free(buffer);
-    
+    return true;
+}
+
+bool event_id_matches_digest(const char *id_hex, const uint8_t digest[32]) {
+    static const char hexdigits[] = "0123456789abcdef";
+    size_t i;
+    if (!id_hex || !digest) return false;
+    for (i = 0; i < 32; i++) {
+        if (id_hex[2 * i] != hexdigits[(digest[i] >> 4) & 0xF]) return false;
+        if (id_hex[2 * i + 1] != hexdigits[digest[i] & 0xF]) return false;
+    }
+    if (id_hex[64] != '\0') return false;
+    return true;
+}
+
+char *event_compute_id(const event_t *ev) {
+    uint8_t digest[32];
+    if (!ev) return NULL;
+
+    if (!event_compute_digest(ev, digest)) return NULL;
+
     return bytes_to_hex(digest, 32);
 }
 

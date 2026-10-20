@@ -1,10 +1,15 @@
 #include "log.h"
+#include "runtime/threadsync.h"
 #include <stdio.h>
 #include <time.h>
 #include <stdarg.h>
 
 /* Global verbosity level */
 log_verbosity_t g_log_verbosity = LOG_VERBOSITY_QUIET; /* Default: ERROR only */
+
+/* Serializes concurrent log lines from worker threads (validation/fanout
+ * pools). Statically initialized: safe before log_init() runs. */
+static rmutex_t log_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* Initialize logging system */
 void log_init(void) {
@@ -25,7 +30,15 @@ log_verbosity_t log_get_verbosity(void) {
 /* Get current timestamp as string */
 static void log_timestamp(char *buf, size_t buf_size) {
     time_t now = time(NULL);
-    struct tm *tm = localtime(&now);
+    struct tm tm_buf;
+    struct tm *tm = NULL;
+#ifdef _WIN32
+    /* localtime is not thread-safe (shared static); localtime_s is the
+     * Windows spelling, localtime_r the POSIX one (mingw has both). */
+    if (localtime_s(&tm_buf, &now) == 0) tm = &tm_buf;
+#else
+    tm = localtime_r(&now, &tm_buf);
+#endif
     if (tm && strftime(buf, buf_size, "%Y-%m-%d %H:%M:%S", tm)) {
         /* Success */
     } else {
@@ -54,7 +67,11 @@ void log_v(log_level_t level, const char *component, const char *operation,
     
     va_list args;
     va_start(args, fmt);
-    
+
+    /* Serialize whole lines: concurrent worker threads share stdout and
+     * the timestamp buffer logic. Early-out stays outside the lock. */
+    rmutex_lock(&log_mutex);
+
     char timestamp[32];
     log_timestamp(timestamp, sizeof(timestamp));
     
@@ -72,6 +89,8 @@ void log_v(log_level_t level, const char *component, const char *operation,
     /* Newline and flush */
     fputc('\n', stdout);
     fflush(stdout);
-    
+
+    rmutex_unlock(&log_mutex);
+
     va_end(args);
 }

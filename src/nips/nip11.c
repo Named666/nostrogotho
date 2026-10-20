@@ -5,10 +5,11 @@
  * self-registration. Compiling this file enables the NIP; deleting it
  * removes it. No header, no registration list, no build edits.
  *
- * The supported_nips list is derived from the NIPs actually wired into the
- * server, and the limitation block from the real runtime constants passed in
- * via lifecycle init. Keeping protocol claims next to their implementation
- * prevents the document from drifting out of sync with the code.
+ * The supported_nips list is derived from the NIPs actually registered in
+ * the capability registry (auto-generated). The limitation block comes from
+ * the real runtime constants passed in via lifecycle init. Keeping protocol
+ * claims next to their implementation prevents the document from drifting
+ * out of sync with the code.
  * ============================================================================ */
 
 #include "nip_capability.h"
@@ -19,13 +20,9 @@
 
 static char information_document[4096];
 
-/* NIPs implemented and wired into the request path:
- *   01 basic protocol, 09 deletion, 11 this document, 13 PoW,
- *   16 replaceable (via NIP-01), 17 gift-wrap gating, 26 delegation,
- *   33 addressable (via NIP-01), 40 expiration, 42 auth, 45 COUNT,
- *   62 vanish, 67 EOSE hints. */
-static const int supported_nips[] = {1, 9, 11, 13, 16, 17, 26, 33, 40, 42, 45, 62, 67};
-#define SUPPORTED_NIPS_COUNT (sizeof(supported_nips) / sizeof(supported_nips[0]))
+/* Registry pointer captured at lifecycle init (module generation).
+ * Used by metadata capability to generate dynamic supported_nips list. */
+static nip_registry_t *nip11_registry = NULL;
 
 /* NIP-11 wire-key names for the limitation block; filled from the canonical
  * relay_config_t in lifecycle init (no legacy config aliases). */
@@ -47,17 +44,29 @@ static const char *nip11_information_document(void) {
     size_t capacity = sizeof(information_document);
     int written;
 
+    /* Get dynamic supported NIPs from registry */
+    size_t supported_nips_count = 0;
+    int *supported_nips = NULL;
+    if (nip11_registry) {
+        supported_nips = nip_registry_get_supported_nips(nip11_registry, &supported_nips_count);
+    }
+
     written = snprintf(information_document, capacity,
                        "{\"name\":\"nostrogotho\",\"supported_nips\":[");
     if (written < 0 || (size_t) written >= capacity) return "{}";
     offset = (size_t) written;
 
-    for (size_t i = 0; i < SUPPORTED_NIPS_COUNT; i++) {
+    for (size_t i = 0; i < supported_nips_count; i++) {
         written = snprintf(information_document + offset, capacity - offset,
                            "%s%d", i ? "," : "", supported_nips[i]);
-        if (written < 0 || offset + (size_t) written >= capacity) return "{}";
+        if (written < 0 || offset + (size_t) written >= capacity) {
+            free(supported_nips);
+            return "{}";
+        }
         offset += (size_t) written;
     }
+
+    free(supported_nips);
 
     written = snprintf(information_document + offset, capacity - offset,
                        "],\"limitation\":{");
@@ -113,11 +122,15 @@ static const char *nip11_information_document(void) {
 }
 
 /* ============================================================================
- * Capabilities: lifecycle captures runtime limits; metadata serves them.
+ * Capabilities: lifecycle captures runtime limits + registry; metadata serves.
  * ============================================================================ */
 
 static void nip11_lifecycle_init(const relay_config_t *config, void *ctx) {
     (void)ctx;
+    /* Capture registry pointer from context (passed by host during registration) */
+    if (ctx) {
+        nip11_registry = (nip_registry_t *)ctx;
+    }
     if (!config) return;
     nip11_config.max_message_length = config->max_ws_message_length;
     nip11_config.max_subscriptions = config->max_subscriptions_per_connection;
@@ -133,6 +146,7 @@ static void nip11_lifecycle_init(const relay_config_t *config, void *ctx) {
 
 static void nip11_lifecycle_shutdown(void *ctx) {
     (void)ctx;
+    nip11_registry = NULL;
 }
 
 static const char *nip11_metadata_info_document(void *ctx) {
@@ -144,7 +158,7 @@ static nip_capability_t nip11_caps[] = {
     {
         .name = "nip11-lifecycle",
         .type = NIP_CAP_LIFECYCLE,
-        .ctx = NULL,
+        .ctx = NULL,  /* ctx will be set by host during nip_registry_register_providers */
         .caps.lifecycle = { .init = nip11_lifecycle_init,
                             .shutdown = nip11_lifecycle_shutdown },
         .next = NULL,
