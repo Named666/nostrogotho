@@ -13,3 +13,7 @@ node_modules/
 crashes/
 config.json
 .opencode/
+tests/
+.context/
+.venv/
+build/

@@ -162,6 +162,18 @@ static bool parse_string(const char **p, const char *end, char *dst,
     return true;
 }
 
+/* A scalar value must end at a delimiter: whitespace, ',' or '}'. Anything
+ * else after the value is trailing text the value does not own (8080x,
+ * 8080.5, truex), so the document is malformed. The end of the scanned
+ * region also ends a value: the region's closing brace is not part of it. */
+static bool at_value_delimiter(const char *p, const char *end) {
+    char c;
+    if (p >= end) return true;
+    c = *p;
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' ||
+           c == ',' || c == '}';
+}
+
 static bool parse_int(const char **p, const char *end, int *out) {
     long v;
     char *stop;
@@ -174,6 +186,7 @@ static bool parse_int(const char **p, const char *end, int *out) {
     if (s >= end || *s < '0' || *s > '9') return false;
     v = strtol(*p, &stop, 10);
     if (stop == *p || v < INT_MIN || v > INT_MAX) return false;
+    if (!at_value_delimiter(stop, end)) return false;
     *p = stop;
     *out = (int)v;
     return true;
@@ -182,11 +195,13 @@ static bool parse_int(const char **p, const char *end, int *out) {
 static bool parse_bool(const char **p, const char *end, bool *out) {
     skip_ws(p, end);
     if (end - *p >= 4 && memcmp(*p, "true", 4) == 0) {
+        if (!at_value_delimiter(*p + 4, end)) return false;
         *p += 4;
         *out = true;
         return true;
     }
     if (end - *p >= 5 && memcmp(*p, "false", 5) == 0) {
+        if (!at_value_delimiter(*p + 5, end)) return false;
         *p += 5;
         *out = false;
         return true;

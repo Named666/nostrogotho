@@ -606,17 +606,31 @@ static int nob_run_hot_supervisor(int argc, char **argv) {
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c", \
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c"
 
+/* Shared test seams. Every C test binary is compiled with NOSTRO_TEST and
+ * with tests/test_seams.h force-included, and links tests/test_seams.c, so
+ * a test can count live allocations and inject allocation failures. No
+ * production target defines NOSTRO_TEST or links the seam source. */
+#define NOB_TEST_SEAM_SOURCE "tests/test_seams.c"
+
 static bool nob_build_one_test(const char *test_src, const char *exe,
                                const char *const *sources, size_t source_count,
                                bool need_secp) {
     Cmd cmd = {0};
     size_t i;
+    bool has_seams = false;
     nob_cc(&cmd);
     nob_cc_flags(&cmd);
-    nob_cmd_append(&cmd, "-std=c99", NOB_OS_EXTRA_DEFINES, NOB_OS_DEBUG_FLAGS);
+    nob_cmd_append(&cmd, "-std=c99", NOB_OS_EXTRA_DEFINES, NOB_OS_DEBUG_FLAGS,
+                   "-DNOSTRO_TEST", "-include", "tests/test_seams.h");
     if (need_secp) nob_cmd_append(&cmd, NOB_SECP_DEFINES);
     nob_cmd_append(&cmd, NOB_TEST_INCLUDES, "-o", exe, test_src);
-    for (i = 0; i < source_count; i++) nob_cmd_append(&cmd, sources[i]);
+    for (i = 0; i < source_count; i++) {
+        if (strcmp(sources[i], NOB_TEST_SEAM_SOURCE) == 0) has_seams = true;
+        nob_cmd_append(&cmd, sources[i]);
+    }
+    /* The seam source is listed in every test row; a caller that does not
+     * list it still gets it linked. */
+    if (!has_seams) nob_cmd_append(&cmd, NOB_TEST_SEAM_SOURCE);
     if (need_secp) nob_cmd_append(&cmd, NOB_TEST_SECP_SOURCES);
     nob_cmd_append(&cmd, NOB_OS_LIBS);
     return cmd_run(&cmd);
@@ -858,6 +872,7 @@ typedef struct {
 } Nob_Test_Case;
 
 static const char *const nob_crypto_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"crypto.c",
     SRC_FOLDER"nips/nip26.c",
     SRC_FOLDER"nips/nip_capability.c",
@@ -868,11 +883,13 @@ static const char *const nob_crypto_test_srcs[] = {
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_fuzz_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"json_util.c",
     SRC_FOLDER"nostrogotho.c",
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_composition_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"nips/nip_capability.c",
 };
 /* test_nip28.c: NIP-28 public-chat kind claims (40-44) composed through
@@ -880,6 +897,7 @@ static const char *const nob_composition_test_srcs[] = {
  * plus the tag/json helpers its validation slices use
  * (event_tags -> tag_iter -> json_util -> mongoose for mg_json_*). */
 static const char *const nob_nip28_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"nips/nip28.c",
     SRC_FOLDER"nips/nip_capability.c",
     SRC_FOLDER"protocol/event_tags.c",
@@ -889,13 +907,16 @@ static const char *const nob_nip28_test_srcs[] = {
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_hotreload_test_srcs[] = {
+    "tests/test_seams.c",
     NOB_TEST_NHR_PLATFORM,
     SRC_FOLDER"nips/nip_capability.c",
 };
 static const char *const nob_crash_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"runtime/crash.c",
 };
 static const char *const nob_sha256_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"nips/nip26.c",
     SRC_FOLDER"nips/nip_capability.c",
     SRC_FOLDER"nostrogotho.c",
@@ -905,6 +926,7 @@ static const char *const nob_sha256_test_srcs[] = {
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_storage_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"storage.c",
     SRC_FOLDER"nostrogotho.c",
     SRC_FOLDER"log.c",
@@ -912,6 +934,7 @@ static const char *const nob_storage_test_srcs[] = {
 };
 /* test_json_util.c needs the same objects as the fuzzer. */
 static const char *const nob_runtime_test_srcs[] = {
+    "tests/test_seams.c",
     SRC_FOLDER"runtime/validation_pool.c",
     SRC_FOLDER"runtime/fanout_worker.c",
     SRC_FOLDER"runtime/writer.c",
@@ -931,6 +954,31 @@ static const char *const nob_runtime_test_srcs[] = {
     SRC_FOLDER"nips/nip_capability.c",
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
     THIRD_PARTY_FOLDER"sqlite3.c",
+};
+
+/* test_nip09.c: the NIP-09 kind-5 deletion handler (src/nips/nip09.c) driven
+ * against a fake storage context the test supplies, so no database file is
+ * opened. Links the nip09 module with the registry, plus the tag/json link
+ * deps its deletion path uses (event_tags -> tag_iter -> json_util ->
+ * mongoose for mg_json_*). */
+static const char *const nob_nip09_test_srcs[] = {
+    "tests/test_seams.c",
+    SRC_FOLDER"nips/nip09.c",
+    SRC_FOLDER"nips/nip_capability.c",
+    SRC_FOLDER"protocol/event_tags.c",
+    SRC_FOLDER"protocol/tag_iter.c",
+    SRC_FOLDER"json_util.c",
+    SRC_FOLDER"nostrogotho.c", /* event_dup/event_free/event_release (nostrogotho.c) */
+    THIRD_PARTY_FOLDER"mongoose/mongoose.c",
+};
+/* test_config.c: the config document loader (src/relay/config_file.c) plus
+ * the defaults it writes (src/relay/config.c) and the logger it warns
+ * through (src/log.c). No storage or network code is involved. */
+static const char *const nob_config_test_srcs[] = {
+    "tests/test_seams.c",
+    SRC_FOLDER"relay/config_file.c",
+    SRC_FOLDER"relay/config.c",
+    SRC_FOLDER"log.c",
 };
 
 /* Every C test the -test target builds and runs. A suite name is the test
@@ -966,6 +1014,15 @@ static const Nob_Test_Case nob_c_tests[] = {
      * runs in this toolchain. */
     { "tests/test_crash.c", NOB_TEST_EXE("test_crash"),
       nob_crash_test_srcs, sizeof(nob_crash_test_srcs) / sizeof(nob_crash_test_srcs[0]), false },
+    /* test_config.c: the config document loader must reject trailing
+     * garbage after a scalar value. */
+    { "tests/test_config.c", NOB_TEST_EXE("test_config"),
+      nob_config_test_srcs, sizeof(nob_config_test_srcs) / sizeof(nob_config_test_srcs[0]), false },
+    /* test_nip09.c: NIP-09 kind-5 `a`-tag deletion against a fake storage
+     * context; the test fills event_t fields directly, so no signing ->
+     * no secp. */
+    { "tests/test_nip09.c", NOB_TEST_EXE("test_nip09"),
+      nob_nip09_test_srcs, sizeof(nob_nip09_test_srcs) / sizeof(nob_nip09_test_srcs[0]), false },
 };
 
 static int nob_build_and_run_tests(void) {

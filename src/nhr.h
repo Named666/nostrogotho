@@ -215,6 +215,5 @@ bool nhr_runtime_activate_candidate(Nhr_Runtime *runtime,
                                     Nhr_Library *candidate);
 bool nhr_runtime_try_reload(Nhr_Runtime *runtime, const char *candidate_path);
 void nhr_runtime_shutdown(Nhr_Runtime *runtime);
-void nhr_runtime_connection_closed(Nhr_Runtime *runtime, void *connection);
 
 #endif /* NHR_H_ */

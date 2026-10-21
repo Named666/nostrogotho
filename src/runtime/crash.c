@@ -24,9 +24,6 @@
 
 void crash_install_handlers(void) {}
 void crash_print_stacktrace(void) {}
-void crash_assert_fail(const char *c, const char *f, int l, const char *m, ...) {
-    (void)c; (void)f; (void)l; (void)m;
-}
 
 #else /* CRASH_DEBUG */
 
@@ -35,7 +32,6 @@ void crash_assert_fail(const char *c, const char *f, int l, const char *m, ...) 
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <stdarg.h>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -550,21 +546,6 @@ void crash_print_stacktrace(void) {
     uintptr_t frames[CRASH_MAX_FRAMES];
     int n = capture_current(frames, CRASH_MAX_FRAMES);
     print_trace(frames, n, 0, 0, NULL);
-}
-
-void crash_assert_fail(const char *cond, const char *file, int line,
-                       const char *fmt, ...) {
-    char msg[512];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(msg, sizeof(msg), fmt, ap);
-    va_end(ap);
-    fprintf(stderr, "\n%sASSERT FAILED:%s %s at %s%s:%d%s: %s\n",
-            c_red(), c_reset(), cond ? cond : "?",
-            "", file ? file : "?", line, "", msg);
-    fflush(stderr);
-    raise(SIGABRT);
-    _exit(1);
 }
 
 #ifndef _WIN32

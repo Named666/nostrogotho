@@ -1213,33 +1213,6 @@ void subscription_manager_match_and_deliver(subscription_manager_t *manager,
     log_debug("SUBSCRIPTION", "MATCH_AND_DELIVER", "delivered to %zu connections", delivered);
 }
 
-/* Send batch OK responses for multiple events */
-void subscription_manager_batch_ok(subscription_manager_t *manager,
-                                    connection_id_t connection_id,
-                                    const char *const *event_ids,
-                                    size_t count,
-                                    bool accepted,
-                                    const char *message,
-                                    void (*send_json)(connection_id_t, const char *)) {
-    if (!manager || !event_ids || count == 0 || !send_json) return;
-    
-    json_builder_t builder;
-    json_builder_start(&builder);
-    json_builder_append_string(&builder, "OK");
-    json_builder_start_array(&builder);
-    for (size_t i = 0; i < count; i++) {
-        json_builder_append_string(&builder, event_ids[i]);
-        json_builder_append_bool(&builder, accepted);
-        json_builder_append_string(&builder, message ? message : "");
-    }
-    json_builder_end_array(&builder);
-    const char *json = json_builder_finish(&builder);
-    if (json) {
-        send_json(connection_id, json);
-    }
-    json_builder_free(&builder);
-}
-
 /* NOTE: legacy query_sender/query_frame_passes_delivery pipeline deleted.
  * Stored results are materialized by query_with_new_api and verified with
  * matches_filter (same matcher as live delivery), not by re-parsing

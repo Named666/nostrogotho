@@ -29,6 +29,12 @@ struct connection_session {
     uint64_t *durable_ok_seqs;
     size_t durable_ok_count;
     size_t durable_ok_cap;
+    /* How many entries the id array holds. The two arrays can hold a
+     * different number of entries for a while: a grow can make the id
+     * array bigger and then fail on the sequence array. The write path
+     * uses the smaller of the two numbers, so an entry is never written
+     * past the end of the sequence array. */
+    size_t durable_ok_ids_cap;
     /* wait_for_seq barrier: armed target, or disarmed */
     bool seq_waiter_armed;
     uint64_t seq_waiter_target;
@@ -116,7 +122,7 @@ void connection_session_set_auth(connection_session_t *session, const char *pubk
     if (pubkey) {
         session->auth_pubkeys = malloc(sizeof(char *));
         if (session->auth_pubkeys) {
-            session->auth_pubkeys[0] = strdup(pubkey);
+            session->auth_pubkeys[0] = NOSTRO_STRDUP(pubkey);
             session->auth_pubkeys_count = 1;
         }
         session->auth_state = AUTH_STATE_AUTHENTICATED;
@@ -149,7 +155,7 @@ void connection_session_add_auth_pubkey(connection_session_t *session, const cha
     if (!new_pubkeys) return;
     
     session->auth_pubkeys = new_pubkeys;
-    session->auth_pubkeys[session->auth_pubkeys_count] = strdup(pubkey);
+    session->auth_pubkeys[session->auth_pubkeys_count] = NOSTRO_STRDUP(pubkey);
     session->auth_pubkeys_count++;
     session->auth_state = AUTH_STATE_AUTHENTICATED;
 }
@@ -180,7 +186,7 @@ const char *connection_session_get_auth_pubkey_at(connection_session_t *session,
 void connection_session_set_challenge(connection_session_t *session, const char *challenge) {
     if (!session) return;
     free(session->challenge);
-    session->challenge = challenge ? strdup(challenge) : NULL;
+    session->challenge = challenge ? NOSTRO_STRDUP(challenge) : NULL;
     if (challenge) session->auth_state = AUTH_STATE_CHALLENGED;
 }
 
@@ -296,8 +302,8 @@ void connection_session_enqueue_ok(connection_session_t *session,
         connection_session_flush_ok_batch(session);
     }
     
-    char *id_copy = strdup(event_id);
-    char *msg_copy = message ? strdup(message) : strdup("");
+    char *id_copy = NOSTRO_STRDUP(event_id);
+    char *msg_copy = message ? NOSTRO_STRDUP(message) : NOSTRO_STRDUP("");
     if (!id_copy || !msg_copy) {
         free(id_copy);
         free(msg_copy);
@@ -353,6 +359,27 @@ void connection_session_flush_expired_ok_batches(void *arg) {
  * Durable-at-ack OKs
  * ============================================================================ */
 
+/* Move the durable-OK id array into a block that holds more entries. A test
+ * build can make this one move fail, so the failure path is reachable
+ * without a real out-of-memory condition. */
+static void *durable_ok_grow_ids(void *ids, size_t bytes) {
+#ifdef NOSTRO_TEST
+    return nostro_test_realloc_durable_ids(ids, bytes);
+#else
+    return realloc(ids, bytes);
+#endif
+}
+
+/* Move the durable-OK sequence array into a block that holds more entries.
+ * A test build can make this one move fail on its own. */
+static void *durable_ok_grow_seqs(void *seqs, size_t bytes) {
+#ifdef NOSTRO_TEST
+    return nostro_test_realloc_durable_seqs(seqs, bytes);
+#else
+    return realloc(seqs, bytes);
+#endif
+}
+
 /* Enqueue an OK that waits until the flush containing seq commits */
 void connection_session_enqueue_durable_ok(connection_session_t *session,
                                            const char *event_id,
@@ -360,25 +387,55 @@ void connection_session_enqueue_durable_ok(connection_session_t *session,
     char *id_copy;
     char **grown_ids;
     uint64_t *grown_seqs;
-    size_t grown_cap;
+    size_t target;
     if (!session || !event_id || seq == 0) return;
-    if (session->durable_ok_count >= session->durable_ok_cap) {
-        grown_cap = session->durable_ok_cap ? session->durable_ok_cap * 2 : 16;
-        grown_ids = realloc(session->durable_ok_ids, grown_cap * sizeof(*grown_ids));
-        grown_seqs = realloc(session->durable_ok_seqs, grown_cap * sizeof(*grown_seqs));
-        if (!grown_ids || !grown_seqs) {
-            /* Out of memory: drop this OK. The event is still cached and a
-             * client retry replays to an immediate duplicate OK. */
-            free(grown_ids);
-            free(grown_seqs);
+    if (session->durable_ok_count >= session->durable_ok_cap ||
+        session->durable_ok_count >= session->durable_ok_ids_cap) {
+        /* Both arrays are grown to the same number of entries. The target
+         * is never smaller than the id array already holds, so the id array
+         * keeps every entry it has. */
+        target = session->durable_ok_cap ? session->durable_ok_cap * 2 : 16;
+        if (target < session->durable_ok_ids_cap) {
+            target = session->durable_ok_ids_cap;
+        }
+        grown_ids = durable_ok_grow_ids(session->durable_ok_ids,
+                                        target * sizeof(*grown_ids));
+        if (!grown_ids) {
+            /* The id array could not grow. Both arrays stay as they were,
+             * so every stored id and sequence is still readable and no
+             * pointer the session holds dangles. The new OK is dropped; the
+             * event is still cached and a client retry replays to an
+             * immediate duplicate OK. */
+            log_error("RELAY", "DURABLE_OK",
+                      "dropped a durable OK: the id array could not grow");
+            return;
+        }
+        grown_seqs = durable_ok_grow_seqs(session->durable_ok_seqs,
+                                          target * sizeof(*grown_seqs));
+        if (!grown_seqs) {
+            /* The sequence array could not grow after the id array already
+             * grew. The bigger id block is kept rather than freed, so the
+             * stored ids stay readable; the old sequence array is untouched
+             * and still live. The capacity of the sequence array is left
+             * alone, so the next enqueue tries to grow both arrays again
+             * and no entry is written past the end of the sequence array. */
+            session->durable_ok_ids = grown_ids;
+            session->durable_ok_ids_cap = target;
+            log_error("RELAY", "DURABLE_OK",
+                      "dropped a durable OK: the sequence array could not grow");
             return;
         }
         session->durable_ok_ids = grown_ids;
+        session->durable_ok_ids_cap = target;
         session->durable_ok_seqs = grown_seqs;
-        session->durable_ok_cap = grown_cap;
+        session->durable_ok_cap = target;
     }
-    id_copy = strdup(event_id);
-    if (!id_copy) return;
+    id_copy = NOSTRO_STRDUP(event_id);
+    if (!id_copy) {
+        log_error("RELAY", "DURABLE_OK",
+                  "dropped a durable OK: the id could not be copied");
+        return;
+    }
     session->durable_ok_ids[session->durable_ok_count] = id_copy;
     session->durable_ok_seqs[session->durable_ok_count] = seq;
     session->durable_ok_count++;
@@ -413,6 +470,32 @@ void connection_session_flush_durable_oks(uint64_t persisted_seq,
 size_t connection_session_durable_pending_count(connection_session_t *session) {
     return session ? session->durable_ok_count : 0;
 }
+
+#ifdef NOSTRO_TEST
+/* The session struct is private to this file, so a test cannot look at the
+ * retained arrays directly. These accessors hand the arrays out unchanged
+ * so a test can check that they are live allocations and still hold the
+ * stored ids and sequences. They exist only in a test build. */
+const char *const *nostro_test_session_durable_ids(connection_session_t *session) {
+    if (!session) return NULL;
+    return (const char *const *)(void *)session->durable_ok_ids;
+}
+
+const uint64_t *nostro_test_session_durable_seqs(connection_session_t *session) {
+    if (!session) return NULL;
+    return session->durable_ok_seqs;
+}
+
+/* The two capacities, so a test can see that the write path never uses
+ * more entries than the smaller of the two arrays holds. */
+void nostro_test_session_durable_capacities(connection_session_t *session,
+                                            size_t *ids_capacity,
+                                            size_t *seqs_capacity) {
+    if (!session) return;
+    if (ids_capacity) *ids_capacity = session->durable_ok_ids_cap;
+    if (seqs_capacity) *seqs_capacity = session->durable_ok_cap;
+}
+#endif
 
 /* Arm the wait_for_seq barrier, overwriting any pending one */
 void connection_session_arm_seq_waiter(connection_session_t *session,

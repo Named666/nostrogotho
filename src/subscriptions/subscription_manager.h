@@ -14,7 +14,7 @@ typedef struct event_cache event_cache_t;
 /* ============================================================================
  * SUBSCRIPTION_MANAGER.H - Subscription Lifecycle Management
  * 
- * Extracts subscription management from server.c into a dedicated module.
+ * Extracts subscription management from relay/relay.c into a dedicated module.
  * Handles connection association, subscription lifecycle, filter matching,
  * and delivery coordination.
  * 
@@ -90,15 +90,6 @@ void subscription_manager_match_collect(subscription_manager_t *manager,
 /* Free a collect result (frames + ids + array). NULL-safe. */
 void subscription_manager_free_deliveries(sub_delivery_t *deliveries,
                                           size_t count);
-
-/* Batch OK response - coalesce multiple OKs into single WS frame */
-void subscription_manager_batch_ok(subscription_manager_t *manager,
-                                    connection_id_t connection_id,
-                                    const char *const *event_ids,
-                                    size_t count,
-                                    bool accepted,
-                                    const char *message,
-                                    void (*send_json)(connection_id_t, const char *));
 
 /* Execute a stored query for a subscription.
  * BORROWS filters - caller retains ownership.
