@@ -6,9 +6,10 @@
 
 #include "crypto.h"
 #include "relay/relay.h"
+#include "transport/server.h"
 #include "storage.h"
 #include "nhr.h"
-#include "runtime/crash.h"
+#include "crash.h"
 #include "log.h"
 
 static storage_context_t storage_ctx = {0};
@@ -353,7 +354,10 @@ int main(int argc, const char **argv) {
     signal(SIGINT, stop_handler);
     signal(SIGTERM, stop_handler);
 
-    bool result = relay_run(relay);
+    bool result = server_run_impl(config.port, relay, config.hot_reload_enabled,
+                                  config.hot_reload_enabled
+                                      ? config.hot_reload_module_path
+                                      : NULL);
     g_relay = NULL;
     relay_destroy(relay);
     cleanup();

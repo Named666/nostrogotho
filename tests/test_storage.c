@@ -19,6 +19,7 @@
 #include <time.h>
 #include "sqlite3.h"
 #include "storage.h"
+#include "test_heapcheck.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -632,14 +633,121 @@ void test_find_ids_by_tag() {
 }
 
 /* ============================================================================
+ * Test: test_heapcheck_detects_deliberate_leak - Prove the heap sensor sees a
+ * 1 MiB allocation held across two samples, then returns to its baseline.
+ * ============================================================================ */
+#if HEAPCHECK_AVAILABLE
+static void test_heapcheck_detects_deliberate_leak(void) {
+    enum {
+        LEAK_BLOCK_COUNT = 16,
+        LEAK_BLOCK_BYTES = 64 * 1024,
+        REQUIRED_GROWTH_BYTES = 1024 * 1024,
+        RELEASE_TOLERANCE_BYTES = 64 * 1024
+    };
+    void *blocks[LEAK_BLOCK_COUNT];
+    size_t acquired = 0;
+    long long before;
+    long long held;
+    long long released;
+    long long growth;
+    long long residual;
+    bool verified;
+    size_t i;
+
+    printf("\n--- Test: Heap sensor detects a deliberate leak ---\n");
+
+    before = heapcheck_live_bytes();
+    while (acquired < LEAK_BLOCK_COUNT) {
+        blocks[acquired] = malloc(LEAK_BLOCK_BYTES);
+        if (blocks[acquired] == NULL) {
+            break;
+        }
+        acquired++;
+    }
+    held = heapcheck_live_bytes();
+    verified = heapcheck_verify();
+    for (i = 0; i < acquired; i++) {
+        free(blocks[i]);
+    }
+    released = heapcheck_live_bytes();
+
+    growth = held - before;
+    residual = released - before;
+    printf("  heap bytes: before=%lld held=%lld released=%lld growth=%lld residual=%lld\n",
+           before, held, released, growth, residual);
+
+    CHECK(before >= 0 && held >= 0 && released >= 0 &&
+              acquired == LEAK_BLOCK_COUNT && verified &&
+              growth >= REQUIRED_GROWTH_BYTES &&
+              residual <= RELEASE_TOLERANCE_BYTES,
+          "test_heapcheck_detects_deliberate_leak",
+          "test_heapcheck_detects_deliberate_leak");
+}
+#endif
+
+/* ============================================================================
+ * Test: test_heapcheck_stable_on_balanced_loop - Measure the sensor's noise
+ * floor by allocating and freeing the same block size many times. Later leak
+ * checks subtract a baseline, so drift that a balanced loop alone leaves behind
+ * must stay under the bound or a real leak of that size could hide in it.
+ * ============================================================================ */
+#if HEAPCHECK_AVAILABLE
+static void test_heapcheck_stable_on_balanced_loop(void) {
+    enum {
+        LOOP_ITERATIONS = 1000,
+        LOOP_BLOCK_BYTES = 64,
+        LOOP_NOISE_BOUND_BYTES = 64 * 1024
+    };
+    long long before;
+    long long after;
+    long long delta;
+    bool verified;
+    bool balanced = true;
+    int i;
+
+    printf("\n--- Test: Heap sensor is stable on a balanced loop ---\n");
+
+    before = heapcheck_live_bytes();
+    for (i = 0; i < LOOP_ITERATIONS; i++) {
+        void *block = malloc(LOOP_BLOCK_BYTES);
+        if (block == NULL) {
+            balanced = false;
+            break;
+        }
+        free(block);
+    }
+    after = heapcheck_live_bytes();
+    verified = heapcheck_verify();
+
+    delta = after - before;
+    if (delta < 0) {
+        delta = -delta;
+    }
+    printf("  heap bytes: before=%lld after=%lld delta=%lld bound=%d\n",
+           before, after, delta, (int)LOOP_NOISE_BOUND_BYTES);
+
+    CHECK(before >= 0 && after >= 0 && balanced && verified &&
+              delta <= LOOP_NOISE_BOUND_BYTES,
+          "test_heapcheck_stable_on_balanced_loop",
+          "test_heapcheck_stable_on_balanced_loop");
+}
+#endif
+
+/* ============================================================================
  * Main - Run all storage tests
  * ============================================================================ */
 
 int main(void) {
     /* Unbuffered: the previous buffered run lost the tail under a crash. */
     setvbuf(stdout, NULL, _IONBF, 0);
+#if !HEAPCHECK_AVAILABLE
+    printf("SKIP: %s\n", HEAPCHECK_SKIP_REASON);
+    return HEAPCHECK_SKIP_EXIT_CODE;
+#endif
     printf("Running storage tests...\n");
 
+    test_heapcheck_detects_deliberate_leak();
+    test_heapcheck_stable_on_balanced_loop();
     test_insert_event();
     test_query_by_kind();
     test_query_by_pubkey();

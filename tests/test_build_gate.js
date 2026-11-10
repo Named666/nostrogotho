@@ -60,8 +60,8 @@ function runNob(args) {
   return spawnSync(NOB, args, {
     cwd: ROOT,
     encoding: 'utf8',
-    timeout: 300000,
-    maxBuffer: 16 * 1024 * 1024,
+    timeout: 600000,
+    maxBuffer: 32 * 1024 * 1024,
   });
 }
 
@@ -235,12 +235,74 @@ function testSkipExitCodeIsReported() {
     /skipped/,
     'summary must show skipped count',
   );
+
+  // AC-3: The output must not claim "all suites passed" when any suite is skipped
+  assert.doesNotMatch(
+    output,
+    /all suites passed/,
+    'summary must not claim "all suites passed" when a suite was skipped',
+  );
+}
+
+function testFullTestRunSkipsNotAllPassed() {
+  // Run the full -test suite which will include skipped JS suites
+  // (test_hotreload_integration skips on Windows, test_hotreload_ws skips without C compiler)
+  const result = runNob(['-test']);
+  const output = outputOf(result);
+
+  // The run should exit 0 (skips are not failures)
+  assert.equal(
+    result.status,
+    0,
+    `nob -test must exit 0 when only skips present:\n${output}`,
+  );
+
+  // SKIP lines should appear for both skipped suites
+  assert.match(
+    output,
+    /SKIP test_hotreload_integration: /,
+    'output must contain "SKIP test_hotreload_integration: <reason>"',
+  );
+  assert.match(
+    output,
+    /SKIP test_hotreload_ws: /,
+    'output must contain "SKIP test_hotreload_ws: <reason>"',
+  );
+
+  // Per-suite "TESTS: 1 skipped" lines should appear (consistency with C suites)
+  const skippedLines = (output.match(/TESTS: 1 skipped/g) || []).length;
+  assert.ok(
+    skippedLines >= 2,
+    `output must contain at least 2 "TESTS: 1 skipped" lines (one per skipped JS suite), found ${skippedLines}`,
+  );
+
+  // Summary must show total skip count
+  assert.match(
+    output,
+    /TESTS: 2 suite\(s\) skipped/,
+    'summary must show "TESTS: 2 suite(s) skipped"',
+  );
+
+  // AC-3: The output must not claim "all suites passed" when any suite is skipped
+  assert.doesNotMatch(
+    output,
+    /all suites passed/,
+    'summary must not claim "all suites passed" when suites were skipped',
+  );
+
+  // Summary must show correct passed/skipped/failed format
+  assert.match(
+    output,
+    /TESTS: passed \(2 skipped, 0 failed\)/,
+    'summary must show "TESTS: passed (2 skipped, 0 failed)"',
+  );
 }
 
 const TESTS = new Map([
   ['build_gate:test_only_runs_named_suite', testOnlyRunsNamedSuite],
   ['build_gate:test_rebuilds_stale_host', testRebuildsStaleHost],
   ['build_gate:skip_exit_code_is_reported', testSkipExitCodeIsReported],
+  ['build_gate:full_test_skips_not_all_passed', testFullTestRunSkipsNotAllPassed],
 ]);
 
 const requested = process.argv[2];

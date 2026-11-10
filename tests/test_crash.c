@@ -22,7 +22,7 @@
 #include <signal.h>
 #endif
 
-#include "runtime/crash.h"
+#include "crash.h"
 
 static int g_pass = 0;
 static int g_fail = 0;

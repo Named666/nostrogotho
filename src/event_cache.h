@@ -187,7 +187,16 @@ size_t event_cache_pending_count(const event_cache_t *cache);
 /* Check if cache is full (backpressure) */
 bool event_cache_is_full(const event_cache_t *cache);
 
+/* Replay events since sequence number (internal/federation use).
+ * Returns array of events with seq >= since_seq (caller owns events and array). */
+event_t **event_cache_replay_since(event_cache_t *cache,
+                                    uint64_t since_seq,
+                                    size_t *out_count);
+
 /* Load persisted max_seq from storage meta table (called at startup) */
 uint64_t event_cache_load_max_seq(storage_context_t *storage);
+
+/* Save max_seq to storage meta table (called on flush) */
+bool event_cache_save_max_seq(storage_context_t *storage, uint64_t max_seq);
 
 #endif /* EVENT_CACHE_H_ */

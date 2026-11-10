@@ -480,20 +480,12 @@ event_t **event_cache_scan_matches(event_cache_t *cache,
     return matches;
 }
 
-/* Internal: compact ring in-place after removals. Returns new count.
- *
- * The live entries occupy the `count` ring slots that end just before
- * `head`, oldest first. Removing an entry leaves a gap that the
- * survivors have to close while keeping their order, so every survivor
- * is written to the ring slot of the next surviving position. Writing
- * it to its ordinal instead would drop the survivors that sit in the
- * slots the ordinal happens to name, and would copy one event into
- * several slots. */
+/* Internal: compact ring in-place after removals. Returns new count. */
 static size_t event_cache_compact_ring(event_cache_t *cache, bool (*should_remove)(const event_t *ev, void *ctx), void *ctx) {
-    size_t base = (cache->head + cache->cap - cache->count) % cache->cap;
+    size_t src = 0;
     size_t dst = 0;
     for (size_t i = 0; i < cache->count; i++) {
-        size_t idx = (base + i) % cache->cap;
+        size_t idx = event_cache_slot_at(cache, i);
         event_t *ev = cache->ring[idx].event;
         if (!ev) continue;
         if (should_remove(ev, ctx)) {
@@ -503,20 +495,16 @@ static size_t event_cache_compact_ring(event_cache_t *cache, bool (*should_remov
             event_free(ev);
             cache->ring[idx].event = NULL;
             cache->ring[idx].seq = 0;
-            continue;
+        } else {
+            if (dst != src) {
+                cache->ring[dst] = cache->ring[idx];
+            }
+            dst++;
         }
-        size_t dest = (base + dst) % cache->cap;
-        if (dest != idx) {
-            cache->ring[dest] = cache->ring[idx];
-            /* The vacated slot must not keep a second pointer to the
-             * event: the destructor frees every live slot. */
-            cache->ring[idx].event = NULL;
-            cache->ring[idx].seq = 0;
-        }
-        dst++;
+        src++;
     }
     cache->count = dst;
-    cache->head = (base + dst) % cache->cap;
+    cache->head = dst % cache->cap;
     id_index_rebuild(cache);
     /* Removals can't clear bloom bits: rebuild so deleted IDs stop
      * producing (exact-resolved) false positives. */
@@ -752,6 +740,40 @@ bool event_cache_is_full(const event_cache_t *cache) {
     return cache && cache->count >= cache->cap;
 }
 
+/* Replay events since sequence number */
+event_t **event_cache_replay_since(event_cache_t *cache,
+                                    uint64_t since_seq,
+                                    size_t *out_count) {
+    if (!cache || !out_count) return NULL;
+    *out_count = 0;
+    if (cache->count == 0) return NULL;
+    
+    /* Count matches first */
+    size_t match_count = 0;
+    for (size_t i = 0; i < cache->count; i++) {
+        size_t idx = event_cache_slot_at(cache, i);  /* Oldest-first */
+        if (cache->ring[idx].seq >= since_seq && cache->ring[idx].event) {
+            match_count++;
+        }
+    }
+    
+    if (match_count == 0) return NULL;
+    
+    event_t **events = (event_t **)malloc(match_count * sizeof(event_t *));
+    if (!events) return NULL;
+    
+    size_t filled = 0;
+    for (size_t i = 0; i < cache->count && filled < match_count; i++) {
+        size_t idx = event_cache_slot_at(cache, i);  /* Oldest-first */
+        if (cache->ring[idx].seq >= since_seq && cache->ring[idx].event) {
+            events[filled++] = event_dup(cache->ring[idx].event);
+        }
+    }
+    
+    *out_count = filled;
+    return events;
+}
+
 /* ============================================================================
  * Meta table for max_seq persistence
  * ============================================================================ */
@@ -760,4 +782,10 @@ bool event_cache_is_full(const event_cache_t *cache) {
 uint64_t event_cache_load_max_seq(storage_context_t *storage) {
     (void)storage;  /* Uses internal db_conn via storage_load_max_seq */
     return storage_load_max_seq();
+}
+
+/* Save max_seq to meta table */
+bool event_cache_save_max_seq(storage_context_t *storage, uint64_t max_seq) {
+    (void)storage;  /* Uses internal db_conn via storage_save_max_seq */
+    return storage_save_max_seq(max_seq);
 }

@@ -354,6 +354,13 @@ static const char *NHR_CALL host_connection_get_auth_at(void *userdata,
     return session ? connection_session_get_auth_pubkey_at(session, index) : NULL;
 }
 
+void nhr_runtime_connection_closed(Nhr_Runtime *runtime, void *connection) {
+    (void)runtime;
+    (void)connection;
+    /* Session cleanup is handled by the relay via connection_session_destroy().
+     * The host-owned connection_session list is the single source of truth. */
+}
+
 static bool nhr_runtime_load_generation(Nhr_Runtime *runtime,
                                         const char *source_path,
                                         Nhr_Library *library) {

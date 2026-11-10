@@ -66,20 +66,8 @@ static bool nip09_kind_is_deletable(int kind) {
     return false;
 }
 
-/* Parse an `a` tag coordinate into its parts.
- *
- * The coordinate is "kind:pubkey" or "kind:pubkey:d". The d identifier is
- * the text after the second colon, which may be empty: the canonical
- * addressable coordinate "kind:pubkey:" names the event whose d tag value
- * is the empty string. `has_d` reports whether the coordinate carried a d
- * component at all, because "kind:pubkey" (no d component) and
- * "kind:pubkey:" (an empty d identifier) select differently.
- *
- * Returns false when the coordinate is malformed; the caller then treats
- * the tag as unusable and deletes nothing. */
 static bool parse_a_tag(const char *a, int *kind, char *pubkey,
-                        size_t pubkey_size, const char **d_identifier,
-                        bool *has_d) {
+                        size_t pubkey_size, const char **d_identifier) {
     const char *first = strchr(a, ':');
     const char *second;
     long parsed;
@@ -100,19 +88,19 @@ static bool parse_a_tag(const char *a, int *kind, char *pubkey,
         pubkey[len] = '\0';
         *kind = (int)parsed;
         *d_identifier = "";
-        *has_d = false;
         return true;
     }
 
     len = (size_t)(second - (first + 1));
     if (len == 0 || len >= pubkey_size) return false;
     if (!nip09_is_hex64(first + 1, len)) return false;
+    /* A trailing colon with empty d ("kind:pubkey:") is ambiguous: treat as malformed, ignore. */
+    if (*(second + 1) == '\0') return false;
     memcpy(pubkey, first + 1, len);
     pubkey[len] = '\0';
 
     *kind = (int)parsed;
     *d_identifier = second + 1;
-    *has_d = true;
     return true;
 }
 
@@ -155,9 +143,8 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
     int kind;
     char pubkey[MAX_PUBKEY_SIZE + 1];
     const char *d_identifier;
-    bool has_d;
 
-    if (!parse_a_tag(a, &kind, pubkey, sizeof(pubkey), &d_identifier, &has_d)) {
+    if (!parse_a_tag(a, &kind, pubkey, sizeof(pubkey), &d_identifier)) {
         return true;
     }
 
@@ -168,18 +155,8 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
 
     if (!kind_is_requested(event, kind)) return true;
 
-    /* An addressable kind names one event by its d identifier, so an empty
-     * d identifier selects the event whose d tag value is empty. A
-     * replaceable kind names every version of that kind, so there the empty
-     * d identifier selects every version. A coordinate without a d
-     * component keeps the legacy all-versions behavior for both kinds. */
-    bool addressable = (kind >= 30000 && kind <= 39999);
-    bool delete_all_versions =
-        !has_d || (!addressable && *d_identifier == '\0');
-
-    if (delete_all_versions) {
-        /* All versions: delete every event of that kind by that author up to
-         * created_at (inclusive per NIP-09 "up to"). */
+    if (*d_identifier == '\0') {
+        /* No 'd' tag: delete all replaceable versions up to created_at (inclusive per NIP-09 "up to"). */
         storage_event_scope_t scope = {
             .pubkey = pubkey,
             .has_kind = true,

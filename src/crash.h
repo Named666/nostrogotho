@@ -17,4 +17,13 @@ void crash_install_handlers(void);
 /* Print current stack to stderr (for smoke tests, never fatal). */
 void crash_print_stacktrace(void);
 
+#ifdef CRASH_DEBUG
+void crash_assert_fail(const char *cond, const char *file, int line,
+                       const char *fmt, ...);
+#define CRASH_ASSERT(cond, fmt, ...) \
+    do { if (!(cond)) crash_assert_fail(#cond, __FILE__, __LINE__, fmt, ##__VA_ARGS__); } while (0)
+#else
+#define CRASH_ASSERT(cond, fmt, ...) do {} while (0)
+#endif
+
 #endif /* CRASH_H_ */

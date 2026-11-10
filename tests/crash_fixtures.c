@@ -11,7 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "runtime/crash.h"
+#include "crash.h"
 
 /* Null pointer dereference */
 static void null_deref_inner(int *ptr) {

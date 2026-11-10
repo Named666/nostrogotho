@@ -24,7 +24,7 @@ typedef struct writer writer_t;
  * RELAY.H - Relay Runtime Context
  * 
  * The relay_t aggregates all runtime state and provides lifecycle management.
- * This replaces the global state scattered across the transport layer.
+ * This replaces the global state scattered across server.c.
  * ============================================================================ */
 
 struct relay {
@@ -70,24 +70,8 @@ typedef struct relay relay_t;
 /* Create and initialize a new relay instance */
 relay_t *relay_create(const relay_config_t *config, storage_context_t *storage);
 
-/* NOTE: the event loop lives in relay.c (relay_run).
+/* NOTE: the event loop lives in transport/server.c (server_run_impl).
  * relay_t owns dispatch + state, never the loop. */
-
-/* Run the Mongoose event loop until relay_stop() is called.
- *
- * `relay` must be a relay created by relay_create(). When
- * relay->config.hot_reload_enabled is set, the published module path is
- * taken from relay->config.hot_reload_module_path and the reload watcher
- * is armed once the manager exists.
- *
- * Returns false when the loop could not be started (invalid port, listen
- * failure) and true after a normal shutdown. */
-bool relay_run(relay_t *relay);
-
-/* Send a complete JSON frame over a WebSocket connection. This is the
- * sole owner of WebSocket frame sending; upper layers call this and never
- * touch Mongoose transport directly. No-op on NULLs. */
-void relay_send_frame(struct mg_connection *connection, const char *json);
 
 /* Stop the relay event loop */
 void relay_stop(relay_t *relay);
@@ -125,14 +109,15 @@ bool relay_handle_http(relay_t *relay, struct mg_connection *connection,
 bool relay_init_hot_reload(relay_t *relay, const char *module_path);
 
 /* Arm the hot-reload watch timer. Must be called after the Mongoose manager
- * is initialized (arming earlier is wiped by mg_mgr_init). relay_run calls
- * this in hot mode; no-op when hot reload is disabled. */
+ * is initialized (arming earlier is wiped by mg_mgr_init). Transport calls
+ * this from server_run_impl in hot mode; no-op when hot reload is
+ * disabled. */
 void relay_arm_hot_watch(relay_t *relay);
 
 /* Arm the event-cache group-commit flush timer. Must be called after the
- * final mg_mgr_init (relay_run); arming in relay_create alone is wiped
- * by the transport re-init. Idempotent-ish: safe to call when the
- * manager was freshly init'ed. */
+ * final mg_mgr_init (transport server_run_impl); arming in
+ * relay_create alone is wiped by the transport re-init. Idempotent-ish:
+ * safe to call when the manager was freshly init'ed. */
 void relay_arm_event_cache_flush(relay_t *relay);
 
 /* Send a JSON message to a connection by opaque ID. Relay-owned transport

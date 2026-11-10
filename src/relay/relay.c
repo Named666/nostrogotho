@@ -1,5 +1,6 @@
 #include "relay/relay.h"
 #include "event_cache.h"
+#include "transport/server.h"
 #include "nips/nip_capability.h"
 #include "protocol/tag_iter.h"
 #include "crypto.h"
@@ -34,7 +35,7 @@
  * 
  * ============================================================================ */
 
-/* struct relay is defined in relay.h (single owner; relay_run needs
+/* struct relay is defined in relay.h (single owner; transport/server.c needs
  * relay->manager). Do not duplicate it here. */
 
 /* Forward declarations. Publication policy has a single path:
@@ -63,7 +64,7 @@ static void handle_message(relay_t *relay, struct mg_connection *connection, str
 static void send_notice(struct mg_connection *connection, const char *message) {
     char *notice = protocol_serialize_notice(message);
     if (!notice) return;
-    relay_send_frame(connection, notice);
+    transport_send_json(connection, notice);
     protocol_free_string(notice);
 }
 
@@ -73,7 +74,7 @@ static void send_closed(struct mg_connection *connection, const char *sub,
                         const char *reason) {
     char *closed = protocol_serialize_closed(sub, false, reason);
     if (!closed) return;
-    relay_send_frame(connection, closed);
+    transport_send_json(connection, closed);
     protocol_free_string(closed);
 }
 
@@ -83,7 +84,7 @@ static void send_ok(struct mg_connection *connection, const char *event_id,
                     bool accepted, const char *message) {
     char *ok = protocol_serialize_ok(event_id, accepted, message);
     if (!ok) return;
-    relay_send_frame(connection, ok);
+    transport_send_json(connection, ok);
     protocol_free_string(ok);
 }
 
@@ -209,9 +210,9 @@ relay_t *relay_create(const relay_config_t *config, storage_context_t *storage) 
                          (unsigned long long)max_seq);
     }
 
-    /* Arm flush timer for the manager owned here. The event loop re-inits
-     * the manager and must call relay_arm_event_cache_flush() again after
-     * its mg_mgr_init. */
+    /* Arm flush timer for the manager owned here. The transport server
+     * re-inits the manager and must call relay_arm_event_cache_flush()
+     * again after its mg_mgr_init. */
     relay_arm_event_cache_flush(relay);
 
     return relay;
@@ -237,74 +238,6 @@ void relay_schedule_maintenance(relay_t *relay) {
 
 void relay_stop(relay_t *relay) {
     if (relay) relay->stop_requested = 1;
-}
-
-/* ============================================================================
- * Event loop (Mongoose transport).
- *
- * Owns the listener socket and the poll loop. Protocol decisions
- * (parse/dispatch/policy/query) live in relay_t; module reload watching
- * lives further down in this file.
- * ============================================================================ */
-
-/* Single event loop for both the plain and the hot-reload variants.
- * `hot` only adds the module-path bookkeeping and the reload watcher; the
- * listen/poll/teardown sequence is identical. */
-bool relay_run(relay_t *relay) {
-    char listen_url[64];
-    if (!relay) return false;
-
-    bool hot = relay->config.hot_reload_enabled;
-    const char *published_module_path = relay->config.hot_reload_module_path;
-    if (hot && (!published_module_path ||
-                strlen(published_module_path) >= sizeof(relay->watched_module_path)))
-        return false;
-    if (relay->config.port < 1 || relay->config.port > 65535) return false;
-
-    if (hot) {
-        /* Module reload watching is owned by relay_init_hot_reload; this
-         * function only records the published path and runs the loop. */
-        snprintf(relay->watched_module_path, sizeof(relay->watched_module_path), "%s",
-                 published_module_path);
-    }
-
-    snprintf(listen_url, sizeof(listen_url), "ws://0.0.0.0:%d", relay->config.port);
-
-    /* relay->stop_requested is zeroed by relay_create and must not be reset
-     * here: a SIGINT arriving between relay_create and this call has to
-     * survive into the loop below. */
-    mg_mgr_init(&relay->manager);
-
-    struct mg_connection *listener =
-        mg_http_listen(&relay->manager, listen_url, relay_event_handler, relay);
-    if (!listener) {
-        mg_mgr_free(&relay->manager);
-        return false;
-    }
-
-    /* Worker pools need the manager (mg_wakeup) + listener id (wake
-     * target). No-op when thread counts are 0. */
-    relay_runtime_start(relay, listener);
-
-    /* Relay-owned NIP maintenance shares this loop. */
-    relay_schedule_maintenance(relay);
-    if (hot) {
-        /* Arm the reload watcher now that the manager exists (arming earlier
-         * would be wiped by mg_mgr_init above). No-op without hot reload. */
-        relay_arm_hot_watch(relay);
-    }
-    /* Same wipe rule for the cache flush timer (see relay_arm_hot_watch). */
-    relay_arm_event_cache_flush(relay);
-
-    while (!relay->stop_requested) {
-        mg_mgr_poll(&relay->manager, 10);
-        connection_session_flush_expired_ok_batches(relay);
-    }
-
-    /* Join workers before freeing the manager they signal. */
-    relay_runtime_stop(relay);
-    mg_mgr_free(&relay->manager);
-    return true;
 }
 
 /* ============================================================================
@@ -961,15 +894,15 @@ bool relay_init_hot_reload(relay_t *relay, const char *module_path) {
     }
     
     /* NOTE: the reload-watch timer is NOT armed here. The Mongoose manager
-     * is not initialized until the event loop starts; arming earlier
-     * would be wiped by mg_mgr_init. relay_run calls
+     * is not initialized until the transport loop starts; arming earlier
+     * would be wiped by mg_mgr_init. Transport calls
      * relay_arm_hot_watch() once the loop is up. Fingerprint state above is
      * plain data and is safe to record here. */
     return true;
 }
 
-/* Arm the module reload watcher. Called by the event loop after
- * mg_mgr_init + listen (see relay_run). No-op without hot reload. */
+/* Arm the module reload watcher. Called by the transport loop after
+ * mg_mgr_init + listen (see transport/server.c). No-op without hot reload. */
 void relay_arm_hot_watch(relay_t *relay) {
     if (!relay || !relay->host_runtime) return;
     mg_timer_add(&relay->manager, 1000, MG_TIMER_REPEAT,
@@ -977,8 +910,8 @@ void relay_arm_hot_watch(relay_t *relay) {
 }
 
 /* Arm the event-cache flush timer after the final mg_mgr_init.
- * Called by the event loop; relay_create also arms it for embedders that
- * drive the manager themselves. */
+ * Called by the transport server loop; relay_create also arms it for
+ * embedders that drive the manager themselves. */
 void relay_arm_event_cache_flush(relay_t *relay) {
     if (!relay || !relay->event_cache || relay->event_cache->flush_ms == 0) return;
     mg_timer_add(&relay->manager, relay->event_cache->flush_ms,
@@ -1797,7 +1730,7 @@ static void handle_wait_for_seq(relay_t *relay, struct mg_connection *connection
     if (target <= persisted) {
         char *synced = protocol_serialize_seq_synced(target);
         if (synced) {
-            relay_send_frame(connection, synced);
+            transport_send_json(connection, synced);
             protocol_free_string(synced);
         }
         return;
@@ -2058,22 +1991,16 @@ static void event_cache_flush_timer(void *arg) {
     release_seq_waiters(relay);
 }
 
-/* NOTE: relay_send_frame() is the sole WebSocket frame sender. Relay and
- * NIP code resolve opaque connection IDs to connections and delegate here
- * — no Mongoose frame sends outside this module. */
-
-void relay_send_frame(struct mg_connection *connection, const char *json) {
-    if (connection && json) {
-        mg_ws_send(connection, json, strlen(json), WEBSOCKET_OP_TEXT);
-    }
-}
+/* NOTE: transport_send_json() is owned by transport/server.c (sole frame
+ * sender). Relay and NIP code resolve opaque connection IDs to connections
+ * and delegate here — no Mongoose calls outside transport. */
 
 void relay_send_json(connection_id_t connection_id, const char *json) {
     connection_session_t *session = connection_session_get(connection_id);
     struct mg_connection *connection = session ?
         connection_session_get_mg_connection(session) : NULL;
     if (connection && json) {
-        relay_send_frame(connection, json);
+        transport_send_json(connection, json);
     }
 }
 
