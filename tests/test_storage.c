@@ -1,16 +1,11 @@
 /* ============================================================================
  * Unit tests for src/storage.c: full storage operations with SQLite3 backend
  *
- * NIPs: NIP-01 (event storage/query/communication), NIP-09 (deletion),
- *       NIP-40 (expiration), NIP-45 (COUNT), NIP-50 (search)
- * Spec sections: NIP-01 § "Communication" (filter format), NIP-09 § "Deletion"
- *                NIP-40 § "Expiration", NIP-45 § "COUNT", NIP-50 § "Search"
- * PLAN.md sections: §1.7 (Storage Layer - SQLite ORM, filter-to-SQL mapping)
- *
- * Full storage operation tests: event insert/query/delete with filters,
- * filter→SQL mapping verification, expiration cleanup, COUNT queries,
- * search term mapping. See TEST_AUDIT_REPORT.md §5.4 for filter→SQL mapping
- * verification requirements.
+ * These are storage API regressions, using synthetic unsigned rows rather
+ * than NIP-01 wire events. They test insert/query/delete, inclusive created_at
+ * cutoffs, counts, tag-index lookup, and this backend's substring search.
+ * NIP-09 authorization, NIP-40 expiration tags, and NIP-45 wire messages are
+ * exercised by their protocol suites, not by these direct storage calls.
  * ============================================================================ */
 
 #include <stdio.h>
@@ -331,9 +326,12 @@ void test_delete_event() {
     size_t found_count = 0;
     scope.id = "delete_me_456";
     bool q = storage_ctx.find_events(&scope, &found, &found_count);
-    CHECK(q == true || found_count == 0, "event no longer found after delete",
+    CHECK(q && found_count == 0, "event no longer found after delete",
           "event still found after delete");
-    if (found) free(found);
+    if (found) {
+        for (size_t i = 0; i < found_count; i++) free_event(found[i]);
+        free(found);
+    }
 
     free_event(ev);
     printf("  Delete event test complete\n");
@@ -354,12 +352,12 @@ void test_count_events() {
         char id[32], pub[32];
         snprintf(id, sizeof(id), "count_%d", i);
         snprintf(pub, sizeof(pub), "pubkey_%d", i % 2);
-        event_t *ev = make_test_event(id, pub, 1, 1700000000 + i, "count test");
+        event_t *ev = make_test_event(id, pub, i < 3 ? 1 : 2,
+                                      1700000000 + i, "count test");
         if (!ev) continue;
         storage_insert_result_t r = storage_ctx.insert_record(ev, NULL, 0);
-        if (r.result == STORAGE_OK) {
-            free_event(ev);
-        }
+        CHECK(r.result == STORAGE_OK, "insert COUNT fixture", "insert COUNT fixture failed");
+        free_event(ev);
     }
 
     /* Count all events */
@@ -376,8 +374,7 @@ void test_count_events() {
     size_t count_kind1 = 0;
     bool c1 = storage_ctx.count_events(&scope1, &count_kind1);
     CHECK(c1 == true, "count_events by kind=1 succeeded", "count_events by kind failed");
-    /* All 5 events have kind=1 */
-    CHECK(count_kind1 == 5, "found 5 events with kind=1", count_kind1 == 5 ? "ok" : "found wrong");
+    CHECK(count_kind1 == 3, "found only 3 events with kind=1", "wrong kind-filtered count");
 
     /* Count by pubkey */
     storage_event_scope_t scopePub = {0};
@@ -434,10 +431,10 @@ void test_delete_nonexistent() {
 }
 
 /* ============================================================================
- * Test: test_expiration_cleanup - Expiration/created_at filtering
+ * Test: test_created_at_filtering - Inclusive upper timestamp bound
  * ============================================================================ */
-void test_expiration_filtering() {
-    printf("\n--- Test: Expiration / created_at filtering ---\n");
+void test_created_at_filtering() {
+    printf("\n--- Test: Inclusive created_at filtering ---\n");
 
     storage_context_t storage_ctx = {0};
     storage_context_init_sqlite3(&storage_ctx);
@@ -455,7 +452,7 @@ void test_expiration_filtering() {
             printf("  FAIL: exp_%d insert rejected: %s\n", i, r.error_message);
             g_fail++;
         }
-        if (r.result == STORAGE_OK) free_event(ev);
+        free_event(ev);
     }
 
     /* All three inserted rows must be visible to the reader pre-filter. */
@@ -472,11 +469,10 @@ void test_expiration_filtering() {
         }
     }
 
-    /* Query events with created_at <= 1700005000: covers the first two
-     * hourly events (1700000000, 1700003600), excludes the third. */
+    /* Include the event exactly at the cutoff, as NIP-01's until does. */
     storage_event_scope_t scope = {0};
     scope.has_created_at_at_or_before = true;
-    scope.created_at_at_or_before = 1700005000;
+    scope.created_at_at_or_before = 1700003600;
     event_t **found = NULL;
     size_t found_count = 0;
 
@@ -492,12 +488,14 @@ void test_expiration_filtering() {
     }
     if (found) {
         for (size_t i = 0; i < found_count; i++) {
+            CHECK(found[i]->created_at <= scope.created_at_at_or_before,
+                  "returned timestamp is at or before cutoff", "returned timestamp exceeds cutoff");
             free_event(found[i]);
         }
         free(found);
     }
 
-    printf("  Expiration filtering test complete\n");
+    printf("  Created_at filtering test complete\n");
 }
 
 /* ============================================================================
@@ -510,18 +508,21 @@ void test_filter_sql_mapping() {
     storage_context_init_sqlite3(&storage_ctx);
     open_test_storage(&storage_ctx);
 
-    /* Insert test events with known content */
-    for (int i = 0; i < 3; i++) {
+    /* A 2x2 matrix distinguishes search, kind, AND, and unfiltered queries. */
+    for (int i = 0; i < 4; i++) {
         char id[32], content[64];
         snprintf(id, sizeof(id), "sqlmap_%d", i);
-        snprintf(content, sizeof(content), "test content %d with keyword", i);
-        event_t *ev = make_test_event(id, "sql_pubkey", 1, 1700000000, content);
+        snprintf(content, sizeof(content), "test content %d with %s", i,
+                 i % 2 == 0 ? "keyword" : "other text");
+        event_t *ev = make_test_event(id, "sql_pubkey", i < 2 ? 1 : 2,
+                                      1700000000, content);
         if (!ev) continue;
         storage_insert_result_t r = storage_ctx.insert_record(ev, NULL, 0);
-        if (r.result == STORAGE_OK) free_event(ev);
+        CHECK(r.result == STORAGE_OK, "insert search fixture", "insert search fixture failed");
+        free_event(ev);
     }
 
-    /* Test 1: Content search via LIKE (NIP-50) */
+    /* Test 1: This backend's substring search (one possible NIP-50 strategy). */
     storage_event_scope_t scopeSearch = {0};
     scopeSearch.search = "keyword";
     event_t **foundSearch = NULL;
@@ -530,12 +531,11 @@ void test_filter_sql_mapping() {
     bool q1 = storage_ctx.find_events(&scopeSearch, &foundSearch, &foundSearchCount);
     CHECK(q1 == true, "find_events with search term succeeded",
           "find_events with search term failed");
-    /* All 3 events contain "keyword" */
-    CHECK(foundSearchCount == 3, "found 3 events with 'keyword'",
-          foundSearchCount == 0 ? "found 0" : foundSearchCount == 3 ? "ok" : "found wrong");
+    CHECK(foundSearchCount == 2, "found only 2 events with 'keyword'", "wrong search count");
     if (foundSearch) {
         for (size_t i = 0; i < foundSearchCount; i++) {
-            printf("  Found search match id=%s\n", foundSearch[i]->id);
+            CHECK(strstr(foundSearch[i]->content, "keyword") != NULL,
+                  "search result contains keyword", "search returned a nonmatching row");
             free_event(foundSearch[i]);
         }
         free(foundSearch);
@@ -551,11 +551,10 @@ void test_filter_sql_mapping() {
     bool q2 = storage_ctx.find_events(&scopeKind, &foundKind, &foundKindCount);
     CHECK(q2 == true, "find_events by kind succeeded",
           "find_events by kind failed");
-    CHECK(foundKindCount == 3, "found 3 events with kind=1",
-          foundKindCount == 0 ? "found 0" : foundKindCount == 3 ? "ok" : "found wrong");
+    CHECK(foundKindCount == 2, "found only 2 events with kind=1", "wrong kind count");
     if (foundKind) {
         for (size_t i = 0; i < foundKindCount; i++) {
-            printf("  Found kind=1 event id=%s\n", foundKind[i]->id);
+            CHECK(foundKind[i]->kind == 1, "kind result matches", "wrong kind returned");
             free_event(foundKind[i]);
         }
         free(foundKind);
@@ -572,12 +571,12 @@ void test_filter_sql_mapping() {
     bool q3 = storage_ctx.find_events(&scopeCombined, &foundCombined, &foundCombinedCount);
     CHECK(q3 == true, "find_events with combined filters succeeded",
           "find_events with combined filters failed");
-    /* Both conditions match all 3 events */
-    CHECK(foundCombinedCount == 3, "found 3 events with combined filters",
-          foundCombinedCount == 0 ? "found 0" : foundCombinedCount == 3 ? "ok" : "found wrong");
+    CHECK(foundCombinedCount == 1, "found only 1 event matching both fields",
+          "combined query did not intersect the fields");
     if (foundCombined) {
         for (size_t i = 0; i < foundCombinedCount; i++) {
-            printf("  Found combined match id=%s\n", foundCombined[i]->id);
+            CHECK(strcmp(foundCombined[i]->id, "sqlmap_0") == 0,
+                  "combined query returns the expected row", "wrong combined result");
             free_event(foundCombined[i]);
         }
         free(foundCombined);
@@ -587,10 +586,10 @@ void test_filter_sql_mapping() {
 }
 
 /* ============================================================================
- * Test: test_ids_by_tags - Find event IDs by tag queries (NIP-09 deletion)
+ * Test: test_ids_by_tags - Generic storage tag-index lookup
  * ============================================================================ */
 void test_find_ids_by_tag() {
-    printf("\n--- Test: Find IDs by tag (NIP-09 deletion) ---\n");
+    printf("\n--- Test: Find IDs by indexed tag ---\n");
 
     storage_context_t storage_ctx = {0};
     storage_context_init_sqlite3(&storage_ctx);
@@ -740,14 +739,14 @@ static void test_heapcheck_stable_on_balanced_loop(void) {
 int main(void) {
     /* Unbuffered: the previous buffered run lost the tail under a crash. */
     setvbuf(stdout, NULL, _IONBF, 0);
-#if !HEAPCHECK_AVAILABLE
-    printf("SKIP: %s\n", HEAPCHECK_SKIP_REASON);
-    return HEAPCHECK_SKIP_EXIT_CODE;
-#endif
     printf("Running storage tests...\n");
 
+#if HEAPCHECK_AVAILABLE
     test_heapcheck_detects_deliberate_leak();
     test_heapcheck_stable_on_balanced_loop();
+#else
+    printf("SKIP: heap sensor only: %s\n", HEAPCHECK_SKIP_REASON);
+#endif
     test_insert_event();
     test_query_by_kind();
     test_query_by_pubkey();
@@ -755,9 +754,19 @@ int main(void) {
     test_delete_event();
     test_count_events();
     test_delete_nonexistent();
-    test_expiration_filtering();
+    test_created_at_filtering();
     test_filter_sql_mapping();
     test_find_ids_by_tag();
+
+    {
+        storage_context_t cleanup = {0};
+        storage_context_init_sqlite3(&cleanup);
+        cleanup.deinit();
+        remove(STORAGE_TEST_DB);
+        remove(STORAGE_TEST_DB "-wal");
+        remove(STORAGE_TEST_DB "-shm");
+        remove(STORAGE_TEST_DB "-journal");
+    }
 
     printf("\n=== Storage Test Summary ===\n");
     printf("Total: %d passed, %d failed\n", g_pass, g_fail);

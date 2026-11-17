@@ -73,8 +73,10 @@ missing. The checked-in `config.json` is the canonical example:
 {
   "database": "./nostrogotho.sqlite",
   "port": 7447,
-  "service_url": "wss://relay.example.com",
   "verbosity": 0,
+  "nip42": {
+    "enabled": false
+  },
   "limits": {
     "max_subscriptions_per_connection": 50,
     "max_filters_per_subscription": 10,
@@ -94,16 +96,16 @@ missing. The checked-in `config.json` is the canonical example:
 }
 ```
 
-> `service_url` must be changed from the `wss://relay.example.com`
-> placeholder. `relay_config_validate()` (`src/relay/config.c`) rejects an
-> empty value and rejects the placeholder itself, because NIP-42
-> challenges and NIP-62 vanish targeting depend on it.
+> `service_url` is optional. Configure it if you want NIP-42 to validate the
+> AUTH event's relay tag against your public URL or NIP-62 to match this relay.
+> NIP-42 authentication is optional and defaults to disabled; consider
+> enabling `"nip42": {"enabled": true}` for production.
 
-Minimal local run (note: use a real URL even locally):
+Minimal local run:
 
 ```powershell
 # Windows
-.\build\main.exe -database .\relay.sqlite -port 7447 -service-url ws://localhost:7447
+.\build\main.exe -database .\relay.sqlite -port 7447
 ```
 
 ```bash
@@ -169,8 +171,8 @@ values are hard errors naming the field.
 
 Use a reverse proxy to terminate TLS and expose a `wss://` URL. Pass exactly
 that public URL through `-service-url` (or `SERVICE_URL` / `service_url` in
-`config.json`); it is required for clients using NIP-42 authentication and
-relay-targeted NIP-62 vanish requests. Persist the database outside transient
+`config.json`) if you want NIP-42 relay-tag validation and relay-targeted
+NIP-62 vanish matching. It is optional. Persist the database outside transient
 directories and include it in backups.
 
 Example environment configuration:

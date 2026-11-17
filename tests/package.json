@@ -6,18 +6,17 @@
   "type": "module",
   "scripts": {
     "test": "node test_integration.js",
-    "test:all": "node test_auth.js && node test_nip02.js && node test_nip13.js && node test_integration.js && node test_hotreload_integration.js && node test_ws.js && node test_ws2.js && node test_hotreload_ws.js && node test_nip28.js",
+    "test:all": "node run_suites.js",
     "test:auth": "node test_auth.js",
     "test:nip02": "node test_nip02.js",
     "test:nip13": "node test_nip13.js",
     "test:nip28": "node test_nip28.js",
-    "test:ws": "node test_ws.js",
-    "test:ws2": "node test_ws2.js",
-    "test:hotreload": "node test_hotreload_integration.js",
     "test:hotreload-ws": "node test_hotreload_ws.js",
     "test:bench": "node test_bench.js",
     "bench:followlist": "node test_bench_followlist.js",
-    "test:smoke": "node hotreload_live_smoke.js"
+    "test:smoke": "node hotreload_live_smoke.js",
+    "test:build-gate": "node test_build_gate.js",
+    "bench:social": "node test_bench_social.js"
   },
   "dependencies": {
     "nostr-tools": "^2.10.0",

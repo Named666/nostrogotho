@@ -41,8 +41,7 @@ bool nip_env_session_set_challenge(connection_id_t connection_id,
 #else
     connection_session_t *session = connection_session_get(connection_id);
     if (!session) return false;
-    connection_session_set_challenge(session, challenge);
-    return true;
+    return connection_session_set_challenge(session, challenge);
 #endif
 }
 
@@ -62,8 +61,7 @@ bool nip_env_session_set_auth(connection_id_t connection_id,
 #else
     connection_session_t *session = connection_session_get(connection_id);
     if (!session) return false;
-    connection_session_set_auth(session, pubkey);
-    return true;
+    return connection_session_set_auth(session, pubkey);
 #endif
 }
 
@@ -74,8 +72,7 @@ bool nip_env_session_add_auth(connection_id_t connection_id,
 #else
     connection_session_t *session = connection_session_get(connection_id);
     if (!session || !pubkey) return false;
-    connection_session_add_auth_pubkey(session, pubkey);
-    return true;
+    return connection_session_add_auth_pubkey(session, pubkey);
 #endif
 }
 

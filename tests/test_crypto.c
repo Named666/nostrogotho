@@ -4,14 +4,13 @@
  * full event validation (incl. NIP-26 delegation), and NIP-13 difficulty.
  *
  * NIPs: NIP-01 (event ID, signature), NIP-13 (PoW difficulty), NIP-26 (delegation)
- * Spec sections: NIP-01 § "Event Format", § "Signature Verification"
- *                NIP-13 § "Difficulty Calculation"
- *                NIP-26 § "Delegation"
- * PLAN.md sections: §1.3 (Host Services as ABI Boundary - crypto via Nhr_Host)
+ * Sources: thirdparty/nips/01.md (Events and signatures), 13.md (Validating),
+ * and 26.md (Delegation Token and Conditions Query String).
  *
  * Signing is done in-test through libsecp256k1 directly (fixed keys, fixed
  * aux randomness => deterministic), while verification goes through
- * crypto.c -- so sign/verify form a differential pair, not a tautology.
+ * crypto.c. This tests the verification wrapper using independently formed
+ * signatures; both paths still use the same underlying secp256k1 library.
  * Event-ID vectors were hashed independently with the OS provider.
  *
  * Build (from repo root, mirroring nob's module flags):
@@ -132,6 +131,21 @@ static void test_sha256_kat(void) {
         hex = bytes_to_hex(digest, 32);
         CHECK(hex && strcmp(hex, vectors[i].expected_hex) == 0,
               "sha256 KAT matches NIST vector");
+        free(hex);
+    }
+    {
+        uint8_t digest[32];
+        uint8_t *million_a = malloc(1000000);
+        char *hex;
+        CHECK(million_a != NULL, "allocate million-byte SHA-256 vector");
+        if (!million_a) return;
+        memset(million_a, 'a', 1000000);
+        sha256(million_a, 1000000, digest);
+        free(million_a);
+        hex = bytes_to_hex(digest, sizeof(digest));
+        CHECK(hex && strcmp(hex,
+              "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0") == 0,
+              "sha256 million-'a' NIST vector exercises multi-block input");
         free(hex);
     }
 }

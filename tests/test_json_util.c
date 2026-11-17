@@ -1,10 +1,8 @@
 /* ============================================================================
  * Security regression tests for src/json_util.c
  *
- * NIPs: NIP-01 (REQ filter parsing, event serialization), NIP-45 (COUNT filter)
- * Spec sections: NIP-01 § "Communication" (REQ, EVENT, COUNT message format)
- *                NIP-45 § "COUNT"
- * PLAN.md sections: §1.5 (Protocol/Transport Boundary), §1.6 (Composable REQ filter -> SQL)
+ * NIP-01: event/filter data shapes in thirdparty/nips/01.md. Buffer and
+ * parser limits are implementation regressions, not NIP-mandated ceilings.
  *
  * Tests cover fixed buffer overflows, parser limits, and serialization bounds.
  * ============================================================================ */
@@ -186,16 +184,19 @@ static int test_parse_string_array_hex64(void) {
 }
 
 static int test_filter_empty_is_match_all(void) {
-    /* NIP-01: a filter object with no keys matches everything. It must parse
-     * successfully and carry the default limit. */
+    /* An empty NIP-01 filter has no selection criteria. This checks parser
+     * state only; 500 is the implementation's default result limit. */
     filter_t filter;
     int pass;
     if (!json_parse_filter("{}", &filter)) {
         printf("FAIL: empty filter should parse as match-all\n");
         return 0;
     }
-    pass = (filter.limit == 500);
-    printf("%s: empty filter parses as match-all (limit=%d)\n",
+    pass = (filter.ids_count == 0 && filter.authors_count == 0 &&
+            filter.kinds_count == 0 && filter.tags_count == 0 &&
+            filter.since == 0 && filter.until == 0 && !filter.search &&
+            filter.limit == 500);
+    printf("%s: empty filter has no selection criteria (default limit=%d)\n",
            pass ? "PASS" : "FAIL", filter.limit);
     filter_release(&filter);
     return pass;
@@ -209,6 +210,7 @@ static int test_builder_key_number_format(void) {
     const char *result = json_builder_finish(&builder);
     pass = (result && strstr(result, "\"count\":42") != NULL);
     printf("%s: builder key-number format\n", pass ? "PASS" : "FAIL");
+    json_builder_free(&builder);
     return pass;
 }
 
@@ -231,7 +233,7 @@ static int test_serialized_size_matches(void) {
         event.kind = 1;
         event.content = strdup(contents[i]);
         event.content_len = strlen(event.content);
-        event.tags_json = strdup("[[\"t\",\"abc\"],\"x\"]");
+        event.tags_json = strdup("[[\"t\",\"abc\"],[\"x\"]]");
         event.tags_json_len = strlen(event.tags_json);
 
         size_t predicted = json_serialized_event_size(&event);

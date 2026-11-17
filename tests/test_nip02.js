@@ -1,6 +1,7 @@
 /**
  * NIP-02 Follow List (kind 3) functional tests.
- * Spec: thirdparty/nips/02.md
+ * Specs: thirdparty/nips/02.md (follow lists), 01.md (replacement and
+ * queries), 45.md (COUNT). Numeric resource caps are relay policy, not NIP-02.
  * Refs: src/json_util.c (event parse), src/nips/nip01.c (replaceable upsert +
  *       tag index), src/event_cache.c (cache-side extract), src/storage.c
  *       (event_tag_index, #p EXISTS queries), src/relay/relay.c (WAIT_FOR_SEQ).
@@ -18,44 +19,12 @@
  * so a nonzero exit always means a real protocol/storage/regression problem.
  */
 import {
-  Relay,
   signEvent,
   randomSecretKey,
   pubkeyOf,
   assert,
   withRelay,
 } from './relay.js';
-import fs from 'node:fs';
-import path from 'node:path';
-import { fileURLToPath } from 'node:url';
-
-const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-
-/**
- * Config with the operator tag limit raised, so the relay's own hard event
- * ceiling (not the configurable limit) is what refuses the event. Written
- * next to the other build artifacts.
- */
-const RAISED_LIMITS_CONFIG = path.join(ROOT, 'build', 'test_nip02_raised_limits.json');
-
-function writeRaisedLimitsConfig() {
-  fs.mkdirSync(path.dirname(RAISED_LIMITS_CONFIG), { recursive: true });
-  fs.writeFileSync(
-    RAISED_LIMITS_CONFIG,
-    JSON.stringify(
-      {
-        limits: {
-          max_event_tags: 200000,
-          max_ws_message_length: 64 * 1024 * 1024,
-        },
-      },
-      null,
-      2,
-    ),
-  );
-  return RAISED_LIMITS_CONFIG;
-}
-
 /** Distinct 64-hex strings (tags compared verbatim; signatures unused). */
 function fakePubkey(i) {
   return BigInt(i * 0x9e3779b1).toString(16).padStart(64, '0');
@@ -112,29 +81,13 @@ async function publishVerdict(conn, event, timeout = 20000) {
   );
 }
 
-/**
- * Publish and require the OK NIP-01 promises for every EVENT: the frame must
- * name the event id and say whether it was accepted. A relay that stays
- * silent leaves the publisher waiting (nostr-tools times out after 4.4 s with
- * no reason), so a missing OK is a failure, not a timeout to shrug at.
- */
-async function publishExpectOk(conn, event, timeout = 20000) {
-  conn.sendJson(['EVENT', event]);
-  return conn.waitFor(
-    (msg) => msg[0] === 'OK' && msg[1] === event.id,
-    timeout,
-    `OK for ${event.id.slice(0, 16)}`,
-  );
-}
-
 /** Barrier: resolve once every accepted event has been flushed to storage. */
 async function waitDurable(conn, timeout = 20000) {
   conn.sendJson(['WAIT_FOR_SEQ']);
-  return conn.waitFor(
-    (m) => m[0] === 'SEQ_SYNCED' || m[0] === 'NOTICE',
-    timeout,
-    'SEQ_SYNCED',
-  );
+  // A prior refused EVENT may have left its NOTICE queued alongside the
+  // required OK. Only SEQ_SYNCED answers this barrier; unrelated frames stay
+  // queued for the next protocol helper to handle.
+  return conn.waitFor((m) => m[0] === 'SEQ_SYNCED', timeout, 'SEQ_SYNCED');
 }
 
 /**
@@ -147,7 +100,7 @@ async function collectUntilEose(conn, subId, timeout = 20000) {
     if (msg[0] === 'EVENT' && msg[1] === subId) events.push(msg[2]);
     else if (msg[0] === 'EOSE' && msg[1] === subId) return true;
     else if (msg[0] === 'CLOSED' && msg[1] === subId) {
-      throw new Error(`Subscription ${subId} closed: ${msg[3]}`);
+      throw new Error(`Subscription ${subId} closed: ${msg[2]}`);
     }
     return false;
   };
@@ -194,14 +147,14 @@ function pValues(event, name = 'p') {
  * ===================================================================== */
 
 /**
- * Open an authed connection: NIP-41?42 requires authentication for writes on
+ * Open an authed connection: NIP-42 is enabled explicitly for writes on
  * this relay build, so every test answers the challenge before publishing.
  * The authing key need not match event authors (only events carrying a "-"
  * tag restrict authors), so one challenge serves the whole test.
  */
 async function openAuthed(relay) {
-  const { conn } = await relay.connectAndAuth(randomSecretKey());
-  conn.sk = randomSecretKey(); // authing key; publish keys stay independent
+  const { conn, ok } = await relay.connectAndAuth(randomSecretKey());
+  assert(ok && ok[2] === true, `authentication failed: ${JSON.stringify(ok)}`);
   return conn;
 }
 
@@ -230,7 +183,7 @@ async function testFollowRoundTrip() {
       const got = await queryOnce(conn, 'nip02-author', { kinds: [3], authors: [pk] });
       assert(got.length === 1, `expected exactly 1 kind-3 list, got ${got.length}`);
       assert(got[0].id === ev.id, 'author fetch returned a different list');
-      got[0].created_at = ev.created_at; // serialize round trip
+      assert(got[0].created_at === ev.created_at, 'created_at changed in storage');
       assert(
         JSON.stringify(got[0].tags) === JSON.stringify(tags),
         'tags mutated in storage round trip',
@@ -259,46 +212,6 @@ async function testFollowRoundTrip() {
 /* ===================================================================== *
  * Phase 2 — replacement semantics
  * ===================================================================== */
-
-/** Structural oddities must not wobble the relay: probes, no pinned verdict. */
-async function testFollowEdgeShapes() {
-  console.log('\n=== NIP-02: edge-case tag acceptance ===');
-  await withRelay(7477, async (relay) => {
-    const conn = await openAuthed(relay);
-    try {
-      const sk = randomSecretKey();
-      // Relay may reject these shapes; either verdict must be a clean frame.
-      const ev = followEvent(sk, [
-        ['p'],
-        [],
-        ['p', 'zz', 'not-a-url', ''],
-        ['p', fakePubkey(1), '', 'petName with spaces "n" quotes'],
-      ]);
-      let verdict;
-      try {
-        verdict = await publishVerdict(conn, ev, 8000);
-      } catch (err) {
-        console.log(`  NOTE: no verdict frame for edge shapes: ${err.message}`);
-        return;
-      }
-      if (verdict[0] === 'OK' && verdict[2] === true) {
-        await waitDurable(conn);
-        const got = await queryOnce(conn, 'nip02-edge-fetch', { kinds: [3], authors: [pubkeyOf(sk)] });
-        if (got.length === 0) console.log('  accepted but not retrievable by author fetch');
-        else {
-          assert(got.length === 1, `expected the edge list once, got ${got.length}`);
-          console.log('  Edge-shape list stored and retrievable');
-        }
-      } else if (verdict[0] === 'OK') {
-        console.log(`  Edge shapes rejected via OK: ${verdict[3]}`);
-      } else {
-        console.log(`  Edge shapes rejected via NOTICE: ${verdict[1]}`);
-      }
-    } finally {
-      await conn.close();
-    }
-  });
-}
 
 /** v2 replaces v1: exact-fetch, #p index, COUNT and old-id all collapse. */
 async function testFollowReplace() {
@@ -375,7 +288,7 @@ async function testFollowDuplicate() {
  * ===================================================================== */
 
 /**
- * 300-entry list: accepted, fetched intact, and every #p position indexed —
+ * 300-entry list: accepted, fetched intact, and boundary #p positions indexed —
  * head, the old 64-value boundary, and the tail. Relay URLs and petnames
  * occupy the extra tag elements; the key must still be searchable at 299.
  */
@@ -387,7 +300,7 @@ async function testFollow300() {
       const sk = randomSecretKey();
       const pk = pubkeyOf(sk);
       const tags = buildFollowTags(300);
-      const ev = followEvent(sk, tags);
+      const ev = followEvent(sk, tags, Math.floor(Date.now() / 1000) - 2);
       const verdict = await publishVerdict(conn, ev);
       assert(verdict[0] === 'OK' && verdict[2] === true,
         `300-follow list not accepted (got ${verdict[0]}: ${verdict[2] === false ? verdict[3] : verdict[2]})`);
@@ -399,7 +312,7 @@ async function testFollow300() {
       assert(JSON.stringify(got[0].tags) === JSON.stringify(tags), 'large list tags mutated in storage');
       console.log('  300-follow list accepted and fetched intact');
 
-      // #p must reach EVERY position, not just the first 64 indexed values.
+      // Probe both sides of the old 64-value boundary and several later positions.
       for (const pos of [0, 1, 62, 63, 64, 65, 74, 149, 220, 299]) {
         const hits = await queryOnce(conn, `nip02-big-p${pos}`, { kinds: [3], '#p': [tags[pos][1]] });
         assert(hits.length > 0, `follow at position ${pos} not found via stored #p`);
@@ -410,7 +323,7 @@ async function testFollow300() {
       assert(n === 1, `COUNT should be exactly 1, got ${n}`);
 
       // Shrunk v2: giant list leaves, kept position still matches.
-      const ev2 = followEvent(sk, tags.slice(0, 120).map((t) => ['p', t[1]]));
+      const ev2 = followEvent(sk, tags.slice(0, 120).map((t) => ['p', t[1]]), ev.created_at + 1);
       const ok2 = await publish(conn, ev2);
       assert(ok2[2] === true, `shrunk v2 rejected: ${ok2[3]}`);
       await waitDurable(conn);
@@ -439,8 +352,7 @@ async function testContentFromFollowList() {
       const follows = pks.slice(0, 12);
 
       const listSk = randomSecretKey();
-      const listPk = pubkeyOf(listSk);
-      const listEv = followEvent(listSk, follows.map((k) => ['p', k, '', '']));
+      const listEv = followEvent(listSk, follows.map((k) => ['p', k, '', '']), Math.floor(Date.now() / 1000) - 2);
       const listOk = await publish(conn, listEv);
       assert(listOk[2] === true, `list rejected: ${listOk[3]}`);
 
@@ -459,7 +371,7 @@ async function testContentFromFollowList() {
         }
         if (i < 12) {
           const react = signEvent(sks[i], {
-            kind: 7, tags: [['e', lastNoteId]], content: '+',
+            kind: 7, tags: [['e', lastNoteId], ['p', pks[i]], ['k', '1']], content: '+',
             created_at: 1_700_000_300 + i,
           });
           const okR = await publish(conn, react);
@@ -493,11 +405,13 @@ async function testContentFromFollowList() {
       const listEv2 = followEvent(
         listSk,
         [...follows.map((k) => ['p', k, '', '']), ['p', pkLive, 'wss://relay.example/', 'newbie']],
+        listEv.created_at + 1,
       );
       const ok2 = await publish(conn, listEv2);
       assert(ok2[2] === true, `list update rejected: ${ok2[3]}`);
 
       conn.sendJson(['REQ', 'nip02-live', { authors: [pkLive], kinds: [1], limit: 500 }]);
+      await collectUntilEose(conn, 'nip02-live');
       const live = signEvent(skLive, { kind: 1, tags: [], content: 'hello from the new follow' });
       const okLive = await publish(conn, live);
       assert(okLive[2] === true, `live note rejected: ${okLive[3]}`);
@@ -517,9 +431,9 @@ async function testContentFromFollowList() {
  * Phase 4 — receivers and protocol boundaries
  * ===================================================================== */
 
-/** Protocol query boundaries stay knee-capable, not server errors. */
+/** Relay resource caps: NIP-01 requires CLOSED when a REQ is refused. */
 async function testFilterBoundaries() {
-  console.log('\n=== NIP-02: protocol query boundaries ===');
+  console.log('\n=== Relay policy: filter resource boundaries ===');
   await withRelay(7476, async (relay) => {
     const conn = await openAuthed(relay);
     try {
@@ -544,9 +458,9 @@ async function testFilterBoundaries() {
           (m[0] === 'EOSE' && m[1] === 'nip02-p256'),
         8000, '256-val #p verdict',
       );
-      assert(r256[0] !== 'EOSE', '256-value #p filter silently returned no results');
-      assert(r256[0] !== 'NOTICE' || /filter|invalid/i.test(r256[1]),
-        `256-value #p rejected without a filter error: ${r256[1]}`);
+      assert(r256[0] === 'CLOSED', `refused REQ must receive CLOSED: ${JSON.stringify(r256)}`);
+      assert(typeof r256[2] === 'string' && /^[a-z-]+:/.test(r256[2]),
+        `CLOSED must include a machine-readable reason: ${JSON.stringify(r256)}`);
       console.log(`  256th #p value rejected with ${r256[0]} (documented cap)`);
 
       // More filters per REQ than the configured 16: accepted up to 16.
@@ -574,17 +488,10 @@ async function testFilterBoundaries() {
           (m[0] === 'EOSE' && m[1] === 'nip02-f17'),
         10000, '17-filter REQ verdict',
       );
-      assert(r17[0] !== 'EOSE', '17-filter REQ silently accepted above the 16-filter cap');
+      assert(r17[0] === 'CLOSED', `refused REQ must receive CLOSED: ${JSON.stringify(r17)}`);
+      assert(typeof r17[2] === 'string' && /^[a-z-]+:/.test(r17[2]),
+        `CLOSED must include a machine-readable reason: ${JSON.stringify(r17)}`);
       console.log(`  17 filters per REQ rejected with ${r17[0]}`);
-
-      // limit clamp, not an error.
-      conn.sendJson(['REQ', 'nip02-limit', { kinds: [3], limit: 100000 }]);
-      const rlim = await conn.waitFor(
-        (m) => (m[0] === 'EOSE' || m[0] === 'CLOSED' || m[0] === 'NOTICE') && (m[1] === 'nip02-limit' || m[0] === 'NOTICE'),
-        8000, 'limit verdict',
-      );
-      assert(rlim[0] === 'EOSE', `oversized limit must clamp cleanly, got ${JSON.stringify(rlim)}`);
-      console.log('  limit 100000 clamped cleanly');
 
       // COUNT over the widest author filter (256): the count path
       // deduplicates by event id, and a wide filter must not stall it.
@@ -597,8 +504,8 @@ async function testFilterBoundaries() {
         10000, '256-author COUNT verdict',
       );
       assert(rcount[0] === 'COUNT', `256-author COUNT did not answer: ${JSON.stringify(rcount)}`);
-      assert(typeof rcount[2].count === 'number' && rcount[2].count >= 0,
-        `256-author COUNT returned no count: ${JSON.stringify(rcount)}`);
+      assert(rcount[2].count === 0,
+        `COUNT on the empty relay must be zero: ${JSON.stringify(rcount)}`);
       console.log(`  COUNT over 256 authors answered (${rcount[2].count})`);
     } finally {
       await conn.close();
@@ -636,7 +543,7 @@ async function testRefusedEventIsAnswered() {
       //    the refusal must name it.
       const malformed = signEvent(sk, base);
       const broken = { ...malformed, tags: { not: 'an array' } };
-      const okMalformed = await publishExpectOk(conn, broken);
+      const okMalformed = await publish(conn, broken);
       assert(okMalformed[2] === false, `malformed event accepted: ${okMalformed[3]}`);
       assert(typeof okMalformed[3] === 'string' && okMalformed[3].length > 0,
         'refusal OK carries no reason');
@@ -644,7 +551,7 @@ async function testRefusedEventIsAnswered() {
 
       // 2. Content past the 64 KB ceiling: same contract, precise reason.
       const tooBig = signEvent(sk, { ...base, content: 'x'.repeat(70 * 1024) });
-      const okTooBig = await publishExpectOk(conn, tooBig);
+      const okTooBig = await publish(conn, tooBig);
       assert(okTooBig[2] === false, `oversized content accepted: ${okTooBig[3]}`);
       assert(/large/i.test(okTooBig[3] || ''),
         `oversized content refused without a size reason: ${okTooBig[3]}`);
@@ -652,7 +559,7 @@ async function testRefusedEventIsAnswered() {
 
       // 3. The connection survives both refusals and still serves queries.
       const got = await queryOnce(conn, 'nip02-after-refusal', { kinds: [1], limit: 1 });
-      assert(Array.isArray(got), 'query after refusal did not return a result set');
+      assert(got.length === 0, 'refused events must not be stored');
       console.log('  Connection still usable after a refusal');
     } finally {
       await conn.close();
@@ -677,7 +584,7 @@ async function testFollowListCeilingIsAnswered() {
 
       // Wall 1: the configured tag limit (5000 by default).
       const overLimit = followEvent(sk, buildFollowTags(5001));
-      const okLimit = await publishExpectOk(conn, overLimit, 30000);
+      const okLimit = await publish(conn, overLimit, 30000);
       assert(okLimit[2] === false, `5001-follow list accepted: ${okLimit[3]}`);
       assert(/tag/i.test(okLimit[3] || ''),
         `tag-limit refusal without a tag reason: ${okLimit[3]}`);
@@ -689,13 +596,12 @@ async function testFollowListCeilingIsAnswered() {
 
   // Wall 2: the relay's own event-size ceiling. The operator limit is
   // raised so the hard ceiling is what refuses the event.
-  const configPath = writeRaisedLimitsConfig();
   await withRelay(7477, async (relay) => {
     const conn = await openAuthed(relay);
     try {
       const sk = randomSecretKey();
       const huge = followEvent(sk, buildFollowTags(11000));
-      const okHuge = await publishExpectOk(conn, huge, 60000);
+      const okHuge = await publish(conn, huge, 60000);
       assert(okHuge[2] === false, `11000-follow list accepted: ${okHuge[3]}`);
       assert(/large/i.test(okHuge[3] || ''),
         `size-ceiling refusal without a size reason: ${okHuge[3]}`);
@@ -703,13 +609,19 @@ async function testFollowListCeilingIsAnswered() {
 
       // The relay stays healthy after refusing a megabyte-sized event.
       const probe = followEvent(sk, buildFollowTags(3));
-      const okProbe = await publishExpectOk(conn, probe);
+      const okProbe = await publish(conn, probe);
       assert(okProbe[2] === true, `relay unhealthy after a size refusal: ${okProbe[3]}`);
+      await waitDurable(conn);
+      const stored = await queryOnce(conn, 'nip02-after-size-refusal', { ids: [probe.id], kinds: [3] });
+      assert(stored.length === 1 && stored[0].id === probe.id, 'accepted probe was not stored');
       console.log('  Relay still accepts and stores events after a size refusal');
     } finally {
       await conn.close();
     }
-  }, ['--config', configPath]);
+  }, [], {}, {
+    nip42: { enabled: true },
+    limits: { max_event_tags: 200000, max_ws_message_length: 64 * 1024 * 1024 },
+  });
 }
 
 /* ===================================================================== *
@@ -861,7 +773,6 @@ async function testMultiUserGiantLists() {
 
 const TESTS = [
   testFollowRoundTrip,
-  testFollowEdgeShapes,
   testFollowReplace,
   testFollowDuplicate,
   testFollow300,

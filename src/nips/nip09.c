@@ -66,36 +66,34 @@ static bool nip09_kind_is_deletable(int kind) {
     return false;
 }
 
+static bool nip09_kind_is_addressable(int kind) {
+    return kind >= 30000 && kind <= 39999;
+}
+
 static bool parse_a_tag(const char *a, int *kind, char *pubkey,
                         size_t pubkey_size, const char **d_identifier) {
-    const char *first = strchr(a, ':');
+    const char *first;
     const char *second;
     long parsed;
     char *end = NULL;
     size_t len;
 
-    if (!first || !a) return false;
+    if (!a) return false;
+    first = strchr(a, ':');
+    if (!first) return false;
     parsed = strtol(a, &end, 10);
     if (end != first || parsed < 0 || parsed > 999999999) return false;
     if (!nip09_kind_is_deletable((int)parsed)) return false;
 
     second = strchr(first + 1, ':');
-    if (!second) {
-        len = strlen(first + 1);
-        if (len == 0 || len >= pubkey_size) return false;
-        if (!nip09_is_hex64(first + 1, len)) return false;
-        memcpy(pubkey, first + 1, len);
-        pubkey[len] = '\0';
-        *kind = (int)parsed;
-        *d_identifier = "";
-        return true;
-    }
+    if (!second) return false;
 
     len = (size_t)(second - (first + 1));
     if (len == 0 || len >= pubkey_size) return false;
     if (!nip09_is_hex64(first + 1, len)) return false;
-    /* A trailing colon with empty d ("kind:pubkey:") is ambiguous: treat as malformed, ignore. */
-    if (*(second + 1) == '\0') return false;
+    if (!nip09_kind_is_addressable((int)parsed) && *(second + 1) != '\0') {
+        return false;
+    }
     memcpy(pubkey, first + 1, len);
     pubkey[len] = '\0';
 
@@ -155,8 +153,9 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
 
     if (!kind_is_requested(event, kind)) return true;
 
-    if (*d_identifier == '\0') {
-        /* No 'd' tag: delete all replaceable versions up to created_at (inclusive per NIP-09 "up to"). */
+    if (!nip09_kind_is_addressable(kind)) {
+        if (!storage->delete_events) return false;
+        /* Replaceable coordinates have an empty d component. */
         storage_event_scope_t scope = {
             .pubkey = pubkey,
             .has_kind = true,
@@ -167,8 +166,8 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
         size_t deleted = 0;
         return storage->delete_events(&scope, &deleted);
     } else {
-        /* Has 'd' tag: find addressable events matching pubkey+kind+created_at (inclusive),
-         * then filter by 'd' tag value */
+        /* Find addressable events matching pubkey+kind+created_at (inclusive),
+         * then filter by the d-tag value, which may be empty. */
         storage_event_scope_t scope = {
             .pubkey = pubkey,
             .has_kind = true,
@@ -176,10 +175,10 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
             .has_created_at_at_or_before = true,
             .created_at_at_or_before = event->created_at
         };
-        
         event_t **events = NULL;
         size_t count = 0;
-        if (!storage->find_events(&scope, &events, &count)) {
+        if (!storage->find_events || !storage->delete_events ||
+            !storage->find_events(&scope, &events, &count)) {
             return false;
         }
         
@@ -281,8 +280,8 @@ static nip01_process_result_t nip09_kind_handler_process_event(
         return result;
     }
     if (!deleted) {
-        /* Targets missing or unauthorized: still accept (relay MAY validate), note it. */
-        snprintf(result.response_msg, sizeof(result.response_msg), "duplicate: already have this event");
+        snprintf(result.response_msg, sizeof(result.response_msg),
+                 "error: could not delete referenced events");
     }
     return result;
 }

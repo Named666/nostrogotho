@@ -1,23 +1,20 @@
 /* ============================================================================
  * Integration tests for src/nips/nip_capability.c composition rules.
  *
- * NIPs: NIP-01 (publication/delivery/kind handlers), NIP-09 (deletion), 
- *       NIP-26 (delegation), NIP-40 (expiry), NIP-42 (auth), NIP-45 (COUNT)
- * Spec sections: NIP-01 § "Communication", NIP-26 § "Delegation"
- *                NIP-42 § "Authentication", NIP-45 § "COUNT"
- * PLAN.md sections: §1.2 (Capability-Based Composition), §1.3 (Host Services as ABI Boundary)
- * TEST_AUDIT_REPORT.md §6.2: Standardized NIP header format applied.
+ * These mock policies exercise the relay's internal capability registry.
+ * Their combination rules are architectural contracts, not NIP requirements;
+ * no real NIP handler or protocol validation is exercised here.
  *
  * A mock registry holding two CONFLICTING policies per type proves the
  * documented composition semantics:
- *   publication : AND  (any deny wins, order-independent)  -- NIP-01, NIP-26, NIP-40, NIP-42
- *   delivery    : veto (any veto wins, order-independent)  -- NIP-01, NIP-42
- *   kind handler: AND  (any reject wins, order-independent) -- NIP-01, NIP-09, NIP-25, NIP-45
- *   query       : AND  (any deny wins, order-independent)  -- NIP-01, NIP-42, NIP-45
- *   maintenance : ALL run                                  -- NIP-01
+ *   publication : AND  (any deny wins, order-independent)
+ *   delivery    : veto (any veto wins, order-independent)
+ *   kind handler: AND  (any reject wins, order-independent)
+ *   query       : AND  (any deny wins, order-independent)
+ *   maintenance : ALL run
  *   eose/count/metadata: FIRST non-NULL wins (last registered = head)
- *   auth hint   : OR   (any true wins)                     -- NIP-42
- *   challenge   : ALL hooks fire                           -- NIP-42
+ *   auth hint   : OR   (any true wins)
+ *   challenge   : ALL hooks fire
  * plus registry lifecycle (clear/re-register = hot-reload swap pattern)
  * and NULL-safety of every composition entry point.
  *

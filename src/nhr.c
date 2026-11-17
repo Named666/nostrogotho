@@ -289,8 +289,7 @@ static bool NHR_CALL host_connection_set_challenge(void *userdata,
     (void)userdata;
     connection_session_t *session = connection_session_get(connection_id);
     if (!session) return false;
-    connection_session_set_challenge(session, challenge);
-    return true;
+    return connection_session_set_challenge(session, challenge);
 }
 
 static const char *NHR_CALL host_connection_get_auth_pubkey(void *userdata,
@@ -306,8 +305,7 @@ static bool NHR_CALL host_connection_set_auth(void *userdata,
     (void)userdata;
     connection_session_t *session = connection_session_get(connection_id);
     if (!session) return false;
-    connection_session_set_auth(session, pubkey);
-    return true;
+    return connection_session_set_auth(session, pubkey);
 }
 
 static void NHR_CALL host_connection_clear_auth(void *userdata,
@@ -327,8 +325,7 @@ static bool NHR_CALL host_connection_add_auth(void *userdata,
     (void)userdata;
     connection_session_t *session = connection_session_get(connection_id);
     if (!session || !pubkey) return false;
-    connection_session_add_auth_pubkey(session, pubkey);
-    return true;
+    return connection_session_add_auth_pubkey(session, pubkey);
 }
 
 static bool NHR_CALL host_connection_has_auth(void *userdata,

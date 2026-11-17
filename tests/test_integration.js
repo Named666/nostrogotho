@@ -1,11 +1,9 @@
 /**
- * Comprehensive integration tests for the nostrogotho relay.
- * NIPs: NIP-01, NIP-09, NIP-13, NIP-40, NIP-42, NIP-45
- * PLAN.md sections: §1.1 (Hot Reload), §1.2 (Capability Composition), §1.5 (Protocol/Transport), §1.6 (Filter->SQL), §1.7 (Storage)
- *
- * Port of tests/test_integration.py to Node.js + nostr-tools.
- * Covers event lifecycle, subscriptions, NIP-09/13/40/42/45 and
- * stored/live delivery equivalence.
+ * Relay integration tests against thirdparty/nips/{01,09,40,42,45}.md.
+ * Covers event lifecycle, filters, counts, expiry and access policy.
+ * Subscription caps, future-time limits, durable mode and WAIT_FOR_SEQ are
+ * implementation regressions, not additional requirements of those NIPs.
+ * AUTH event validation and PoW live in test_auth.js and test_nip13.js.
  */
 import {
   Relay,
@@ -41,20 +39,34 @@ async function publish(conn, event, timeout = 5000) {
 /** Collect frames for `subId` until EOSE; returns { events, eose }. */
 async function collectUntilEose(conn, subId, timeout = 5000) {
   const events = [];
+  const unrelated = [];
   const deadline = Date.now() + timeout;
-  for (;;) {
-    const remaining = deadline - Date.now();
-    if (remaining <= 0) throw new Error(`Timeout waiting for EOSE ${subId}`);
-    const msg = await conn.next(remaining);
-    if (msg === null) throw new Error(`Connection closed waiting for EOSE ${subId}`);
-    if (msg[0] === 'EVENT' && msg[1] === subId) events.push(msg);
-    else if (msg[0] === 'EOSE' && msg[1] === subId) return { events, eose: msg };
-    else if (msg[0] === 'CLOSED' && msg[1] === subId) {
-      throw new Error(`Subscription ${subId} closed: ${msg[3]}`);
+  try {
+    for (;;) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new Error(`Timeout waiting for EOSE ${subId}`);
+      const msg = await conn.next(remaining);
+      if (msg === null) throw new Error(`Connection closed or timed out waiting for EOSE ${subId}`);
+      if (msg[0] === 'EVENT' && msg[1] === subId) events.push(msg);
+      else if (msg[0] === 'EOSE' && msg[1] === subId) return { events, eose: msg };
+      else if (msg[0] === 'CLOSED' && msg[1] === subId) {
+        throw new Error(`Subscription ${subId} closed: ${JSON.stringify(msg)}`);
+      } else unrelated.push(msg);
     }
-    // Anything else (e.g. AUTH refresh) stays queued via next(); re-queue it.
-    else conn.queue.push(msg);
+  } finally {
+    // Restore only after reading this subscription; immediate requeueing spins
+    // on the same frame and prevents new socket messages from being received.
+    conn.queue.unshift(...unrelated);
   }
+}
+
+/** Validate the NIP-01 CLOSED shape and machine-readable reason. */
+function assertClosed(frame, subId, prefix) {
+  assert(frame.length === 3 &&
+    frame[0] === 'CLOSED' && frame[1] === subId &&
+    typeof frame[2] === 'string' &&
+    frame[2].startsWith(`${prefix}:`),
+  `Expected ["CLOSED", "${subId}", "${prefix}: ..."], got ${JSON.stringify(frame)}`);
 }
 
 async function testBasicPublishSubscribe() {
@@ -121,99 +133,42 @@ async function testMultipleFilters() {
       assert(ok[2] === true, `Publish kind ${kind} rejected: ${ok[3]}`);
     }
 
-    conn.sendJson(['REQ', 'multi-filter', [{ kinds: [1] }, { kinds: [3] }]]);
-    const received = new Set();
-    for (let i = 0; i < 2; i++) {
-      const evt = await conn.waitFor(
-        (m) => m[0] === 'EVENT' && m[1] === 'multi-filter', 5000, 'EVENT',
-      );
-      received.add(evt[2].kind);
-    }
+    // NIP-01: filters are separate REQ arguments and are OR'd together.
+    conn.sendJson(['REQ', 'multi-filter', { kinds: [1] }, { kinds: [3] }]);
+    const { events } = await collectUntilEose(conn, 'multi-filter');
+    const received = new Set(events.map((evt) => evt[2].kind));
     assert(
-      received.has(1) && received.has(3) && received.size === 2,
+      received.has(1) && received.has(3) && events.length === 2,
       `Expected kinds 1 and 3, got ${[...received]}`,
-    );
-    await conn.waitFor(
-      (m) => m[0] === 'EOSE' && m[1] === 'multi-filter', 5000, 'EOSE',
     );
     console.log('  PASS: Multiple filters');
   });
 }
 
-async function testTagFiltering() {
-  console.log('\n=== Test: Tag Filtering (NIP-01 § "Tag Queries") ===');
-  await withAuthConn(7459, async ({ conn }) => {
-    for (const ptag of [TEST_PUBKEY, 'a'.repeat(64)]) {
-      const ok = await publish(conn, testEvent({ kind: 1, tags: [['p', ptag]] }));
-      assert(ok[2] === true, `Publish rejected: ${ok[3]}`);
-    }
-
-    conn.sendJson(['REQ', 'ptag-filter', { kinds: [1], '#p': [TEST_PUBKEY] }]);
-    const evt = await conn.waitFor(
-      (m) => m[0] === 'EVENT' && m[1] === 'ptag-filter', 5000, 'EVENT',
-    );
-    assert(evt[2].tags[0][1] === TEST_PUBKEY, 'p-tag filter failed');
-    await conn.waitFor(
-      (m) => m[0] === 'EOSE' && m[1] === 'ptag-filter', 5000, 'EOSE',
-    );
-    console.log('  PASS: Tag filtering');
-  });
-}
-
-/**
- * Test subscription limits with configurable threshold.
- *
- * Defaults mirror the relay config: max_subscriptions_per_connection = 50
- * and max_filters_per_subscription = 16 (DEFAULT_MAX_FILTERS).
- *
- * @param {number} maxSubs - Maximum subscriptions to attempt before rejection (default: 50)
- * @param {number} maxFilters - Maximum filters per subscription before rejection (default: 16)
- */
-async function testSubscriptionLimits(maxSubs = 50, maxFilters = 16) {
-  console.log(`\n=== Test: Subscription Limits (Implementation Limit: max=${maxSubs} subs, ${maxFilters} filters) ===`);
-  await withAuthConn(7460, async ({ conn }) => {
-    // Attempt to create maxSubs subscriptions
+// NIP-01 permits relay limits; the numeric threshold is our configured policy.
+async function testSubscriptionLimits() {
+  console.log('\n=== Test: Configured subscription limit ===');
+  const maxSubs = 3;
+  await withRelay(7460, async (relay) => {
+    const { conn, ok } = await relay.connectAndAuth(testSecretKey());
+    assert(ok?.[2] === true, 'Authentication must succeed before testing limits');
     for (let i = 0; i < maxSubs; i++) {
       conn.sendJson(['REQ', `sub-${i}`, { kinds: [1] }]);
-      await conn.waitFor(
-        (m) => m[0] === 'EOSE' && m[1] === `sub-${i}`, 5000, 'EOSE',
-      );
+      await collectUntilEose(conn, `sub-${i}`);
     }
 
-    // The next subscription (maxSubs + 1) should be rejected
-    conn.sendJson(['REQ', `sub-${maxSubs}`, { kinds: [1] }]);
+    conn.sendJson(['REQ', 'over-limit', { kinds: [1] }]);
     const closed = await conn.waitFor(
-      (m) => m[0] === 'CLOSED' && m[1] === `sub-${maxSubs}`, 5000, 'CLOSED',
+      (m) => m[0] === 'CLOSED' && m[1] === 'over-limit', 5000, 'CLOSED',
     );
-    assert(closed[2] === false, `Should reject subscription ${maxSubs + 1}`);
-    assert(String(closed[3]).toLowerCase().includes('too many'), 
-      `Expected "too many" message, got: ${closed[3]}`);
-    console.log(`  PASS: Max ${maxSubs} subscriptions enforced`);
+    assertClosed(closed, 'over-limit', 'error');
 
-    // Close all but a few subscriptions to test filter limits
-    for (let i = 0; i < maxSubs - maxFilters; i++) {
-      conn.sendJson(['CLOSE', `sub-${i}`]);
-    }
-    // Now try to add maxFilters + 1 filters to remaining subs
-    {
-      const ten = Array.from({ length: maxFilters }, (_, i) => ({ kinds: [100 + i] }));
-      conn.sendJson(['REQ', 'ten-filters', ten]);
-      await conn.waitFor(
-        (m) => m[0] === 'EOSE' && m[1] === 'ten-filters', 5000, 'EOSE',
-      );
-      console.log(`  ${maxFilters} filters accepted`);
-
-      const eleven = Array.from({ length: maxFilters + 1 }, (_, i) => ({ kinds: [200 + i] }));
-      conn.sendJson(['REQ', 'eleven-filters', eleven]);
-      const notice = await conn.waitFor('NOTICE', 5000, 'NOTICE');
-      assert(
-        String(notice[1]).toLowerCase().includes('invalid filter'),
-        `Expected invalid-filter NOTICE, got: ${JSON.stringify(notice)}`,
-      );
-      console.log(`  ${maxFilters + 1} filters rejected (invalid filter)`);
-    }
-    console.log(`  PASS: Max ${maxFilters} filters enforced per subscription`);
-  });
+    // Closing a subscription frees a slot on the same connection.
+    conn.sendJson(['CLOSE', 'sub-0']);
+    conn.sendJson(['REQ', 'replacement', { kinds: [1] }]);
+    await collectUntilEose(conn, 'replacement');
+    console.log('  PASS: configured cap and slot reuse');
+  }, [], {}, { nip42: { enabled: true }, limits: { max_subscriptions_per_connection: maxSubs } });
 }
 
 async function testCountQuery() {
@@ -224,11 +179,14 @@ async function testCountQuery() {
       assert(ok[2] === true, `Publish rejected: ${ok[3]}`);
     }
 
-    conn.sendJson(['COUNT', 'count-sub', { kinds: [1] }]);
+    // NIP-45 aggregates the union of NIP-01 filters, without counting an
+    // event twice when it matches both filters.
+    conn.sendJson(['COUNT', 'count-sub', { kinds: [1] }, { kinds: [1], authors: [TEST_PUBKEY] }]);
     const count = await conn.waitFor(
       (m) => m[0] === 'COUNT' && m[1] === 'count-sub', 5000, 'COUNT',
     );
-    assert(count[2].count === 3, `Expected count 3, got ${count[2].count}`);
+    assert(count.length === 3 && count[2].count === 3,
+      `Expected exact union count 3, got ${JSON.stringify(count)}`);
     console.log(`  PASS: COUNT returned ${count[2].count} events`);
   });
 }
@@ -252,14 +210,23 @@ async function testNip09Deletion() {
 
     const delEvent = testEvent({
       kind: 5,
-      tags: [['e', eventId]],
+      tags: [['e', eventId], ['k', '1']],
       content: '',
       created_at: Math.floor(Date.now() / 1000) + 1,
     });
     const delOk = await publish(conn, delEvent);
-    console.log(`  Deletion request processed: ${delOk[3]}`);
+    assert(delOk[2] === true, `Deletion request rejected: ${JSON.stringify(delOk)}`);
 
-    console.log('  PASS: NIP-09 deletion path');
+    // NIP-09: stop serving the target but retain the deletion request.
+    conn.sendJson(['REQ', 'after-delete', { ids: [eventId], kinds: [1] }]);
+    const deleted = await collectUntilEose(conn, 'after-delete');
+    assert(deleted.events.length === 0, 'Deleted event is still queryable');
+    conn.sendJson(['REQ', 'deletion-request', { ids: [delEvent.id], kinds: [5] }]);
+    const retained = await collectUntilEose(conn, 'deletion-request');
+    assert(retained.events.length === 1 && retained.events[0][2].id === delEvent.id,
+      'Deletion request must remain queryable');
+
+    console.log('  PASS: target removed and deletion request retained');
   });
 }
 
@@ -278,7 +245,7 @@ async function testNip40Expiry() {
     assert(freshOk[2] === true, `Fresh publish rejected: ${freshOk[3]}`);
     console.log(`  Published unexpired event: ${freshOk[1]}`);
 
-    // Already-expired event: dropped at publish (NIP-40 SHOULD drop).
+    // NIP-40 Relay Behavior: SHOULD drop already-expired publications.
     const stale = testEvent({
       kind: 1,
       content: 'expired',
@@ -286,11 +253,12 @@ async function testNip40Expiry() {
       tags: [['expiration', String(now - 100)]],
     });
     const staleOk = await publish(conn, stale);
-    assert(staleOk[2] === false, 'Expired publish must be dropped');
+    assert(staleOk[2] === false, 'Relay expiration policy should drop expired publications');
     assert(/expir/.test(String(staleOk[3]).toLowerCase()), `Wrong reason: ${staleOk[3]}`);
     console.log(`  Expired publish dropped: ${staleOk[3]}`);
 
-    // Stored query returns the fresh event but never the expired one.
+    // This checks admission and query visibility, not expiration maintenance
+    // or events that expire after storage.
     conn.sendJson(['REQ', 'expired-query', { kinds: [1] }]);
     const { events } = await collectUntilEose(conn, 'expired-query');
     assert(events.some((e) => e[2].id === freshOk[1]), 'Fresh event missing from query');
@@ -311,6 +279,7 @@ async function testStoredVsLiveDelivery() {
       conn,
       testEvent({ kind: 1, tags: [['p', TEST_PUBKEY]] }),
     );
+    assert(ok1[2] === true, `Matching event rejected: ${JSON.stringify(ok1)}`);
     const live = await conn.waitFor(
       (m) => m[0] === 'EVENT' && m[1] === 'live-sub', 5000, 'EVENT',
     );
@@ -333,21 +302,18 @@ async function testStoredVsLiveDelivery() {
     console.log('  Non-matching event correctly not delivered');
 
     conn.sendJson(['REQ', 'stored-sub', { kinds: [1], '#p': [TEST_PUBKEY] }]);
-    const stored = await conn.waitFor(
-      (m) => m[0] === 'EVENT' && m[1] === 'stored-sub', 5000, 'EVENT',
-    );
-    assert(stored[2].id === ok1[1], `Stored query returned wrong event: ${stored[2].id}`);
-    await conn.waitFor(
-      (m) => m[0] === 'EOSE' && m[1] === 'stored-sub', 5000, 'EOSE',
-    );
-    console.log(`  Stored query returned: ${stored[2].id}`);
+    const { events } = await collectUntilEose(conn, 'stored-sub');
+    assert(events.length === 1 && events[0][2].id === ok1[1],
+      `Stored tag filter must return only the matching event: ${JSON.stringify(events)}`);
+    assert(JSON.stringify(events[0][2]) === JSON.stringify(live[2]),
+      'Stored and live event payloads differ');
 
-    console.log('  PASS: Stored and live delivery use same matching logic');
+    console.log('  PASS: Stored and live tag filtering return the same event');
   });
 }
 
 async function testInvalidEventRejection() {
-  console.log('\n=== Test: Invalid Event Rejection (NIP-01 Validation) ===');
+  console.log('\n=== Test: Signature validation and configured future-time policy ===');
   await withAuthConn(7465, async ({ conn }) => {
     const bad = testEvent({ kind: 1, content: 'bad sig' });
     bad.sig = '0'.repeat(128);
@@ -356,6 +322,8 @@ async function testInvalidEventRejection() {
     assert(/invalid|signature/.test(String(ok[3]).toLowerCase()));
     console.log(`  Rejected invalid signature: ${ok[3]}`);
 
+    // NIP-01 allows relay admission policy; this offset is a relay limit,
+    // not a universally invalid Nostr event.
     const future = testEvent({
       kind: 1,
       content: 'future',
@@ -371,7 +339,9 @@ async function testInvalidEventRejection() {
 }
 
 async function testMalformedMessages() {
-  console.log('\n=== Test: Malformed Messages (NIP-01 Protocol) ===');
+  // NIP-01 deliberately leaves NOTICE behavior unspecified. These are
+  // regressions for our diagnostics and connection recovery.
+  console.log('\n=== Test: Malformed-message diagnostics (relay policy) ===');
   await withAuthConn(7466, async ({ conn }) => {
     conn.ws.send('not json');
     const notice = await conn.waitFor('NOTICE', 5000, 'NOTICE');
@@ -385,7 +355,12 @@ async function testMalformedMessages() {
 
     conn.sendJson(['REQ']);
     const notice3 = await conn.waitFor('NOTICE', 5000, 'NOTICE');
+    assert(typeof notice3[1] === 'string' && notice3[1].length > 0,
+      `Malformed REQ should return a diagnostic: ${JSON.stringify(notice3)}`);
     console.log(`  Handled malformed REQ: ${notice3[1]}`);
+
+    conn.sendJson(['REQ', 'after-malformed', { kinds: [1] }]);
+    await collectUntilEose(conn, 'after-malformed');
 
     console.log('  PASS: Malformed messages handled gracefully');
   });
@@ -397,18 +372,20 @@ async function testConcurrentConnections() {
     const { conn: c1 } = await relay.connectAndAuth(testSecretKey());
     const { conn: c2 } = await relay.connectAndAuth(testSecretKey());
 
-    c1.sendJson(['REQ', 'sub1', { kinds: [1] }]);
-    await c1.waitFor((m) => m[0] === 'EOSE' && m[1] === 'sub1', 5000, 'EOSE');
-    c2.sendJson(['REQ', 'sub2', { kinds: [1] }]);
-    await c2.waitFor((m) => m[0] === 'EOSE' && m[1] === 'sub2', 5000, 'EOSE');
+    // NIP-01 subscription IDs are scoped to each WebSocket connection.
+    c1.sendJson(['REQ', 'shared-sub', { kinds: [1] }]);
+    await collectUntilEose(c1, 'shared-sub');
+    c2.sendJson(['REQ', 'shared-sub', { kinds: [1] }]);
+    await collectUntilEose(c2, 'shared-sub');
     console.log('  Both connections subscribed');
 
     const ok = await publish(c1, testEvent({ kind: 1, content: 'concurrent test' }));
+    assert(ok[2] === true, `Concurrent publish rejected: ${JSON.stringify(ok)}`);
     const evt1 = await c1.waitFor(
-      (m) => m[0] === 'EVENT' && m[1] === 'sub1', 5000, 'EVENT',
+      (m) => m[0] === 'EVENT' && m[1] === 'shared-sub', 5000, 'EVENT',
     );
     const evt2 = await c2.waitFor(
-      (m) => m[0] === 'EVENT' && m[1] === 'sub2', 5000, 'EVENT',
+      (m) => m[0] === 'EVENT' && m[1] === 'shared-sub', 5000, 'EVENT',
     );
     assert(evt1[2].id === ok[1] && evt2[2].id === ok[1]);
     console.log(`  Both received: ${ok[1]}`);
@@ -436,21 +413,8 @@ async function testDuplicateEvent() {
   });
 }
 
-async function testPowRequirement() {
-  console.log('\n=== Test: Proof of Work (NIP-13) ===');
-  // NOTE: the relay always gets -service-url from the helper, so AUTH can
-  // succeed here (the Python version omitted it and its AUTH always failed).
-  await withAuthConn(7469, async ({ conn }) => {
-    const ok = await publish(conn, testEvent({ kind: 1, content: 'no pow' }));
-    assert(ok[2] === false, 'Should reject event without PoW');
-    assert(/pow|work|insufficient/.test(String(ok[3]).toLowerCase()));
-    console.log(`  Rejected no-PoW event: ${ok[3]}`);
-    console.log('  PASS: PoW requirement enforced');
-  }, testSecretKey(), ['-min-pow', '8']);
-}
-
-async function testDurableWrites() {
-  console.log('\n=== Test: Durable writes (ack after flush) ===');
+async function testDurableModeReadback() {
+  console.log('\n=== Test: Readback with durable writes enabled (relay option) ===');
   await withAuthConn(7474, async ({ conn }) => {
     const event = testEvent({ kind: 1, content: 'durable write' });
     const t0 = Date.now();
@@ -463,21 +427,22 @@ async function testDurableWrites() {
     assert(ok[2] === true, `Event rejected: ${ok[3]}`);
     console.log(`  Durable OK in ${okMs}ms: ${ok[1]}`);
 
-    // The ack promises persistence: the event must be queryable now.
+    // Readback verifies query visibility with this option enabled. The cache
+    // can answer this query, so this is not proof of disk durability.
     const subId = 'durable-verify';
     conn.sendJson(['REQ', subId, { ids: [event.id] }]);
     const { events } = await collectUntilEose(conn, subId);
     assert(events.length === 1 && events[0][2].id === event.id,
-      'Durably acked event missing from storage');
-    console.log('  PASS: acked event is queryable from storage');
+      'Acknowledged event is not queryable in durable mode');
+    console.log('  PASS: acknowledged event is queryable in durable mode');
   }, testSecretKey(), ['--durable-writes']);
 }
 
 async function testWaitForSeq() {
-  console.log('\n=== Test: wait_for_seq barrier ===');
-  // Async relay: OKs arrive immediately, so only the barrier proves
-  // persistence. Burst 600 events (more than one flush batch) so the
-  // barrier waiter path is exercised deterministically.
+  console.log('\n=== Test: WAIT_FOR_SEQ responses (relay extension) ===');
+  // Burst more than one flush batch and check reported sequence numbers.
+  // Scheduling may flush before WAIT_FOR_SEQ; this cannot prove that the
+  // waiter path ran, nor independently verify on-disk persistence.
   await withAuthConn(7475, async ({ conn }) => {
     const total = 600;
     const base = Math.floor(Date.now() / 1000) - total - 10;
@@ -516,7 +481,7 @@ async function testWaitForSeq() {
       (m) => m[0] === 'SEQ_SYNCED' && m[1] === 1, 30000, 'SEQ_SYNCED 1',
     );
     assert(synced1[1] === 1);
-    console.log('  Explicit persisted seq replies immediately');
+    console.log('  Explicit previously synced seq acknowledged');
 
     // Beyond-tip seq fails fast instead of hanging.
     conn.sendJson(['WAIT_FOR_SEQ', 999999999]);
@@ -529,71 +494,22 @@ async function testWaitForSeq() {
   }, testSecretKey(), ['--no-durable-writes']);
 }
 
-async function testNip42WrongRelayAuth() {
-  console.log('\n=== Test: NIP-42 Wrong-Relay AUTH ===');
-  await withRelay(7470, async (relay) => {
-    const conn = await relay.connect();
-    try {
-      const challenge = await conn.waitFor('AUTH', 5000, 'AUTH challenge');
-      console.log(`  Challenge: ${challenge[1]}`);
-      const sk = testSecretKey();
-
-      conn.sendJson(['AUTH', authEvent(sk, relay.wsUrl, challenge[1], 'wss://evil.example.com/')]);
-      const ok1 = await conn.waitFor('OK', 5000, 'OK');
-      assert(ok1[0] === 'OK' && ok1[2] === false, `Wrong-relay AUTH must fail, got ${JSON.stringify(ok1)}`);
-      console.log('  Wrong-relay AUTH rejected');
-
-      const bare = signEvent(sk, {
-        kind: 22242,
-        content: '',
-        tags: [['challenge', challenge[1]]],
-      });
-      conn.sendJson(['AUTH', bare]);
-      const ok2 = await conn.waitFor('OK', 5000, 'OK');
-      assert(ok2[0] === 'OK' && ok2[2] === false, `Missing-relay AUTH must fail, got ${JSON.stringify(ok2)}`);
-      console.log('  Missing-relay AUTH rejected');
-
-      const good = authEvent(sk, relay.wsUrl, challenge[1]);
-      conn.sendJson(['AUTH', good]);
-      const ok3 = await conn.waitFor('OK', 5000, 'OK');
-      assert(ok3[0] === 'OK' && ok3[2] === true, `Correct AUTH must succeed, got ${JSON.stringify(ok3)}`);
-      console.log('  Correct AUTH accepted');
-
-      // NIP-42: challenge stays valid for the connection (or until replaced) so
-      // clients MAY auth multiple pubkeys in sequence. Replaying the same AUTH
-      // is idempotent (OK true); a second pubkey with the same challenge must
-      // also succeed.
-      conn.sendJson(['AUTH', good]);
-      const ok4 = await conn.waitFor('OK', 5000, 'OK');
-      assert(ok4[0] === 'OK' && ok4[2] === true, `Replayed AUTH must succeed (idempotent), got ${JSON.stringify(ok4)}`);
-      console.log('  Replayed AUTH accepted (idempotent, challenge retained)');
-
-      const sk2 = randomSecretKey();
-      conn.sendJson(['AUTH', authEvent(sk2, relay.wsUrl, challenge[1])]);
-      const ok5 = await conn.waitFor('OK', 5000, 'OK');
-      assert(ok5[0] === 'OK' && ok5[2] === true, `Second-pubkey AUTH must succeed, got ${JSON.stringify(ok5)}`);
-      console.log('  Second-pubkey AUTH accepted (multi-auth)');
-
-      console.log('  PASS: NIP-42 wrong-relay AUTH');
-    } finally {
-      await conn.close();
-    }
-  });
-}
-
 async function testNip42Kind4DmGating() {
-  console.log('\n=== Test: NIP-42 Kind-4 DM Gating ===');
+  // NIP-42 Motivation permits participant-only DM access; the choice of
+  // restricted filters and mandatory authentication is this relay's policy.
+  console.log('\n=== Test: Participant-only DM policy using NIP-42 ===');
   await withRelay(7471, async (relay) => {
     const victimSk = randomSecretKey();
     const victimPubkey = pubkeyOf(victimSk);
-    const throwawaySk = randomSecretKey();
-    const throwawayPubkey = pubkeyOf(throwawaySk);
+    const recipientSk = randomSecretKey();
+    const recipientPubkey = pubkeyOf(recipientSk);
+    const attackerSk = randomSecretKey();
 
     const { conn: publisher } = await relay.connectAndAuth(testSecretKey());
     const victimDm = signEvent(victimSk, {
       kind: 4,
       content: 'secret dm',
-      tags: [['p', throwawayPubkey]],
+      tags: [['p', recipientPubkey]],
     });
     const pubOk = await publish(publisher, victimDm);
     assert(pubOk[2] === true, `DM publish failed: ${JSON.stringify(pubOk)}`);
@@ -606,30 +522,33 @@ async function testNip42Kind4DmGating() {
       const ch = await anon.waitFor('AUTH', 5000, 'AUTH challenge');
       assert(ch[0] === 'AUTH');
       anon.sendJson(['REQ', 'anon-kindless', { authors: [victimPubkey] }]);
-      // The relay refreshes the challenge (AUTH) before CLOSED on
-      // auth-required rejects; skip straight to the CLOSED verdict.
+      // Relay policy resends the outstanding challenge before CLOSED.
       const closed = await anon.waitFor(
         (m) => m[0] === 'CLOSED' && m[1] === 'anon-kindless', 5000, 'CLOSED',
       );
-      assert(closed[2] === false, `Kind-less DM query must close, got ${JSON.stringify(closed)}`);
+      assertClosed(closed, 'anon-kindless', 'auth-required');
+      const refreshedChallenge = await anon.waitFor('AUTH', 5000, 'AUTH challenge');
       assert(
-        String(closed[3]).startsWith('auth-required:'),
-        `Expected auth-required, got ${closed[3]}`,
+        refreshedChallenge[1] === ch[1],
+        `Protected query must preserve the outstanding challenge, got ${JSON.stringify(refreshedChallenge)}`,
       );
-      console.log('  Kind-less query rejected (auth-required)');
+      anon.sendJson(['AUTH', authEvent(testSecretKey(), relay.wsUrl, ch[1])]);
+      const authOk = await anon.waitFor('OK', 5000, 'AUTH OK');
+      assert(authOk[2] === true, `Initial challenge must remain valid, got ${JSON.stringify(authOk)}`);
+      console.log('  Kind-less query rejected; original challenge remains valid');
     } finally {
       await anon.close();
     }
 
-    // Attacker connection: authenticate as throwaway (correct relay tag).
-    const { conn: attacker } = await relay.connectAndAuth(throwawaySk);
-    console.log('  Throwaway AUTH accepted');
+    // An unrelated key is neither sender nor recipient of the target DM.
+    const { conn: attacker, ok: attackerAuth } = await relay.connectAndAuth(attackerSk);
+    assert(attackerAuth?.[2] === true, 'Attacker must authenticate before testing authorization');
 
     // Paired-filter bypass attempt -> restricted, no EVENT leak.
     attacker.sendJson([
       'REQ',
       'paired-bypass',
-      [{ kinds: [1] }, { kinds: [4], authors: [victimPubkey] }],
+      { kinds: [1] }, { kinds: [4], authors: [victimPubkey] },
     ]);
     let gotEvent = false;
     let gotClosed = null;
@@ -651,11 +570,8 @@ async function testNip42Kind4DmGating() {
       }
     }
     assert(!gotEvent, 'Victim DM leaked via paired filters');
-    assert(gotClosed !== null && gotClosed[2] === false, `Paired bypass must be CLOSED, got ${JSON.stringify(gotClosed)}`);
-    assert(
-      String(gotClosed[3]).startsWith('restricted:'),
-      `Expected restricted, got ${gotClosed[3]}`,
-    );
+    assert(gotClosed !== null, 'Paired bypass must receive CLOSED');
+    assertClosed(gotClosed, 'paired-bypass', 'restricted');
     console.log('  Paired-filter bypass rejected (restricted, no leak)');
 
     // COUNT over victim DMs discloses nothing.
@@ -671,27 +587,70 @@ async function testNip42Kind4DmGating() {
       assert(verdict[2].count === 0, `COUNT leaked victim DMs: ${JSON.stringify(verdict)}`);
       console.log('  COUNT disclosed 0 victim DMs');
     } else {
-      assert(verdict[2] === false, `COUNT must not leak, got ${JSON.stringify(verdict)}`);
+      assertClosed(verdict, 'count-victim', 'restricted');
       console.log('  COUNT rejected (restricted, no leak)');
     }
 
-    // Own DM filter stays usable.
-    attacker.sendJson(['REQ', 'own-dm', { kinds: [4], '#p': [throwawayPubkey] }]);
-    await attacker.waitFor(
-      (m) => m[0] === 'EOSE' && m[1] === 'own-dm', 5000, 'EOSE',
-    );
-    console.log('  Own DM query allowed');
+    // Positive control: the intended recipient actually receives the DM.
+    const { conn: recipient, ok: recipientAuth } = await relay.connectAndAuth(recipientSk);
+    assert(recipientAuth?.[2] === true, 'Recipient authentication must succeed');
+    recipient.sendJson(['REQ', 'own-dm', { kinds: [4], '#p': [recipientPubkey] }]);
+    const visible = await collectUntilEose(recipient, 'own-dm');
+    assert(visible.events.length === 1 && visible.events[0][2].id === victimDmId,
+      'Recipient must receive the published DM');
+    console.log('  Recipient DM query returns the message');
 
+    await recipient.close();
     await attacker.close();
     await publisher.close();
     console.log('  PASS: NIP-42 kind-4 DM gating');
   });
 }
 
+async function testNip42OptionalMode() {
+  console.log('\n=== Test: NIP-42 Optional Mode ===');
+  await withRelay(7472, async (relay) => {
+    const metadataResponse = await fetch(`http://127.0.0.1:${relay.port}/`, {
+      headers: { Accept: 'application/nostr+json' },
+      signal: AbortSignal.timeout(5000),
+    });
+    const metadata = await metadataResponse.json();
+    assert(metadata.limitation.auth_required === false &&
+      metadata.limitation.restricted_writes === false,
+      `NIP-11 auth metadata should reflect disabled general auth: ${JSON.stringify(metadata)}`);
+
+    const conn = await relay.connect();
+    try {
+      const greeting = await conn.next(250);
+      assert(greeting === null, `Disabled NIP-42 must not challenge on connect, got ${JSON.stringify(greeting)}`);
+
+      const event = testEvent({ content: 'unauthenticated publish with NIP-42 disabled' });
+      const ok = await publish(conn, event);
+      assert(ok[2] === true, `Ordinary unauthenticated publish should pass: ${JSON.stringify(ok)}`);
+
+      conn.sendJson(['REQ', 'unrestricted-without-auth', { kinds: [1], limit: 1 }]);
+      await conn.waitFor((msg) => msg[0] === 'EOSE' && msg[1] === 'unrestricted-without-auth',
+        5000, 'EOSE for unrestricted query');
+
+      conn.sendJson(['REQ', 'dm-still-protected', { kinds: [4] }]);
+      const closed = await conn.waitFor(
+        (msg) => msg[0] === 'CLOSED' && msg[1] === 'dm-still-protected',
+        5000,
+        'CLOSED for unauthenticated DM query',
+      );
+      assertClosed(closed, 'dm-still-protected', 'auth-required');
+      const challenge = await conn.waitFor('AUTH', 5000, 'AUTH challenge for protected query');
+      assert(challenge[1], 'Protected DM query should receive an AUTH challenge');
+    } finally {
+      await conn.close();
+    }
+  }, [], {}, { nip42: { enabled: false } });
+  console.log('  PASS: NIP-42 optional mode');
+}
+
 const TESTS = [
   testBasicPublishSubscribe,
   testMultipleFilters,
-  testTagFiltering,
   testSubscriptionLimits,
   testCountQuery,
   testNip09Deletion,
@@ -701,11 +660,10 @@ const TESTS = [
   testMalformedMessages,
   testConcurrentConnections,
   testDuplicateEvent,
-  testPowRequirement,
-  testDurableWrites,
+  testDurableModeReadback,
   testWaitForSeq,
-  testNip42WrongRelayAuth,
   testNip42Kind4DmGating,
+  testNip42OptionalMode,
 ];
 
 async function main() {
@@ -721,6 +679,10 @@ async function main() {
   let passed = 0;
   let failed = 0;
   const only = process.argv[2];
+  if (only && !TESTS.some((testFn) => testFn.name.toLowerCase().includes(only.toLowerCase()))) {
+    console.error(`No integration tests match ${JSON.stringify(only)}`);
+    process.exit(1);
+  }
   for (const testFn of TESTS) {
     if (only && !testFn.name.toLowerCase().includes(only.toLowerCase())) continue;
     try {

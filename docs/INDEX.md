@@ -54,7 +54,7 @@ nostrogotho/
 │   ├── protocol/              ← Protocol parsing/serialization
 │   ├── protocol/                 ← Generic event/tag utilities
 │   ├── subscriptions/         ← Subscription lifecycle + matching
-│   └── nips/                  ← NIP capability modules (01, 09, 11, 13, 17, 26, 40, 42, 45, 62, 67)
+│   └── nips/                  ← NIP capability modules (01, 09, 11, 13, 17, 26, 28, 40, 42, 45, 62, 67)
 │       ├── nip_capability.c/h ← Capability registry + composition
 │       └── nip_template.c     ← New-NIP scaffold (excluded from build)
 │
@@ -77,10 +77,10 @@ nostrogotho/
 
 | Module | Purpose | Key Functions |
 |--------|---------|---------------|
-| **nostrogotho.h/c** | Data structures | `event_alloc`, `filter_alloc`, memory management |
+| **nostrogotho.h/c** | Data structures | `event_alloc`, `event_dup`, memory management |
 | **crypto.h/c** | Cryptography | `sha256`, `signature_verify`, `check_event` |
 | **storage.h/c** | Database | `insert_record`, `find_events`, `upsert_replaceable`, SQLite ops |
-| **relay.h/c** | Relay runtime + policy dispatch | `relay_create`, `relay_run`, NIP capability composition |
+| **relay.h/c** | Relay runtime + policy dispatch | `relay_create`, `relay_stop`, NIP capability composition |
 | **connection_session.h/c** | Connection/session abstraction | Session creation/auth state management |
 | **transport/server.h/c** | Pure Mongoose transport adapter | Event loop, WebSocket handling (no NIP logic) |
 | **protocol/** | Protocol parsing/serialization | `protocol_parse_client_message`, `protocol_serialize_*` |
@@ -123,7 +123,7 @@ gcc -std=c99 -Wall -Wextra -Wpedantic nob.c -o nob.exe
 
 ## 📊 NIP Support Summary
 
-Implemented NIPs (as of 2026-10-02):
+Implemented NIPs (as of 2026-10-19):
 
 | NIP | Title | Capabilities | Status |
 |-----|-------|--------------|--------|
@@ -133,13 +133,14 @@ Implemented NIPs (as of 2026-10-02):
 | 13 | Proof of Work | lifecycle + publication_policy (PoW) | ✅ Complete |
 | 17 | Private Direct Messages | delivery_policy + protocol_response (auth hint) | ✅ Complete |
 | 26 | Delegated Event Signing | publication_policy (delegation) | ✅ Complete |
+| 28 | Public Chat Channels | kind_handler (kinds 40-44 validation) | ✅ Complete |
 | 40 | Expiration Timestamp | publication_policy + delivery_policy + maintenance (expiry/GC) | ✅ Complete |
 | 42 | Client Authentication | lifecycle + connection + message_intercept + publication_policy + protocol_response (challenge) | ✅ Complete |
 | 45 | Event Counts | protocol_response (COUNT) | ✅ Complete |
 | 62 | Request to Vanish | kind_handler (kind 62 vanish) | ✅ Complete |
 | 67 | EOSE Completeness Hint | protocol_response (EOSE hints) | ✅ Complete |
 
-**Target `supported_nips`:** `[1, 9, 11, 13, 17, 26, 40, 42, 45, 62, 67]`
+**NIP-11 `supported_nips`:** `[1, 5, 9, 10, 11, 12, 13, 17, 18, 20, 25, 26, 28, 32, 38, 40, 42, 45, 51, 62, 67, 70, 88]`
 
 ---
 
@@ -236,9 +237,9 @@ Data flow: Client → Transport → Protocol → Validation → Subscriptions �
 
 ## ✨ Project Status
 
-**Status**: ✅ **Architecture refactor complete**. All 31 architectural completion criteria verified. Build successful: `nob win` compiles, `build/main.exe --help` works. NIP migration complete (11 NIPs via capability interface). Transport helpers removed. server.c pure transport. Storage boundary verified.
+**Status**: ✅ **Architecture refactor complete**. All 31 architectural completion criteria verified. Build successful: `nob win` compiles, `build/main.exe --help` works. NIP migration complete (12 NIPs via capability interface). Transport helpers removed. server.c pure transport. Storage boundary verified.
 
-**Last Updated**: 2026-10-02
+**Last Updated**: 2026-10-19
 **Version**: 1.0.0-refactor
 **Language**: C99
 **License**: Experimental use

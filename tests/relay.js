@@ -229,7 +229,7 @@ export class Relay {
     }
   }
 
-  async start(extraArgs = [], envOverrides = {}) {
+  async start(extraArgs = [], envOverrides = {}, config = { nip42: { enabled: true } }) {
     Relay.checkBinary();
     for (const suffix of ['', '-shm', '-wal', '-journal']) {
       try {
@@ -238,7 +238,11 @@ export class Relay {
         /* ignore */
       }
     }
+    this.configPath = path.join(ROOT, `test_config_${this.port}.json`);
+    fs.writeFileSync(this.configPath, `${JSON.stringify(config, null, 2)}\n`);
     const args = [
+      '--config',
+      this.configPath,
       '-database',
       this.dbPath,
       '-port',
@@ -277,6 +281,14 @@ export class Relay {
       }
     }
     this.conns.clear();
+    if (this.configPath) {
+      try {
+        fs.unlinkSync(this.configPath);
+      } catch {
+        /* ignore */
+      }
+      this.configPath = null;
+    }
     if (this.proc) {
       const proc = this.proc;
       this.proc = null;
@@ -355,10 +367,16 @@ export function assert(cond, message) {
  * @param {Object} envOverrides - Environment variable overrides
  * @returns {Promise<any>} Return value of fn
  */
-export async function withRelay(port, fn, extraArgs = [], envOverrides = {}) {
+export async function withRelay(
+  port,
+  fn,
+  extraArgs = [],
+  envOverrides = {},
+  config = { nip42: { enabled: true } },
+) {
   const relay = new Relay(port);
   try {
-    await relay.start(extraArgs, envOverrides);
+    await relay.start(extraArgs, envOverrides, config);
     return await fn(relay);
   } finally {
     await relay.stop();

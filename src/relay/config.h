@@ -22,12 +22,8 @@
 /* Single authoritative configuration. Field names are canonical; NIP-11
  * renders them under its own wire-key names (see nip11_lifecycle_init).
  * No legacy aliases: every limit is set in relay_config_init and enforced
- * from this struct. File keys nest (limits.*, hot_reload.*) and
- * are flattened into this struct by relay_config_load() — see CONFIG_PLAN.md.
- *
- * Authentication (NIP-42) is always on: unauthenticated EVENT writes are
- * rejected and DM queries require an authenticated participant. There are
- * no nip42.* toggles — an open relay is not a supported configuration. */
+ * from this struct. File keys nest (limits.*, hot_reload.*, nip42.*) and
+ * are flattened into this struct by relay_config_load() — see CONFIG_PLAN.md. */
 typedef struct {
     char database_path[1024];
     int port;
@@ -56,6 +52,9 @@ typedef struct {
      * loss window), true = ack after flush commits (adds up to 50ms
      * latency). */
     bool durable_writes;
+    /* General NIP-42 authentication requirements (default: false).
+     * Policy-specific protected/private-data checks remain enforced. */
+    bool nip42_enabled;
     /* Worker threads (0 = disabled, single-threaded loop path).
      * validation_workers: crypto-only EVENT validation pool (bounds +
      *   id + Schnorr). Suggested: CPU count - 1. 0 keeps the loop path.

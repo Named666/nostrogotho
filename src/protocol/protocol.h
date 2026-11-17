@@ -39,6 +39,9 @@ typedef struct {
      * leaving the publisher waiting for an OK that never comes. */
     char rejected_event_id[MAX_ID_SIZE + 1];
     bool has_rejected_event_id;
+    /* A structurally recognized REQ/COUNT with unusable filters still has a
+     * query id, so the caller can answer with CLOSED as required by NIP-01/45. */
+    char *rejected_subscription_id;
     union {
         struct {
             event_t event;  /* OWNED by protocol_message_t */
@@ -100,7 +103,7 @@ char *protocol_serialize_eose(const char *subscription_id, bool has_more, bool a
 char *protocol_serialize_count(const char *subscription_id, unsigned long count);
 
 /* Serialize a CLOSED response - caller owns returned string */
-char *protocol_serialize_closed(const char *subscription_id, bool ok, const char *reason);
+char *protocol_serialize_closed(const char *subscription_id, const char *reason);
 
 /* Serialize a NOTICE response - caller owns returned string */
 char *protocol_serialize_notice(const char *message);

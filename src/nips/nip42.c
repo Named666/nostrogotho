@@ -130,9 +130,15 @@ bool nip42_is_pubkey_authenticated(connection_id_t connection_id, const char *pu
 
 /* Send an auth challenge on demand (per NIP-42: "At any moment the relay may send an AUTH message"). Single impl; static fn below reuses it. */
 bool nip42_send_auth_challenge(connection_id_t connection_id) {
-    char challenge[17];
+    char fresh_challenge[17];
+    const char *challenge = nip_env_session_challenge(connection_id);
     char *auth_msg;
-    if (!nip42_open_challenge_by_id(connection_id, challenge)) return false;
+    /* Keep an outstanding challenge stable: clients may already be signing
+     * an AUTH event when a protected query requests the same challenge again. */
+    if (!challenge || !challenge[0]) {
+        if (!nip42_open_by_id(connection_id, fresh_challenge)) return false;
+        challenge = fresh_challenge;
+    }
     auth_msg = protocol_serialize_auth(challenge);
     if (!auth_msg) return false;
     nip_env_send_json(connection_id, auth_msg);
@@ -307,8 +313,8 @@ bool nip42_authenticate_by_id(connection_id_t connection_id, const event_t *even
     bool valid_event;
     if (!event) return false;
     valid_event = nip_env_accepts_event(event);
-    log_debug("NIP", "AUTH", "connection_id=%llu event_kind=%d valid_event=%d has_challenge=%d", (unsigned long long)connection_id, event->kind, valid_event, 0);
     challenge = nip_env_session_challenge(connection_id);
+    log_debug("NIP", "AUTH", "connection_id=%llu event_kind=%d valid_event=%d has_challenge=%d", (unsigned long long)connection_id, event->kind, valid_event, challenge && challenge[0]);
     if (!challenge || !challenge[0] || event->kind != 22242 || !valid_event ||
         llabs((long long) now - (long long) event->created_at) > 600 ||
         !event_tag_has_value(event, "challenge", challenge)) {
@@ -370,6 +376,7 @@ bool nip42_authenticate_by_id(connection_id_t connection_id, const event_t *even
 
 typedef struct {
     char service_url[256];
+    bool enabled;
 } nip42_ctx_t;
 
 /* Shared static ctx: re-derived in lifecycle init on every startup/reload,
@@ -477,9 +484,7 @@ static void nip42_lifecycle_init(const relay_config_t *config, void *ctx) {
     if (!config) return;
     snprintf(cap_ctx->service_url, sizeof(cap_ctx->service_url), "%s",
              config->service_url);
-    /* Authentication is always required: no nip42.* toggles exist.
-     * Unauthenticated EVENT writes are rejected; DM queries require an
-     * authenticated participant. */
+    cap_ctx->enabled = config->nip42_enabled;
 }
 
 static void nip42_lifecycle_shutdown(void *ctx) {
@@ -487,8 +492,10 @@ static void nip42_lifecycle_shutdown(void *ctx) {
 }
 
 static void nip42_connection_on_connect(connection_id_t connection_id, void *ctx) {
-    (void)ctx;
-    nip42_send_auth_challenge_fn(connection_id, ctx);
+    nip42_ctx_t *cap_ctx = (nip42_ctx_t *)ctx;
+    if (cap_ctx && cap_ctx->enabled) {
+        nip42_send_auth_challenge_fn(connection_id, ctx);
+    }
 }
 
 /* Refresh the NIP-42 challenge and send ["AUTH", challenge]. Used on
@@ -534,7 +541,7 @@ static bool nip42_message_intercept_fn(connection_id_t connection_id, const prot
 
 static bool nip42_publication_policy_fn(connection_id_t connection_id, const event_t *event,
                                         char *reason, size_t reason_size, void *ctx) {
-    (void)ctx;
+    const nip42_ctx_t *cap_ctx = (const nip42_ctx_t *)ctx;
     if (!event) {
         if (reason && reason_size > 0) snprintf(reason, reason_size, "error: invalid event");
         return false;
@@ -544,8 +551,11 @@ static bool nip42_publication_policy_fn(connection_id_t connection_id, const eve
         if (reason && reason_size > 0) snprintf(reason, reason_size, "error: kind 22242 must use AUTH, not EVENT");
         return false;
     }
-    /* Write gate: unauthenticated connections cannot publish at all.
-     * Spec flow: OK with auth-required: prefix. */
+    if ((!cap_ctx || !cap_ctx->enabled) && !event_tag_has(event, "-")) {
+        return true;
+    }
+    /* Enforce the general write gate when enabled, and require the author's
+     * authenticated pubkey for protected events in either mode. */
     if (nip_env_session_auth_count(connection_id) == 0) {
         snprintf(reason, reason_size,
                  "auth-required: authentication required for event writes");

@@ -3,7 +3,7 @@
  *
  * Targeted key scanner for the known schema (see CONFIG_PLAN.md), NOT a
  * general JSON parser: every value key is looked up by name, so key order
- * and whitespace don't matter. Nesting (limits.*, nip42.*, hot_reload.*)
+ * and whitespace don't matter. Nesting (limits.*, hot_reload.*, nip42.*)
  * is handled by scoping the two ambiguous "enabled" keys to their parent
  * object's brace span; all other keys are unique file-wide.
  *
@@ -180,14 +180,23 @@ static bool parse_int(const char **p, const char *end, int *out) {
 }
 
 static bool parse_bool(const char **p, const char *end, bool *out) {
+    const char *after;
     skip_ws(p, end);
     if (end - *p >= 4 && memcmp(*p, "true", 4) == 0) {
-        *p += 4;
+        after = *p + 4;
+        skip_ws(&after, end);
+        if (after < end && *after != ',' && *after != '}' && *after != ']')
+            return false;
+        *p = *p + 4;
         *out = true;
         return true;
     }
     if (end - *p >= 5 && memcmp(*p, "false", 5) == 0) {
-        *p += 5;
+        after = *p + 5;
+        skip_ws(&after, end);
+        if (after < end && *after != ',' && *after != '}' && *after != ']')
+            return false;
+        *p = *p + 5;
         *out = false;
         return true;
     }
@@ -222,13 +231,20 @@ static bool apply_int(const char *doc, const char *end, const char *key,
     return true;
 }
 
-static bool apply_bool(const char *doc, const char *end, const char *key,
-                       bool *dst, char *err, size_t errsz) {
+static bool apply_bool_named(const char *doc, const char *end,
+                             const char *key, const char *error_field,
+                             bool *dst, char *err, size_t errsz) {
     const char *p = find_key(doc, end, key);
     const char *val;
     if (!p) return true;
     val = p;
-    if (!parse_bool(&val, end, dst)) FAIL(key, "true/false");
+    if (!parse_bool(&val, end, dst)) FAIL(error_field, "true/false");
+    return true;
+}
+
+static bool apply_bool(const char *doc, const char *end, const char *key,
+                       bool *dst, char *err, size_t errsz) {
+    if (!apply_bool_named(doc, end, key, key, dst, err, errsz)) return false;
     return true;
 }
 
@@ -240,7 +256,7 @@ static const char *known_keys[] = {
     "max_subscription_id_length", "max_query_limit",
     "max_event_content_length", "max_event_tags", "max_ws_message_length",
     "min_pow_difficulty", "created_at_lower_limit", "created_at_upper_limit",
-    "limits", "hot_reload", "enabled",
+    "limits", "hot_reload", "nip42", "enabled",
     "module_path", "cache", "capacity", "flush_ms", "flush_batch",
     "ok_batch_size", "ok_batch_timeout_us", "durable_writes",
     "threads", "validation_workers", "fanout_workers",
@@ -302,8 +318,8 @@ bool relay_config_load(const char *path, relay_config_t *config, char *err,
     char *doc = NULL;
     size_t len = 0;
     const char *end;
-    const char *limits_b, *limits_e, *hr_b, *hr_e;
-    bool has_limits, has_hr;
+    const char *limits_b, *limits_e, *hr_b, *hr_e, *nip42_b, *nip42_e;
+    bool has_limits, has_hr, has_nip42;
     int tmp;
     bool lower_present, upper_present;
     if (!path || !config || !err || errsz == 0) return false;
@@ -341,6 +357,16 @@ bool relay_config_load(const char *path, relay_config_t *config, char *err,
                       sizeof(config->service_url), err, errsz)) goto fail;
     if (!apply_int(doc, end, "verbosity", &config->verbosity, err,
                    errsz)) goto fail;
+
+    has_nip42 = find_object_span(doc, end, "nip42", &nip42_b, &nip42_e);
+    if (!has_nip42 && find_key(doc, end, "nip42")) {
+        snprintf(err, errsz, "nip42: expected object");
+        free(doc);
+        return false;
+    }
+    if (has_nip42 &&
+        !apply_bool_named(nip42_b, nip42_e, "enabled", "nip42.enabled",
+                          &config->nip42_enabled, err, errsz)) goto fail;
 
     has_limits = find_object_span(doc, end, "limits", &limits_b, &limits_e);
     if (!has_limits && find_key(doc, end, "limits")) {
@@ -474,6 +500,9 @@ bool relay_config_write_defaults(const char *path) {
             "  \"port\": %d,\n"
             "  \"service_url\": \"%s\",\n"
             "  \"verbosity\": %d,\n"
+            "  \"nip42\": {\n"
+            "    \"enabled\": %s\n"
+            "  },\n"
             "  \"limits\": {\n"
             "    \"max_subscriptions_per_connection\": %d,\n"
             "    \"max_filters_per_subscription\": %d,\n"
@@ -507,6 +536,7 @@ bool relay_config_write_defaults(const char *path) {
             defaults.port,
             defaults.service_url,
             defaults.verbosity,
+            defaults.nip42_enabled ? "true" : "false",
             defaults.max_subscriptions_per_connection,
             defaults.max_filters_per_subscription,
             defaults.max_subscription_id_length,

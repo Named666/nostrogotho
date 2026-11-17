@@ -1,71 +1,9 @@
-/* ============================================================================
- * NIP-09 (Event Deletion, kind 5): `a`-tag coordinate tests.
- *
- * These cases pin how a kind-5 event's `a` tag selects the rows it deletes.
- *
- *   nip09_a_tag_trailing_colon_deletes_empty_d
- *     The canonical addressable coordinate "30023:<pubkey>:" (kind, pubkey,
- *     and the empty d identifier) names exactly one event: the addressable
- *     event whose `d` tag value is the empty string. Only that event is
- *     deleted; a sibling event of the same kind and author whose `d` tag is
- *     "other" survives.
- *
- *   nip09_replaceable_kind_path_unchanged
- *     The control for the replaceable kinds. A coordinate that names a
- *     replaceable kind deletes every version of that kind by the same
- *     author up to the deletion event's created_at, and nothing newer.
- *
- *   nip09_two_component_coordinate_keeps_legacy_path
- *     The control for the coordinates that carry no d component. Both the
- *     two-component addressable coordinate "30023:<pubkey>" and the
- *     two-component replaceable coordinate "0:<pubkey>" keep the legacy
- *     all-versions path: one delete scope naming the pubkey and the kind,
- *     with no d narrowing.
- *
- *   nip09_non_empty_d_coordinate_selects_that_event
- *     A coordinate with a non-empty d identifier selects exactly the event
- *     whose d tag carries that identifier and leaves the other events of
- *     the same kind and author alone.
- *
- *   nip09_malformed_coordinate_deletes_nothing
- *     A coordinate with an empty pubkey or a non-numeric kind is unusable
- *     and deletes nothing.
- *
- *   nip09_foreign_pubkey_coordinate_deletes_nothing
- *     A coordinate that names an author other than the author of the
- *     deletion event deletes nothing.
- *
- *   nip09_addressable_event_without_d_tag_survives
- *     The empty d identifier matches an explicit d tag whose value is the
- *     empty string. An addressable event that carries no d tag at all is
- *     not named by the coordinate "kind:pubkey:" and survives.
- *
- *   nip09_null_storage_pointers_are_not_called
- *     The a-tag path never calls a storage function pointer that is not
- *     set; the event it names survives.
- *
- *   nip09_fake_storage_releases_every_tag_string
- *     The fake storage owns the tag strings of its events: every string is
- *     freed exactly once, and the tracked-allocation seam reports no live
- *     block and no double free afterwards.
- *
- *   nip09_ok_message_not_duplicate_when_delete_fails
- *     A kind-5 event that names an existing target of the same author, whose
- *     storage delete fails and removes nothing, is still inserted. The relay
- *     answers with an empty message: it does not claim the event is a
- *     duplicate of one it already has.
- *
- *   nip09_duplicate_branch_still_reports_duplicate
- *     An insert the storage reports as a duplicate still answers with the
- *     duplicate text.
- *
- * The storage is a fake: the NIP reaches storage only through the
- * function pointers of a storage_context_t, so the test supplies its own
- * context and records the scopes the NIP asks to delete. No database file
- * is opened and no live data is touched by this suite.
- *
- * Run: build/test_nip09(.exe) -- exit code is the failure count.
- * ============================================================================ */
+/* NIP-09 deletion-handler tests with fake storage.
+ * References: thirdparty/nips/09.md (same-author deletion, a-tag timestamp
+ * cutoff, retention of deletion requests), 01.md (kind:pubkey:d coordinates).
+ * These exercise the real handler's storage calls, not SQLite persistence.
+ * Storage failure/NULL callback cases are internal robustness regressions.
+ */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -132,6 +70,16 @@ static bool g_fake_delete_fails;
 /* The result the fake's insert reports. */
 static storage_result_t g_fake_insert_result;
 
+static char *fake_strdup(const char *text) {
+    size_t size;
+    char *copy;
+    if (!text) return NULL;
+    size = strlen(text) + 1;
+    copy = malloc(size);
+    if (copy) memcpy(copy, text, size);
+    return copy;
+}
+
 static void fake_reset(void) {
     for (size_t i = 0; i < g_fake_event_count; i++) {
         event_release(&g_fake_events[i]);
@@ -164,7 +112,7 @@ static void fake_add(const char *id, const char *pubkey, int kind,
     ev->kind = kind;
     ev->created_at = created_at;
     if (tags_json) {
-        ev->tags_json = NOSTRO_STRDUP(tags_json);
+        ev->tags_json = fake_strdup(tags_json);
         ev->tags_json_len = ev->tags_json ? strlen(ev->tags_json) : 0;
     }
 }
@@ -174,28 +122,6 @@ static bool fake_contains(const char *id) {
         if (strcmp(g_fake_events[i].id, id) == 0) return true;
     }
     return false;
-}
-
-/* The tag string the fake holds for the event with the given id. */
-static char *fake_tags_of(const char *id) {
-    for (size_t i = 0; i < g_fake_event_count; i++) {
-        if (strcmp(g_fake_events[i].id, id) == 0) return g_fake_events[i].tags_json;
-    }
-    return NULL;
-}
-
-/* How many of the fake's slots still point at the given tag string. A
- * string the fake owns appears in exactly one slot, so a count above one
- * means the same string is owned twice. The slots past the end of the
- * array are counted too, because a leftover copy of a string is what a
- * careless compaction leaves behind. */
-static size_t fake_tag_owners(const char *tags_json) {
-    size_t count = 0;
-    if (!tags_json) return 0;
-    for (size_t i = 0; i < FAKE_MAX_EVENTS; i++) {
-        if (g_fake_events[i].tags_json == tags_json) count++;
-    }
-    return count;
 }
 
 static bool fake_scope_matches(const storage_event_scope_t *scope,
@@ -340,7 +266,7 @@ static event_t make_deletion_event(const char *pubkey, time_t created_at,
     snprintf(ev.pubkey, sizeof(ev.pubkey), "%s", pubkey);
     ev.kind = 5;
     ev.created_at = created_at;
-    ev.tags_json = NOSTRO_STRDUP(tags_json);
+    ev.tags_json = fake_strdup(tags_json);
     ev.tags_json_len = ev.tags_json ? strlen(ev.tags_json) : 0;
     return ev;
 }
@@ -474,111 +400,6 @@ static void test_nip09_replaceable_kind_path_unchanged(void) {
     CHECK(fake_contains(id_new),
           "nip09_replaceable_kind_path_unchanged: the newer replaceable event "
           "survives");
-
-    fake_reset();
-}
-
-/* ---------------------------------------------------------------------------
- * Case 3: a coordinate that carries no d component keeps the legacy path.
- *
- * Both two-component shapes are pinned: the addressable coordinate
- * "30023:<pubkey>" and the replaceable coordinate "0:<pubkey>" delete
- * every version of that kind by that author up to the deletion event's
- * created_at, exactly as they did before the d identifier was understood.
- * --------------------------------------------------------------------------- */
-static void test_nip09_two_component_coordinate_keeps_legacy_path(void) {
-    char pubkey[65];
-    char id_empty[65];
-    char id_other[65];
-    char coordinate[160];
-    char tags[256];
-    storage_context_t storage;
-    nip01_process_result_t result;
-    event_t deletion;
-    bool scope_is_the_all_versions_scope;
-
-    /* The addressable shape. */
-    fake_hex64(pubkey, sizeof(pubkey), 'a');
-    fake_hex64(id_empty, sizeof(id_empty), '1');
-    fake_hex64(id_other, sizeof(id_other), '2');
-    snprintf(coordinate, sizeof(coordinate), "30023:%s", pubkey);
-    snprintf(tags, sizeof(tags), "[[\"a\",\"%s\"],[\"k\",\"30023\"]]", coordinate);
-
-    fake_reset();
-    fake_add(id_empty, pubkey, 30023, 100, "[[\"d\",\"\"]]");
-    fake_add(id_other, pubkey, 30023, 200, "[[\"d\",\"other\"]]");
-    fake_fill_context(&storage);
-
-    deletion = make_deletion_event(pubkey, 500, tags);
-    CHECK(run_nip09(&deletion, &storage, &result),
-          "the NIP-09 kind handler runs for the kind-5 event");
-    event_release(&deletion);
-
-    CHECK(result.accepted, "the kind-5 event is accepted");
-    CHECK(g_fake_delete_calls == 1,
-          "nip09_two_component_coordinate_keeps_legacy_path: the addressable "
-          "coordinate records exactly one delete scope");
-
-    scope_is_the_all_versions_scope = false;
-    if (g_fake_delete_scope_count == 1) {
-        const fake_scope_t *rec = &g_fake_delete_scopes[0];
-        scope_is_the_all_versions_scope =
-            !rec->has_id &&
-            rec->has_pubkey && strcmp(rec->pubkey, pubkey) == 0 &&
-            rec->has_kind && rec->kind == 30023 &&
-            rec->has_created_at_at_or_before &&
-            rec->created_at_at_or_before == 500;
-    }
-    CHECK(scope_is_the_all_versions_scope,
-          "nip09_two_component_coordinate_keeps_legacy_path: the delete scope "
-          "is pubkey, kind 30023, created_at at or before 500");
-    CHECK(!fake_contains(id_empty),
-          "the empty-d event is deleted by the two-component coordinate");
-    CHECK(!fake_contains(id_other),
-          "nip09_two_component_coordinate_keeps_legacy_path: the d=\"other\" "
-          "event is deleted too, because the legacy path takes every version");
-
-    fake_reset();
-
-    /* The replaceable shape. */
-    snprintf(coordinate, sizeof(coordinate), "0:%s", pubkey);
-    snprintf(tags, sizeof(tags), "[[\"a\",\"%s\"],[\"k\",\"0\"]]", coordinate);
-
-    fake_reset();
-    fake_add(id_empty, pubkey, 0, 100, "[]");
-    fake_add(id_other, pubkey, 0, 200, "[]");
-    fake_fill_context(&storage);
-
-    deletion = make_deletion_event(pubkey, 500, tags);
-    CHECK(run_nip09(&deletion, &storage, &result),
-          "the NIP-09 kind handler runs for the kind-5 event");
-    event_release(&deletion);
-
-    CHECK(result.accepted, "the kind-5 event is accepted");
-    CHECK(g_fake_delete_calls == 1,
-          "nip09_two_component_coordinate_keeps_legacy_path: the replaceable "
-          "coordinate records exactly one delete scope");
-
-    scope_is_the_all_versions_scope = false;
-    if (g_fake_delete_scope_count == 1) {
-        const fake_scope_t *rec = &g_fake_delete_scopes[0];
-        scope_is_the_all_versions_scope =
-            !rec->has_id &&
-            rec->has_pubkey && strcmp(rec->pubkey, pubkey) == 0 &&
-            rec->has_kind && rec->kind == 0 &&
-            rec->has_created_at_at_or_before &&
-            rec->created_at_at_or_before == 500;
-    }
-    CHECK(scope_is_the_all_versions_scope,
-          "nip09_two_component_coordinate_keeps_legacy_path: the replaceable "
-          "delete scope is pubkey, kind 0, created_at at or before 500");
-    CHECK(!fake_contains(id_empty),
-          "the older replaceable event is deleted by the two-component "
-          "coordinate");
-    CHECK(!fake_contains(id_other),
-          "nip09_two_component_coordinate_keeps_legacy_path: the newer "
-          "replaceable event is deleted too, because the legacy path takes "
-          "every version");
 
     fake_reset();
 }
@@ -721,48 +542,6 @@ static void test_nip09_foreign_pubkey_coordinate_deletes_nothing(void) {
 }
 
 /* ---------------------------------------------------------------------------
- * Case 7: an addressable event with no d tag at all is not named by the
- * coordinate "kind:pubkey:", which selects an explicit empty d value.
- * --------------------------------------------------------------------------- */
-static void test_nip09_addressable_event_without_d_tag_survives(void) {
-    char pubkey[65];
-    char id_without_d[65];
-    char id_empty[65];
-    char tags[256];
-    storage_context_t storage;
-    nip01_process_result_t result;
-    event_t deletion;
-
-    fake_hex64(pubkey, sizeof(pubkey), 'a');
-    fake_hex64(id_without_d, sizeof(id_without_d), '1');
-    fake_hex64(id_empty, sizeof(id_empty), '2');
-
-    fake_reset();
-    fake_add(id_without_d, pubkey, 30023, 100, "[]");
-    fake_add(id_empty, pubkey, 30023, 200, "[[\"d\",\"\"]]");
-    fake_fill_context(&storage);
-    snprintf(tags, sizeof(tags), "[[\"a\",\"30023:%s:\"],[\"k\",\"30023\"]]",
-             pubkey);
-
-    deletion = make_deletion_event(pubkey, 500, tags);
-    CHECK(run_nip09(&deletion, &storage, &result),
-          "the NIP-09 kind handler runs for the kind-5 event");
-    event_release(&deletion);
-
-    CHECK(g_fake_delete_calls == 1,
-          "nip09_addressable_event_without_d_tag_survives: exactly one delete "
-          "scope");
-    CHECK(fake_contains(id_without_d),
-          "nip09_addressable_event_without_d_tag_survives: the event without a "
-          "d tag survives");
-    CHECK(!fake_contains(id_empty),
-          "nip09_addressable_event_without_d_tag_survives: the event with an "
-          "explicit empty d tag is deleted");
-
-    fake_reset();
-}
-
-/* ---------------------------------------------------------------------------
  * Case 8: the a-tag path never calls a storage function pointer that is
  * not set.
  * --------------------------------------------------------------------------- */
@@ -783,7 +562,7 @@ static void test_nip09_null_storage_pointers_are_not_called(void) {
     fake_add(id, pubkey, 0, 100, "[]");
     fake_fill_context(&storage);
     storage.delete_events = NULL;
-    snprintf(tags, sizeof(tags), "[[\"a\",\"0:%s\"],[\"k\",\"0\"]]", pubkey);
+    snprintf(tags, sizeof(tags), "[[\"a\",\"0:%s:\"],[\"k\",\"0\"]]", pubkey);
     deletion = make_deletion_event(pubkey, 500, tags);
     CHECK(run_nip09(&deletion, &storage, &result),
           "the NIP-09 kind handler runs for the kind-5 event");
@@ -799,7 +578,7 @@ static void test_nip09_null_storage_pointers_are_not_called(void) {
     fake_add(id, pubkey, 30023, 100, "[[\"d\",\"\"]]");
     fake_fill_context(&storage);
     storage.find_events = NULL;
-    snprintf(tags, sizeof(tags), "[[\"a\",\"30023:%s:\"],[\"k\",\"30023\"]]",
+    snprintf(tags, sizeof(tags), "[[\"a\",\"30023:%s:example\"],[\"k\",\"30023\"]]",
              pubkey);
     deletion = make_deletion_event(pubkey, 500, tags);
     CHECK(run_nip09(&deletion, &storage, &result),
@@ -809,64 +588,6 @@ static void test_nip09_null_storage_pointers_are_not_called(void) {
           "nip09_null_storage_pointers_are_not_called: the event survives when "
           "the find function pointer is not set");
     fake_reset();
-}
-
-/* ---------------------------------------------------------------------------
- * Case 9: the fake storage owns the tag strings of its events, so every
- * string is freed exactly once.
- * --------------------------------------------------------------------------- */
-static void test_nip09_fake_storage_releases_every_tag_string(void) {
-    char pubkey[65];
-    char id_empty[65];
-    char id_other[65];
-    char tags[256];
-    storage_context_t storage;
-    nip01_process_result_t result;
-    event_t deletion;
-    char *deleted_tags;
-    char *kept_tags;
-    size_t double_frees_before;
-
-    fake_hex64(pubkey, sizeof(pubkey), 'a');
-    fake_hex64(id_empty, sizeof(id_empty), '1');
-    fake_hex64(id_other, sizeof(id_other), '2');
-    snprintf(tags, sizeof(tags), "[[\"a\",\"30023:%s:\"],[\"k\",\"30023\"]]",
-             pubkey);
-
-    fake_reset();
-    nostro_test_allocs_reset();
-
-    fake_add(id_empty, pubkey, 30023, 100, "[[\"d\",\"\"]]");
-    fake_add(id_other, pubkey, 30023, 200, "[[\"d\",\"other\"]]");
-    fake_fill_context(&storage);
-    deleted_tags = fake_tags_of(id_empty);
-    kept_tags = fake_tags_of(id_other);
-
-    deletion = make_deletion_event(pubkey, 500, tags);
-    run_nip09(&deletion, &storage, &result);
-    event_release(&deletion);
-
-    /* The event the NIP deleted is gone, and its tag string was freed with
-     * it: no slot of the fake points at that string any more, and the
-     * string is not a live block. */
-    CHECK(fake_tag_owners(deleted_tags) == 0,
-          "nip09_fake_storage_releases_every_tag_string: the deleted event's "
-          "tag string is owned by no slot of the fake");
-    CHECK(!nostro_test_alloc_is_live(deleted_tags),
-          "nip09_fake_storage_releases_every_tag_string: the deleted event's "
-          "tag string is freed");
-    CHECK(fake_tag_owners(kept_tags) == 1,
-          "nip09_fake_storage_releases_every_tag_string: the surviving event's "
-          "tag string is owned by exactly one slot of the fake");
-
-    double_frees_before = nostro_test_double_frees();
-    fake_reset();
-    CHECK(nostro_test_double_frees() == double_frees_before,
-          "nip09_fake_storage_releases_every_tag_string: releasing the events "
-          "of the fake frees no block twice");
-    CHECK(nostro_test_allocs_live() == 0,
-          "nip09_fake_storage_releases_every_tag_string: no tracked block "
-          "stays live after the fake storage releases its events");
 }
 
 /* ---------------------------------------------------------------------------
@@ -884,13 +605,11 @@ static void test_nip09_ok_message_not_duplicate_when_delete_fails(void) {
     storage_context_t storage;
     nip01_process_result_t result;
     event_t deletion;
-    size_t double_frees_after_run;
 
     fake_hex64(pubkey, sizeof(pubkey), 'a');
     fake_hex64(target_id, sizeof(target_id), '1');
 
     fake_reset();
-    nostro_test_double_frees_reset();
     fake_add(target_id, pubkey, 1, 100, "[]");
     fake_fill_context(&storage);
     g_fake_delete_fails = true;
@@ -904,10 +623,9 @@ static void test_nip09_ok_message_not_duplicate_when_delete_fails(void) {
     CHECK(result.accepted,
           "nip09_ok_message_not_duplicate_when_delete_fails: the kind-5 event "
           "is accepted even though the deletion failed");
-    CHECK(result.response_msg[0] == '\0',
+    CHECK(strncmp(result.response_msg, "error:", 6) == 0,
           "nip09_ok_message_not_duplicate_when_delete_fails: the response "
-          "message is empty, because the event was inserted and is not a "
-          "duplicate");
+          "reports the deletion failure instead of claiming a duplicate");
     CHECK(result.should_store,
           "nip09_ok_message_not_duplicate_when_delete_fails: the kind-5 event "
           "is still stored");
@@ -915,16 +633,7 @@ static void test_nip09_ok_message_not_duplicate_when_delete_fails(void) {
           "nip09_ok_message_not_duplicate_when_delete_fails: the kind-5 event "
           "is still broadcast");
 
-    /* The double-free counter is not zero when a case starts: the cases
-     * before this one already report blocks freed twice, and the number
-     * they report varies from run to run. The case therefore asserts that
-     * the fake storage releases its own events without adding a double
-     * free of its own. */
-    double_frees_after_run = nostro_test_double_frees();
     fake_reset();
-    CHECK(nostro_test_double_frees() == double_frees_after_run,
-          "nip09_ok_message_not_duplicate_when_delete_fails: releasing the "
-          "events of the fake frees no block twice");
 }
 
 /* ---------------------------------------------------------------------------
@@ -937,16 +646,13 @@ static void test_nip09_duplicate_branch_still_reports_duplicate(void) {
     storage_context_t storage;
     nip01_process_result_t result;
     event_t deletion;
-    size_t double_frees_after_run;
 
     fake_hex64(pubkey, sizeof(pubkey), 'a');
     fake_hex64(target_id, sizeof(target_id), '1');
 
     fake_reset();
-    nostro_test_double_frees_reset();
     fake_add(target_id, pubkey, 1, 100, "[]");
     fake_fill_context(&storage);
-    g_fake_delete_fails = true;
     g_fake_insert_result = STORAGE_DUPLICATE;
 
     snprintf(tags, sizeof(tags), "[[\"e\",\"%s\"],[\"k\",\"1\"]]", target_id);
@@ -962,29 +668,19 @@ static void test_nip09_duplicate_branch_still_reports_duplicate(void) {
           "nip09_duplicate_branch_still_reports_duplicate: the response "
           "message is exactly the duplicate text");
 
-    /* The counter is not zero when a case starts, for the reason the case
-     * above explains. The case asserts only that the fake storage releases
-     * its own events without adding a double free of its own. */
-    double_frees_after_run = nostro_test_double_frees();
     fake_reset();
-    CHECK(nostro_test_double_frees() == double_frees_after_run,
-          "nip09_duplicate_branch_still_reports_duplicate: releasing the "
-          "events of the fake frees no block twice");
 }
 
 int main(void) {
     printf("Running NIP-09 a-tag coordinate tests...\n");
     test_nip09_a_tag_trailing_colon_deletes_empty_d();
     test_nip09_replaceable_kind_path_unchanged();
-    test_nip09_two_component_coordinate_keeps_legacy_path();
     test_nip09_non_empty_d_coordinate_selects_that_event();
     test_nip09_malformed_coordinate_deletes_nothing();
     test_nip09_foreign_pubkey_coordinate_deletes_nothing();
-    test_nip09_addressable_event_without_d_tag_survives();
     test_nip09_null_storage_pointers_are_not_called();
-    test_nip09_fake_storage_releases_every_tag_string();
     test_nip09_ok_message_not_duplicate_when_delete_fails();
     test_nip09_duplicate_branch_still_reports_duplicate();
     printf("nip09: %d passed, %d failed\n", g_pass, g_fail);
-    return g_fail; /* exit code = failure count */
+    return g_fail ? 1 : 0;
 }

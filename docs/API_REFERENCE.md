@@ -67,21 +67,20 @@ typedef struct {
 
 Multiple filters in one REQ are OR'd; criteria inside one filter are AND'd.
 
-### `tag_t` / `tags_array_t`
+### `tag_t`
 
 ```c
 typedef struct { char **elements; size_t count; size_t capacity; } tag_t;
-typedef struct { tag_t *tags; size_t count; } tags_array_t;
 ```
 
-### Memory management (`src/nostrogotho.h:161-222`)
+### Memory management (`src/nostrogotho.h`)
 
 | Alloc | Release fields only (stack object) | Free object + fields (heap object) |
 |---|---|---|
 | `event_t *event_alloc(void)` | `event_release(event_t*)` | `event_free(event_t*)` |
-| `filter_t *filter_alloc(void)` | `filter_release(filter_t*)` | `filter_free(filter_t*)` |
-| `tag_t *tag_alloc(size_t n)` | — (no public `tag_release`; static in `src/nostrogotho.c:188`) | `tag_free(tag_t*)` |
-| `tags_array_t *tags_array_alloc(size_t n)` | — | `tags_array_free(tags_array_t*)` |
+| `tag_t *tag_alloc(size_t n)` | — (no public `tag_release`; static in `src/nostrogotho.c`) | `tag_free(tag_t*)` |
+
+Filters are always stack-allocated and released with `filter_release(filter_t*)`, which frees the owned fields but not the struct.
 
 All free functions are NULL-safe. `event_release` / `filter_release` do NOT free the struct itself — use them for stack objects (e.g. `protocol_message_t` payloads filled by `json_parse_event()`).
 
@@ -96,7 +95,7 @@ if (!ev) return false;
 event_free(ev); // frees tags_json + content + struct
 
 filter_t stack_f; // filled by json_parse_filter()
-filter_release(&stack_f); // do NOT filter_free() a stack object
+filter_release(&stack_f); // do NOT free() a stack filter
 ```
 
 ---
@@ -109,7 +108,7 @@ Single authoritative struct. String fields are fixed-size buffers owned by the s
 typedef struct {
     char database_path[1024];   // default "./nostrogotho.sqlite"
     int port;                   // default 7447
-    char service_url[256];      // default "wss://relay.example.com" (MUST be changed)
+    char service_url[256];      // optional; defaults to empty
     int verbosity;              // log_verbosity_t 0-3, default 0; replaces old bool debug_logging
     int min_pow_difficulty;     // default 0 = disabled
     time_t created_at_lower_limit; // default 0 = disabled
@@ -143,7 +142,7 @@ Changing config — three supported ways (highest wins):
 
 ```c
 // 1. File: ./config.json (or --config path / CONFIG_PATH)
-{ "port": 7447, "service_url": "wss://relay.example.com",
+{ "port": 7447,
   "limits": { "max_query_limit": 500, "min_pow_difficulty": 0 } }
 
 // 2. Env: DATABASE_URL, SERVICE_URL, MIN_POW_DIFFICULTY,
@@ -155,7 +154,7 @@ Changing config — three supported ways (highest wins):
 //    -created-at-upper-limit  (src/main.c:print_usage)
 ```
 
-Validation notes (`src/relay/config.c:72-113`): `port` 1-65535; `verbosity` 0-3; limits non-negative with stated maxima; `database_path` non-empty; `service_url` non-empty and not the placeholder. NIP-42 auth is always on — there are no `nip42.*` toggles.
+Validation notes (`src/relay/config.c`): `port` 1-65535; `verbosity` 0-3; limits non-negative with stated maxima; `database_path` non-empty. `service_url` is optional and is used only where a public relay URL is needed. General NIP-42 authentication is optional and defaults to disabled (`nip42.enabled: false`); consider enabling it in production.
 
 NIPs read config read-only in lifecycle `init(const relay_config_t*, void*)` and should copy what they need into their static ctx (see template below).
 
@@ -250,7 +249,7 @@ NIP-26 delegation helpers used by the core (`src/nips/nip26.h`): `nip26_check_de
 
 ---
 
-## Protocol (`src/protocol/protocol.h`, `src/protocol/parser.h`, `src/protocol/filter_builder.h`, `src/json_util.h`)
+## Protocol (`src/protocol/protocol.h`, `src/protocol/parser.h`, `src/json_util.h`)
 
 ### Parsed messages
 
@@ -304,28 +303,9 @@ void protocol_free_string(char *str);
 
 NIP code builds frames with these and sends via `nip_env_send_json()` — never via Mongoose. Normal EVENT/REQ flow returns policy decisions; the relay core owns OK/EOSE/CLOSED framing. The sanctioned exception is NIP-42: its message-intercept MUST send `OK` for AUTH and MAY push `AUTH` challenges via `nip_env_send_json()`.
 
-### Filter builder (`src/protocol/filter_builder.h`)
-
-Fluent helper for constructing `filter_t` in tests/tools:
-
-```c
-filter_builder_t *filter_builder_new(void);
-filter_builder_t *filter_builder_ids(filter_builder_t*, const char **ids, size_t n);
-filter_builder_t *filter_builder_kinds(filter_builder_t*, const int *kinds, size_t n);
-filter_builder_t *filter_builder_authors(filter_builder_t*, const char **pubkeys, size_t n);
-filter_builder_t *filter_builder_d_tags(filter_builder_t*, const char **values, size_t n);
-filter_builder_t *filter_builder_k_tags(filter_builder_t*, const int *kinds, size_t n);
-filter_builder_t *filter_builder_tag(filter_builder_t*, const char *name, const char **values, size_t n);
-filter_builder_t *filter_builder_since(filter_builder_t*, time_t since);
-filter_builder_t *filter_builder_until(filter_builder_t*, time_t until);
-filter_builder_t *filter_builder_limit(filter_builder_t*, size_t limit);
-filter_t *filter_builder_build(filter_builder_t*); // heap filter; caller frees with filter_release()+free or filter_free()
-void filter_builder_free(filter_builder_t*);
-```
-
 ### JSON utilities (`src/json_util.h`)
 
-Low-level Nostr JSON: `json_array_parse()` / `json_array_free()`, `json_parse_filter()` / `json_parse_event()`, `json_builder_*` + `json_builder_dup()`, `json_serialize_event()` / `json_serialized_event_size()`. `JSON_BUILDER_BUFFER_SIZE` is 65536 — events that cannot serialize within it must be rejected before storage.
+Low-level Nostr JSON: `json_array_parse()` / `json_array_free()`, `json_parse_filter()` / `json_serialize_filter()`, `json_parse_event()`, `json_builder_*` + `json_builder_dup()`, `json_serialize_event()` / `json_serialized_event_size()`. `json_serialize_filter()` is the exact inverse of `json_parse_filter()`: the emitted object re-parses into an equivalent filter. `JSON_BUILDER_BUFFER_SIZE` is 65536 — events that cannot serialize within it must be rejected before storage.
 
 ---
 
@@ -558,8 +538,7 @@ void relay_hot_swap_capabilities(relay_t*);
 Transport owns the event loop only (`src/transport/server.h`):
 
 ```c
-bool server_run(int port, relay_t *relay);
-bool server_run_hot(int port, relay_t *relay, const char *published_module_path);
+bool server_run_impl(int port, relay_t *relay, bool hot, const char *published_module_path);
 void server_stop(relay_t *relay);
 void transport_send_json(struct mg_connection *connection, const char *json);
 ```

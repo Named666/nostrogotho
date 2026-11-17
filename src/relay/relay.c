@@ -72,7 +72,7 @@ static void send_notice(struct mg_connection *connection, const char *message) {
  * send_notice(); `reason` may be NULL (serialized as an empty string). */
 static void send_closed(struct mg_connection *connection, const char *sub,
                         const char *reason) {
-    char *closed = protocol_serialize_closed(sub, false, reason);
+    char *closed = protocol_serialize_closed(sub, reason);
     if (!closed) return;
     transport_send_json(connection, closed);
     protocol_free_string(closed);
@@ -1798,7 +1798,10 @@ static void handle_message(relay_t *relay, struct mg_connection *connection, str
 
     if (!proto_valid) {
         log_proto_warn(conn_id, "HANDLE_MESSAGE", "INVALID proto - %s", reject_reason);
-        if (reject_reason[0]) {
+        if (proto_msg.rejected_subscription_id) {
+            send_closed(connection, proto_msg.rejected_subscription_id, reject_reason);
+            free(proto_msg.rejected_subscription_id);
+        } else if (reject_reason[0]) {
             send_notice(connection, reject_reason);
         }
         if (proto_msg.has_rejected_event_id) {

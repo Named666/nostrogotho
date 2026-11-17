@@ -104,27 +104,35 @@ connection_session_t *connection_session_get_by_mg_connection(struct mg_connecti
     return NULL;
 }
 
-void connection_session_set_auth(connection_session_t *session, const char *pubkey) {
-    if (!session) return;
+bool connection_session_set_auth(connection_session_t *session, const char *pubkey) {
+    char *copy = NULL;
+    char **pubkeys = NULL;
+    if (!session) return false;
+    if (pubkey) {
+        copy = strdup(pubkey);
+        if (!copy) return false;
+        pubkeys = malloc(sizeof(*pubkeys));
+        if (!pubkeys) {
+            free(copy);
+            return false;
+        }
+        pubkeys[0] = copy;
+    }
     
     /* Clear existing pubkeys */
     for (size_t i = 0; i < session->auth_pubkeys_count; i++) {
         free(session->auth_pubkeys[i]);
     }
     free(session->auth_pubkeys);
+    session->auth_pubkeys = pubkeys;
+    session->auth_pubkeys_count = pubkey ? 1 : 0;
     
     if (pubkey) {
-        session->auth_pubkeys = malloc(sizeof(char *));
-        if (session->auth_pubkeys) {
-            session->auth_pubkeys[0] = strdup(pubkey);
-            session->auth_pubkeys_count = 1;
-        }
         session->auth_state = AUTH_STATE_AUTHENTICATED;
     } else {
-        session->auth_pubkeys = NULL;
-        session->auth_pubkeys_count = 0;
         session->auth_state = AUTH_STATE_NONE;
     }
+    return true;
 }
 
 const char *connection_session_get_auth_pubkey(connection_session_t *session) {
@@ -132,26 +140,30 @@ const char *connection_session_get_auth_pubkey(connection_session_t *session) {
 }
 
 /* Add an authenticated pubkey (supports multiple per NIP-42) */
-void connection_session_add_auth_pubkey(connection_session_t *session, const char *pubkey) {
-    if (!session || !pubkey) return;
+bool connection_session_add_auth_pubkey(connection_session_t *session, const char *pubkey) {
+    char *copy;
+    if (!session || !pubkey) return false;
     
     /* Dedupe: repeated AUTH from the same pubkey must not grow the list
      * unbounded (resource exhaustion via AUTH replay). */
     for (size_t i = 0; i < session->auth_pubkeys_count; i++) {
         if (session->auth_pubkeys[i] && strcmp(session->auth_pubkeys[i], pubkey) == 0) {
             session->auth_state = AUTH_STATE_AUTHENTICATED;
-            return;
+            return true;
         }
     }
 
     char **new_pubkeys = realloc(session->auth_pubkeys,
                                   (session->auth_pubkeys_count + 1) * sizeof(char *));
-    if (!new_pubkeys) return;
+    if (!new_pubkeys) return false;
     
     session->auth_pubkeys = new_pubkeys;
-    session->auth_pubkeys[session->auth_pubkeys_count] = strdup(pubkey);
+    copy = strdup(pubkey);
+    if (!copy) return false;
+    session->auth_pubkeys[session->auth_pubkeys_count] = copy;
     session->auth_pubkeys_count++;
     session->auth_state = AUTH_STATE_AUTHENTICATED;
+    return true;
 }
 
 /* Check if a pubkey is authenticated for this session */
@@ -177,11 +189,20 @@ const char *connection_session_get_auth_pubkey_at(connection_session_t *session,
     return session->auth_pubkeys[index];
 }
 
-void connection_session_set_challenge(connection_session_t *session, const char *challenge) {
-    if (!session) return;
+bool connection_session_set_challenge(connection_session_t *session, const char *challenge) {
+    char *copy = challenge ? strdup(challenge) : NULL;
+    if (!session) {
+        free(copy);
+        return false;
+    }
+    if (challenge && !copy) return false;
     free(session->challenge);
-    session->challenge = challenge ? strdup(challenge) : NULL;
-    if (challenge) session->auth_state = AUTH_STATE_CHALLENGED;
+    session->challenge = copy;
+    if (session->auth_pubkeys_count == 0) {
+        session->auth_state = copy && copy[0]
+            ? AUTH_STATE_CHALLENGED : AUTH_STATE_NONE;
+    }
+    return true;
 }
 
 const char *connection_session_get_challenge(connection_session_t *session) {

@@ -5,7 +5,7 @@
 /* Default configuration values */
 #define DEFAULT_DATABASE_PATH "./nostrogotho.sqlite"
 #define DEFAULT_PORT 7447
-#define DEFAULT_SERVICE_URL "wss://relay.example.com"
+#define DEFAULT_SERVICE_URL ""
 #define DEFAULT_VERBOSITY LOG_VERBOSITY_QUIET
 #define DEFAULT_MAX_SUBSCRIPTIONS 50
 /* 16 filters: a 3000-follow list needs ceil(3000/255)=12 author chunks in
@@ -83,6 +83,7 @@ void relay_config_init(relay_config_t *config) {
     config->ok_batch_size = DEFAULT_OK_BATCH_SIZE;
     config->ok_batch_timeout_us = DEFAULT_OK_BATCH_TIMEOUT_US;
     config->durable_writes = DEFAULT_DURABLE_WRITES;
+    config->nip42_enabled = false;
     config->threads_validation_workers = relay_config_default_validation_workers();
     config->threads_fanout_workers = DEFAULT_THREADS_FANOUT_WORKERS;
     config->hot_reload_enabled = false;
@@ -148,14 +149,6 @@ bool relay_config_validate(const relay_config_t *config, char *err,
     CHECK_RANGE(config->threads_fanout_workers, 0, 1, "threads.fanout_workers");
     if (!config->database_path[0]) {
         snprintf(err, errsz, "database: must not be empty");
-        return false;
-    }
-    if (!config->service_url[0]) {
-        snprintf(err, errsz, "service_url: must not be empty (required for NIP-42 authentication)");
-        return false;
-    }
-    if (strcmp(config->service_url, "wss://relay.example.com") == 0) {
-        snprintf(err, errsz, "service_url: must be set to this relay's public URL (still the placeholder)");
         return false;
     }
     return true;

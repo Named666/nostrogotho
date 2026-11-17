@@ -37,6 +37,7 @@ static struct {
     int max_limit;
     long long created_at_lower_limit;
     long long created_at_upper_limit;
+    bool auth_required;
 } nip11_config;
 
 static const char *nip11_information_document(void) {
@@ -108,9 +109,12 @@ static const char *nip11_information_document(void) {
         offset += (size_t) written;
         first = false;
     }
-    /* Writes require NIP-42 auth (see nip42_publication_policy_fn); advertise it. */
+    /* Report the configured general write-auth policy. */
     written = snprintf(information_document + offset, capacity - offset,
-                       "%s\"auth_required\":true,\"restricted_writes\":true}", first ? "" : ",");
+                       "%s\"auth_required\":%s,\"restricted_writes\":%s}",
+                       first ? "" : ",",
+                       nip11_config.auth_required ? "true" : "false",
+                       nip11_config.auth_required ? "true" : "false");
     if (written < 0 || offset + (size_t) written >= capacity) return "{}";
     offset += (size_t) written;
 
@@ -142,6 +146,7 @@ static void nip11_lifecycle_init(const relay_config_t *config, void *ctx) {
     nip11_config.max_limit = config->max_query_limit;
     nip11_config.created_at_lower_limit = (long long)config->created_at_lower_limit;
     nip11_config.created_at_upper_limit = (long long)config->created_at_upper_limit;
+    nip11_config.auth_required = config->nip42_enabled;
 }
 
 static void nip11_lifecycle_shutdown(void *ctx) {

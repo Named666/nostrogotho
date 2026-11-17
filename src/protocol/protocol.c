@@ -224,17 +224,15 @@ protocol_serialize_count(const char *subscription_id, unsigned long count) {
 /**
  * \brief           Serialize a `CLOSED` response
  * \param[in]       subscription_id: Subscription id
- * \param[in]       ok: `1` if clean close
  * \param[in]       reason: Human-readable reason
  * \return          Heap-allocated JSON string, `NULL` on failure
  */
 char*
-protocol_serialize_closed(const char *subscription_id, bool ok, const char *reason) {
+protocol_serialize_closed(const char *subscription_id, const char *reason) {
     json_builder_t builder;
     json_builder_start(&builder);
     json_builder_append_string(&builder, "CLOSED");
     json_builder_append_string(&builder, subscription_id != NULL ? subscription_id : "");
-    json_builder_append_bool(&builder, ok);
     json_builder_append_string(&builder, reason != NULL ? reason : "");
     return json_builder_dup(&builder);
 }

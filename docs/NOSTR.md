@@ -231,6 +231,15 @@ C: ["EVENT", {...}]
 S: ["OK", "event_id", true, ""]
 ```
 
+The relay keeps an outstanding challenge stable when it sends it again, so
+an AUTH event signed while a protected query is being rejected can still be
+accepted. The same challenge may authenticate multiple pubkeys on a connection.
+General authentication requirements are optional through `nip42.enabled` in
+the config file (default `false`; consider enabling it in production). Protected
+kind-4 messages and NIP-70 events remain gated when general authentication is
+disabled. `service_url` is optional; when set, the AUTH relay tag is checked
+against it.
+
 ### Gift Wrap (NIP-17) with Auth Hint (NIP-67)
 
 ```
@@ -264,6 +273,7 @@ S: ["EOSE", "sub1", ["auth", "challenge456"]]
 - **NIP-16**: Event treatment (replaceable kinds 0, 3, 10000-19999)
 - **NIP-17**: Private DMs (gift-wrap gating + auth hint)
 - **NIP-26**: Delegated signing (delegation tag validation)
+- **NIP-28**: Public chat channels (kinds 40-44): kind 40 `content` must be a JSON object; kinds 41/42/43 require at least one non-empty `e` tag (marker-agnostic, referents not resolved); kind 44 requires at least one non-empty `p` tag. Kind 41 is not replaceable per channel; events are stored and queried normally. General NIP-42 write gating applies when enabled.
 - **NIP-33**: Parameterized replaceable (addressable kinds 30000-39999)
 - **NIP-40**: Expiration timestamp (expiration tag)
 - **NIP-42**: Client auth (AUTH, kind 22242)
@@ -276,6 +286,7 @@ S: ["EOSE", "sub1", ["auth", "challenge456"]]
 ## See Also
 
 - [Nostr Protocol Spec](https://github.com/nostr-protocol/nostr)
+- [NIP-28 source](../thirdparty/nips/28.md) — public chat channels (kinds 40-44)
 - `docs/API_REFERENCE.md` — C API for protocol parsing/serialization
 - `src/protocol/protocol.h` — Implementation headers
 - `src/protocol/protocol.c` — Implementation

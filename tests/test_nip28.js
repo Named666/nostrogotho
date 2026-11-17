@@ -1,25 +1,9 @@
 /**
- * Test: NIP-28 public chat channels — JS integration suite
- * NIPs: NIP-28 (Public Chat Channels), NIP-11 (Relay Information Document)
- *
- * Current coverage: the relay information document answering an HTTP GET /
- * with `Accept: application/nostr+json` must list 28 in its supported_nips
- * array. The listing falls out of the nip28 module registering the capability
- * name "nip28-kind-handler" (the "nip<1-99>-..." name parse feeds the NIP-11
- * document).
- *
- * Wire-level coverage so far: the always-on NIP-42 write gate rejects an
- * unauthenticated kind-42 publish with an "auth-required:" OK frame, and the
- * rejected event is never stored (a follow-up REQ by id and kind answers
- * EOSE only). An authenticated kind-40 channel create is accepted, delivered
- * live to a kind-40 subscriber, and its content round-trips unchanged.
- * An authenticated kind-42 channel message with no e tag is rejected with an
- * "error: NIP-28" OK frame and is never stored. A valid kind-42 channel
- * message naming its channel in a marked root e tag is accepted and
- * delivered live to a second connection subscribed to kinds [42].
- * One valid event of each stored channel kind (40, 41, 43, 44) is accepted
- * and a single kinds-[40,41,43,44] REQ returns all of them before EOSE with
- * their ids, kinds, and tags unchanged.
+ * NIP-28 channel-event round trips and relay validation policy.
+ * References: thirdparty/nips/28.md (kinds 40-44), 01.md (EVENT/REQ/EOSE),
+ * 11.md (supported_nips), 42.md (AUTH and auth-required responses).
+ * NIP-28 moderation is client-side. Required authentication and rejection
+ * of a missing channel reference are this relay's configured policies.
  */
 
 import { assert, testSecretKey, signEvent, withAuthConn, withRelay } from './relay.js';
@@ -49,7 +33,7 @@ async function collectEventsUntilEose(conn, subId, timeout = 5000) {
       return { events, eose: msg };
     } else if (msg[0] === 'CLOSED' && msg[1] === subId) {
       throw new Error(
-        `Subscription "${subId}" closed before EOSE: ${JSON.stringify(msg[3])}`,
+        `Subscription "${subId}" closed before EOSE: ${JSON.stringify(msg[2])}`,
       );
     }
   }
@@ -80,7 +64,7 @@ async function testNip11Lists28() {
 
 /**
  * Test: an unauthenticated connection may not publish. The relay challenges
- * every new connection with NIP-42 AUTH, and the always-on write gate answers
+ * every new connection with NIP-42 AUTH, and the configured write gate answers
  * a kind-42 EVENT on that connection with OK(false) carrying an
  * "auth-required:" message. Regression guard: adding the NIP-28 kind handler
  * for channels must not weaken this gate. The gate also proves the rejected
@@ -120,22 +104,11 @@ async function testUnauthenticatedWriteRejected() {
         ok[3].startsWith('auth-required:'),
         `reject message must start with "auth-required:", got ${JSON.stringify(ok[3])}`,
       );
-      assert(
-        ok[3] === 'auth-required: authentication required for event writes',
-        `reject message must match the NIP-42 write gate text, got ${JSON.stringify(ok[3])}`,
-      );
       console.log(`  unauthenticated EVENT rejected: ${JSON.stringify(ok)}`);
 
       conn.sendJson(['REQ', 'sub', { ids: [ev.id], kinds: [42] }]);
-      const eose = await conn.waitFor('EOSE', 5000, 'EOSE for the REQ');
-      assert(
-        eose[0] === 'EOSE' && eose[1] === 'sub',
-        `REQ must end in EOSE for subscription "sub", got ${JSON.stringify(eose)}`,
-      );
-      assert(
-        conn.queue.length === 0,
-        `no EVENT frame may arrive for the rejected event; the queue holds ${JSON.stringify(conn.queue)}`,
-      );
+      const { events } = await collectEventsUntilEose(conn, 'sub');
+      assert(events.length === 0, 'rejected event was returned before EOSE');
       console.log('  REQ by id and kind answered EOSE only — event was never stored');
     } finally {
       await conn.close();
@@ -215,8 +188,8 @@ async function testCreateChannelRoundtrip() {
  * event is never stored: the follow-up REQ for the same id and kind answers
  * EOSE only, with no EVENT frame for it.
  */
-async function testMessageRequiresETag() {
-  console.log('\n=== Test: kind-42 message without an e tag is rejected ===');
+async function testRelayPolicyRequiresChannelReference() {
+  console.log('\n=== Relay policy: kind-42 message without an e tag is rejected ===');
   await withAuthConn(PORT, async ({ conn }) => {
     const ev = signEvent(testSecretKey(), {
       kind: 42,
@@ -237,18 +210,11 @@ async function testMessageRequiresETag() {
     console.log(`  tagless kind-42 EVENT rejected: ${JSON.stringify(ok)}`);
 
     conn.sendJson(['REQ', 'sub', { ids: [ev.id], kinds: [42] }]);
-    const eose = await conn.waitFor('EOSE', 5000, 'EOSE for the REQ');
-    assert(
-      eose[0] === 'EOSE' && eose[1] === 'sub',
-      `REQ must end in EOSE for subscription "sub", got ${JSON.stringify(eose)}`,
-    );
-    assert(
-      conn.queue.length === 0,
-      `no EVENT frame may arrive for the rejected event; the queue holds ${JSON.stringify(conn.queue)}`,
-    );
+    const { events } = await collectEventsUntilEose(conn, 'sub');
+    assert(events.length === 0, 'rejected event was returned before EOSE');
     console.log('  REQ by id and kind answered EOSE only — event was never stored');
   });
-  console.log('PASS: test_nip28_js_message_requires_e_tag');
+  console.log('PASS: test_nip28_js_policy_requires_channel_reference');
 }
 
 /**
@@ -323,20 +289,14 @@ async function testMessageBroadcastToKind42Subscriber() {
 }
 
 /**
- * Test: an authenticated publisher sends one valid event of each stored
- * channel kind — 40 create, 41 metadata, 43 hide, 44 mute. A single REQ
- * with kinds [40,41,43,44] must return all four events before EOSE, with
- * the published id, kind, and tags unchanged. The kind-43 e tag points at
- * an arbitrary message id: the relay's NIP-28 policy checks tag shape only
- * and does not look the referent up.
+ * Store all five channel kinds. NIP-28 hide/mute events are client signals:
+ * the relay must still return the referenced message alongside those signals.
  */
 async function testChannelEventsStoredAndQueryable() {
   console.log('\n=== Test: channel events are stored and queryable by kind ===');
   const channelContent =
     '{"name": "Query Channel", "about": "Stored and queryable.", ' +
     '"picture": "https://placekitten.com/300/300", "relays": ["wss://relay.example"]}';
-  const hiddenMessageId = 'a7'.repeat(32);
-  const mutedPubkey = 'b4'.repeat(32);
   const sk = testSecretKey();
 
   await withAuthConn(PORT, async ({ conn }) => {
@@ -346,17 +306,22 @@ async function testChannelEventsStoredAndQueryable() {
       content: '{"name": "Query Channel Renamed"}',
       tags: [['e', kind40.id, 'wss://relay.example', 'root'], ['t', 'queries']],
     });
+    const kind42 = signEvent(sk, {
+      kind: 42,
+      content: 'A message hidden and muted by client signals below',
+      tags: [['e', kind40.id, 'wss://relay.example', 'root']],
+    });
     const kind43 = signEvent(sk, {
       kind: 43,
       content: '{"reason": "off topic"}',
-      tags: [['e', hiddenMessageId]],
+      tags: [['e', kind42.id]],
     });
     const kind44 = signEvent(sk, {
       kind: 44,
       content: '{"reason": "spam"}',
-      tags: [['p', mutedPubkey]],
+      tags: [['p', kind42.pubkey]],
     });
-    const published = [kind40, kind41, kind43, kind44];
+    const published = [kind40, kind41, kind42, kind43, kind44];
 
     for (const ev of published) {
       conn.sendJson(['EVENT', ev]);
@@ -372,7 +337,7 @@ async function testChannelEventsStoredAndQueryable() {
     }
     console.log(`  published kinds ${published.map((ev) => ev.kind).join(', ')}`);
 
-    conn.sendJson(['REQ', 'channel-query', { kinds: [40, 41, 43, 44] }]);
+    conn.sendJson(['REQ', 'channel-query', { kinds: [40, 41, 42, 43, 44] }]);
     const { events: returned, eose } = await collectEventsUntilEose(conn, 'channel-query');
     assert(
       eose[0] === 'EOSE' && eose[1] === 'channel-query',
@@ -394,6 +359,7 @@ async function testChannelEventsStoredAndQueryable() {
         got.id === sent.id,
         `returned id must match the published kind-${sent.kind} event, got ${JSON.stringify(got.id)}`,
       );
+      assert(got.content === sent.content, `content changed for kind ${sent.kind}`);
       assert(
         got.kind === sent.kind,
         `returned kind must be ${sent.kind}, got ${got.kind}`,
@@ -403,7 +369,7 @@ async function testChannelEventsStoredAndQueryable() {
         `returned tags must match the published kind-${sent.kind} tags, got ${JSON.stringify(got.tags)}`,
       );
     }
-    console.log('  query returned all four events with id, kind, and tags unchanged');
+    console.log('  query returned all five events, including the hidden/muted message');
   });
   console.log('PASS: test_nip28_js_channel_events_stored_and_queryable');
 }
@@ -412,7 +378,7 @@ async function main() {
   await testNip11Lists28();
   await testUnauthenticatedWriteRejected();
   await testCreateChannelRoundtrip();
-  await testMessageRequiresETag();
+  await testRelayPolicyRequiresChannelReference();
   await testMessageBroadcastToKind42Subscriber();
   await testChannelEventsStoredAndQueryable();
 

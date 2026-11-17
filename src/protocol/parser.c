@@ -44,9 +44,15 @@ bool protocol_parse_client_message(const char *data, size_t length,
         filter_t *filters = NULL;
         size_t filter_count = 0;
 
-        if (!sub || strlen(sub) > (size_t)config->max_subscription_id_length || count < 3 ||
-            !protocol_collect_filters(values, count, &filters, &filter_count,
+        if (!sub || strlen(sub) > (size_t)config->max_subscription_id_length || count < 3) {
+            if (reject_reason && reason_size) {
+                snprintf(reject_reason, reason_size, "error: invalid filter");
+            }
+            goto cleanup;
+        }
+        if (!protocol_collect_filters(values, count, &filters, &filter_count,
                                       (size_t)config->max_filters_per_subscription)) {
+            out->rejected_subscription_id = strdup(sub);
             if (reject_reason && reason_size) {
                 snprintf(reject_reason, reason_size, "error: invalid filter");
             }
@@ -64,9 +70,15 @@ bool protocol_parse_client_message(const char *data, size_t length,
         filter_t *filters = NULL;
         size_t filter_count = 0;
 
-        if (!sub || strlen(sub) > (size_t)config->max_subscription_id_length || count < 3 ||
-            !protocol_collect_filters(values, count, &filters, &filter_count,
+        if (!sub || strlen(sub) > (size_t)config->max_subscription_id_length || count < 3) {
+            if (reject_reason && reason_size) {
+                snprintf(reject_reason, reason_size, "error: invalid filter");
+            }
+            goto cleanup;
+        }
+        if (!protocol_collect_filters(values, count, &filters, &filter_count,
                                       (size_t)config->max_filters_per_subscription)) {
+            out->rejected_subscription_id = strdup(sub);
             if (reject_reason && reason_size) {
                 snprintf(reject_reason, reason_size, "error: invalid filter");
             }
@@ -192,6 +204,7 @@ cleanup:
 void protocol_free_message(protocol_message_t *msg) {
     if (!msg) return;
 
+    free(msg->rejected_subscription_id);
     switch (msg->command) {
         case PROTOCOL_CMD_EVENT:
             event_release(&msg->payload.event.event);
