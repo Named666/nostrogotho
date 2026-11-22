@@ -17,10 +17,17 @@ typedef struct {
     br_x509_minimal_context *inner;
 } x509_insecure_t;
 
-struct aq_tls {
-    br_ssl_client_context cc;
+/* The X.509 engine is only needed during the handshake: it is a separate
+ * allocation, freed when the handshake completes (renegotiation is
+ * disabled, so the engine never asks for it again). */
+typedef struct {
     br_x509_minimal_context xc;
     x509_insecure_t xi;
+} aq_x509_t;
+
+struct aq_tls {
+    br_ssl_client_context cc;
+    aq_x509_t *xv;                               /* NULL once the handshake is done */
     aq_tls_backlog_t back;
     unsigned char iobuf[BR_SSL_BUFSIZE_MONO];    /* one buffer for both directions */
 };
@@ -211,33 +218,45 @@ void aq_tls_cleanup(void) {
 
 size_t aq_tls_anchor_count(void) { return n_tas; }
 size_t aq_tls_conn_bytes(void) { return sizeof(aq_tls_t); }
+size_t aq_tls_handshake_bytes(void) { return sizeof(aq_x509_t); }
 
 /* ------------------------------------------------------------- engine ---- */
 aq_tls_t *aq_tls_new(const char *host, bool ip_literal) {
     aq_tls_t *t = (aq_tls_t *) malloc(sizeof *t);
     if (!t) return NULL;
-    br_ssl_client_init_full(&t->cc, &t->xc, tas, n_tas);
+    t->xv = (aq_x509_t *) malloc(sizeof *t->xv);
+    if (!t->xv) { free(t); return NULL; }
+    br_ssl_client_init_full(&t->cc, &t->xv->xc, tas, n_tas);
     if (insecure) {
-        t->xi.vtable = &xi_vtable;
-        t->xi.inner = &t->xc;
-        br_ssl_engine_set_x509(&t->cc.eng, &t->xi.vtable);
+        t->xv->xi.vtable = &xi_vtable;
+        t->xv->xi.inner = &t->xv->xc;
+        br_ssl_engine_set_x509(&t->cc.eng, &t->xv->xi.vtable);
     }
+    /* A HelloRequest is refused (no_renegotiation alert), so the X.509
+     * engine is not needed after the first handshake (see aq_tls_state). */
+    br_ssl_engine_add_flags(&t->cc.eng, BR_OPT_NO_RENEGOTIATION);
     br_ssl_engine_set_buffer(&t->cc.eng, t->iobuf, sizeof t->iobuf, 0);
     memset(&t->back, 0, sizeof t->back);
     /* No SNI for an IP literal (RFC 6066 3); BearSSL then checks no name
      * either, which is why a wss:// IP literal needs insecure mode. */
-    if (!br_ssl_client_reset(&t->cc, ip_literal ? NULL : host, 0)) { free(t); return NULL; }
+    if (!br_ssl_client_reset(&t->cc, ip_literal ? NULL : host, 0)) { free(t->xv); free(t); return NULL; }
     return t;
 }
 
 void aq_tls_free(aq_tls_t *t) {
     if (!t) return;
     free(t->back.buf);
+    free(t->xv);
     free(t);
 }
 
 unsigned aq_tls_state(aq_tls_t *t) {
     unsigned s = br_ssl_engine_current_state(&t->cc.eng), r = 0;
+    if (t->xv && (s & (BR_SSL_SENDAPP | BR_SSL_RECVAPP))) {      /* handshake done: drop the X.509 engine */
+        br_ssl_engine_set_x509(&t->cc.eng, NULL);
+        free(t->xv);
+        t->xv = NULL;
+    }
     if (s & BR_SSL_CLOSED) r |= AQ_TLS_CLOSED;
     if (s & BR_SSL_SENDREC) r |= AQ_TLS_SENDREC;
     if (s & BR_SSL_RECVREC) r |= AQ_TLS_RECVREC;

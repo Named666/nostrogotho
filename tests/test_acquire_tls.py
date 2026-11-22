@@ -61,9 +61,11 @@ check("verified wss:// upstream: every event acquired", n == len(events), f"{n}/
 c = WS(r.port); evs, _ = c.req("b", {"ids": [e["id"] for e in big]}, timeout=10); c.close()
 check("messages larger than a TLS record arrive intact", sorted(e["content"] for e in evs) == sorted(e["content"] for e in big), len(evs))
 log = r.logtext()
-m = re.search(r"TLS \(BearSSL\) (\d+) bytes per wss:// connection", log)
+m = re.search(r"TLS \(BearSSL\) (\d+) bytes per wss:// connection \(\+(\d+) during its handshake\)", log)
 check("TLS bytes per connection logged", m is not None, log[-400:])
-if m: print(f"   TLS bytes per connection: {m.group(1)}")
+if m: print(f"   TLS bytes per connection: {m.group(1)} (+{m.group(2)} during the handshake)")
+check("X.509 context not kept after the handshake (< 21000 B per open connection)", m and int(m.group(1)) < 21000,
+      m and m.groups())
 check("trust anchors loaded from the configured CA file", "1 trust anchors from " + ca in log, log[-400:])
 check("the upstream saw our REQs over TLS", len(up.reqs()) >= 1 and not up.tls_errors, (len(up.reqs()), up.tls_errors))
 # reconnect: the upstream drops the TLS connection, a new event is published

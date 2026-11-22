@@ -1200,7 +1200,7 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
     for (int i = 0; i < n_sess; i++) any_tls |= sess[i].tls;
     if (any_tls) {
         if (!aq_tls_init(A.tls_ca_file, A.tls_insecure != 0)) return false;
-        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection\n", aq_tls_conn_bytes());
+        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection (+%zu during its handshake)\n", aq_tls_conn_bytes(), aq_tls_handshake_bytes());
     }
     fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s\n", n_sess, filter_body,
             targeted_on ? ", targeted by author interest" : "");

@@ -7,10 +7,12 @@
  * against the certificate (DNS names) and sent as SNI. acquire_tls_insecure
  * (tests only) accepts any chain and any name; validity dates still apply.
  *
- * Memory per TLS connection: one aq_tls_t (engine + X.509 context + one
- * BR_SSL_BUFSIZE_MONO I/O buffer), allocated when the socket opens and freed
- * when it closes, plus a ciphertext backlog that exists only while the
- * socket cannot write a record the engine has to send first.
+ * Memory per TLS connection: one aq_tls_t (engine + one BR_SSL_BUFSIZE_MONO
+ * I/O buffer), allocated when the socket opens and freed when it closes;
+ * during the handshake also the X.509 context (aq_tls_handshake_bytes),
+ * freed when it completes (renegotiation disabled); plus a ciphertext
+ * backlog that exists only while the socket cannot write a record the
+ * engine has to send first.
  *
  * Threading: everything here runs on the acquisition thread, except
  * aq_tls_init (startup, before that thread starts) and aq_tls_cleanup
@@ -37,8 +39,10 @@ size_t aq_tls_anchor_count(void);
  * ready to emit its ClientHello. NULL on OOM. */
 aq_tls_t *aq_tls_new(const char *host, bool ip_literal);
 void aq_tls_free(aq_tls_t *t);
-/* sizeof(aq_tls_t): the fixed bytes per TLS connection. */
+/* sizeof(aq_tls_t): the fixed bytes per open TLS connection; plus
+ * aq_tls_handshake_bytes while its handshake runs. */
 size_t aq_tls_conn_bytes(void);
+size_t aq_tls_handshake_bytes(void);
 
 /* Moving bytes through the engine (aq_tls_pump in acquire.c drives these). */
 enum { AQ_TLS_SENDREC = 1, AQ_TLS_RECVREC = 2, AQ_TLS_SENDAPP = 4, AQ_TLS_RECVAPP = 8, AQ_TLS_CLOSED = 16 };
