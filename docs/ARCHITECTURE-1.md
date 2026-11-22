@@ -735,6 +735,8 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       1/64 of query_cache_mb is not admitted (stats "big"). Single flight: identical
       concurrent misses under one generation wait for the leader. Bounded by
       query_cache_mb (16; LRU, one entry <= 1/8). tests/test_qcache.py.
+      Future: a seq-only (row-id) entry format would let big replies and
+      long author lists be cached; not done.
 - [x] Add bounded on-demand backfill on cache misses with coverage reporting.
       acquire_fetch_misses (default 1, with acquire = 1): a REQ naming <= 64
       event ids, or <= 64 authors for kinds 0 / 3 / 10002 only, that the
