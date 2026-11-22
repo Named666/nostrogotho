@@ -97,8 +97,23 @@ static bool nip17_plugin_eose_auth_hint(relay_conn_t *connection,
     return false;
 }
 
+/* NIP-42 off (nip42 = 0): nobody can authenticate, so no gift wrap could
+ * ever be served (NIP-17/59: only to the authenticated "p" recipient).
+ * Refuse to store them (NIP-59: relays may choose not to store gift wraps)
+ * instead of keeping unreadable, unattributable bytes: the sender's client
+ * sees OK false and uses the recipient's other kind-10050 relays. The same
+ * policy applies to events the acquirer imports. */
+static bool nip17_plugin_accept_publish(relay_conn_t *connection, const event_t *event,
+                                        char *reason, size_t reason_size, void *ctx) {
+    (void) connection; (void) ctx;
+    if (nip42_enabled() || (event->kind != 1059 && event->kind != 21059)) return true;
+    snprintf(reason, reason_size, "restricted: this relay does not accept gift wraps (no NIP-42 AUTH to protect them)");
+    return false;
+}
+
 static nip_plugin_t nip17_plugin = {
     .name = "nip17",
+    .accept_publish = nip17_plugin_accept_publish,
     .can_deliver = nip17_plugin_can_deliver,
     .accept_query = nip17_plugin_accept_query,
     .eose_auth_hint = nip17_plugin_eose_auth_hint,
