@@ -46,6 +46,7 @@ typedef struct {
 typedef struct {
     /* configuration (immutable after acquire_prepare) */
     char url[256], host[256], path[256];
+    bool v6;                                     /* host is an IPv6 literal (bracketed in Host:) */
     int port;
     int64_t relay_id;
     /* acquisition thread only */
@@ -264,7 +265,7 @@ static void send_close(sess_t *s, const char *sub) {
 }
 
 static void start_backfill_page(sess_t *s) {
-    if (A.backfill_jobs <= 0 || s->bf.reconcile_state != BF_ACTIVE || s->bf_open || s->bf_pending) return;
+    if (A.backfill_jobs <= 0 || A.max_subs_per_relay < 2 || s->bf.reconcile_state != BF_ACTIVE || s->bf_open || s->bf_pending) return;
     s->bf_open = true; s->bf_page_n = 0; s->bf_page_min = 0;
     s->bf_req_until = s->bf.until;
     send_req(s, SUB_BACK, s->bf.since, s->bf.until, A.backfill_limit);
@@ -282,7 +283,7 @@ static long long start_live(sess_t *s) {
 
 static void start_streams(sess_t *s) {
     long long since = start_live(s);
-    if (!s->have_live && A.backfill_jobs > 0 && s->bf.reconcile_state == BF_NONE) {
+    if (!s->have_live && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 && s->bf.reconcile_state == BF_NONE) {
         /* first contact: the history before the live window */
         memcpy(s->bf.fingerprint, filter_fp, 32);
         s->bf.since = 0; s->bf.until = since; s->bf.reconcile_state = BF_ACTIVE;
@@ -331,7 +332,7 @@ static void on_eose(sess_t *s, jstr_t sub) {
     s->resub_backoff_ms = 0;
     if (jl_tok_eq(sub, SUB_LIVE)) {
         s->live_eose = true;
-        if (s->live_hist_n >= A.backfill_limit && A.backfill_jobs > 0) {
+        if (s->live_hist_n >= A.backfill_limit && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2) {
             /* the live window held more than one page: backfill the rest */
             long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs : 0;
             if (floor < 0) floor = 0;
@@ -521,9 +522,9 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     ws_base64(rnd, 16, s->key);
     char req[1024];
     int n = snprintf(req, sizeof(req),
-                     "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "GET %s HTTP/1.1\r\nHost: %s%s%s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nostrogotho-acquire\r\n\r\n",
-                     s->path, s->host, s->port, s->key);
+                     s->path, s->v6 ? "[" : "", s->host, s->v6 ? "]" : "", s->port, s->key);
     if (n > 0 && (size_t) n < sizeof(req)) out_append(s, req, (size_t) n);
     out_flush(s);
     s->last_rx_ms = mono_ms();
@@ -673,11 +674,30 @@ static bool parse_url(sess_t *s) {
     const char *h = u + 5, *slash = strchr(h, '/');
     size_t hl = slash ? (size_t) (slash - h) : strlen(h);
     snprintf(s->path, sizeof(s->path), "%s", slash ? slash : "/");
-    const char *colon = memchr(h, ':', hl);
-    if (h[0] == '[') return false;               /* IPv6 literals: not in Phase B */
-    size_t nl = colon ? (size_t) (colon - h) : hl;
-    if (!nl || nl >= sizeof(s->host)) return false;
-    memcpy(s->host, h, nl); s->host[nl] = '\0';
+    const char *colon;
+    size_t nl;
+    s->v6 = h[0] == '[';
+    if (s->v6) {                                 /* ws://[2001:db8::1]:7447/ */
+        const char *rb = memchr(h, ']', hl);
+        if (!rb || rb == h + 1) return false;
+        nl = (size_t) (rb - h - 1);
+        if (nl >= sizeof(s->host)) return false;
+        for (size_t i = 0; i < nl; i++) {
+            char c = h[1 + i];
+            if (!(c == ':' || c == '.' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;                    /* no zone ids (%eth0) */
+        }
+        memcpy(s->host, h + 1, nl); s->host[nl] = '\0';
+        size_t rest = hl - nl - 2;               /* after ']' */
+        colon = rest ? rb + 1 : NULL;
+        if (colon && *colon != ':') return false;
+        nl += 2;                                 /* bracketed length, for the port math below */
+    } else {
+        colon = memchr(h, ':', hl);
+        nl = colon ? (size_t) (colon - h) : hl;
+        if (!nl || nl >= sizeof(s->host)) return false;
+        memcpy(s->host, h, nl); s->host[nl] = '\0';
+    }
     s->port = 80;
     if (colon) {
         char pb[8] = ""; size_t pl = hl - nl - 1;

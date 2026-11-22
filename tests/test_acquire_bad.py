@@ -39,12 +39,13 @@ def read_frames(conn, buf):
 
 
 class Fake:
-    def __init__(self, scripts, per_req=False):
+    def __init__(self, scripts, per_req=False, host="127.0.0.1"):
         self.scripts = scripts                # per connection (or per "ngl" REQ): list of steps
         self.per_req = per_req; self.ngl_reqs = 0
-        self.port = free_port(); self.conns = 0; self.reqs = []
-        self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.ls.bind(("127.0.0.1", self.port)); self.ls.listen(8)
+        self.conns = 0; self.reqs = []
+        self.ls = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET)
+        self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind((host, 0)); self.port = self.ls.getsockname()[1]; self.ls.listen(8)
         threading.Thread(target=self.accept, daemon=True).start()
 
     def accept(self):
@@ -132,4 +133,25 @@ log = cat.logtext()
 stats = [l for l in log.splitlines() if l.startswith("acquire: events=")]
 check("rejections counted, none refused", stats and " refused=0 " in stats[0] and " rejected=0 " not in stats[0]
       and " closed=0 " not in stats[0], stats)
+
+# IPv6 literal via the repeatable acquire_relay key; acquire_max_subs_per_relay = 1
+# leaves no room for the backfill REQ, so only the live stream may be opened.
+good4 = k.ev("good four over v6", 1, [], int(time.time()) - 1)
+try:
+    fake6 = Fake([[["EVENT", L, good4], ["EOSE", L]]], host="::1")
+except OSError as e:
+    fake6 = None; print("skip IPv6:", e)
+if fake6:
+    cat6 = Relay(f"acquire = 1\nacquire_relay = ws://[::1]:{fake6.port}\nacquire_relay = ws://[::1]:{fake6.port}/second\n"
+                 "acquire_max_subs_per_relay = 1\nacquire_backfill_jobs = 1\n")
+    t0 = time.monotonic()
+    def have6(eid):
+        c = WS(cat6.port); evs, _ = c.req("q", {"ids": [eid]}); c.close(); return len(evs)
+    while time.monotonic() - t0 < 15 and not (have6(good4["id"]) and fake6.conns >= 2): time.sleep(0.2)
+    check("IPv6 literal upstream (acquire_relay x2) stored its event", have6(good4["id"]) == 1 and fake6.conns >= 2, fake6.conns)
+    time.sleep(0.5)
+    subs = sorted({m[1] for m in fake6.reqs if m[0] == "REQ"})
+    check("acquire_max_subs_per_relay = 1: live REQ only, no backfill REQ", subs == ["ngl"], subs)
+    cat6.stop()
+
 sys.exit(summary())
