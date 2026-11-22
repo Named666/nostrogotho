@@ -760,8 +760,27 @@ outage does not block already-cached queries; no false global completeness.
 
 ### Phase E — Distribution (only after local proof)
 
-- [ ] Add local virtual shards and independent logical index partitions.
-- [ ] Add immutable segment format and verified snapshot transfer.
+- [~] Add local virtual shards and independent logical index partitions.
+      `src/ring.c`: 256-bit keyspaces (author = raw pubkey, event = raw id,
+      tag = SHA256("nip666:tag:v1" || name || 0x00 || value)), Chord
+      successor ownership, node tokens (7.2), and virtual shards = the 2^bits
+      (0..24) top-bit ranges of a keyspace, owned by the successor of their
+      last key (whole shards move; a split keeps owners when no token falls
+      inside). An author shard is a pubkey range of the existing
+      (pubkey, kind, created_at) index: no schema change. tests/test_ring.c.
+      Open: event/tag partitions have keys but no partitioned storage yet.
+- [~] Add immutable segment format and verified snapshot transfer.
+      `src/segment.c`: `--segment-export dir --shard B/S` writes one read
+      transaction's author shard as SHA-256-named pieces (<= 1 MiB of
+      NIP-01 event lines, canonical order pubkey, kind, created_at DESC, id)
+      plus a canonical manifest (q0, counts, id_digest = SHA256 of the ids in
+      order) named by its own hash; `--segment-verify` checks every piece,
+      id, signature, author range, count and the digest; `--segment-import
+      dir [--expect hash]` verifies first, then feeds the events through the
+      normal ingestion path (deletions / replacements re-derived), so the
+      importer's export of the shard has the same id_digest (7.5 step 8).
+      tests/test_segment.py. Open: the network transfer channel (pieces
+      move as files today) and catch-up streaming after q0 (7.5 step 7).
 - [ ] Add multi-provider DSHT discovery + node capability records.
 - [ ] Specify ownership membership/quorum profile, safe fencing and replica
       freshness before remote authoritative writes.

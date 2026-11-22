@@ -13,6 +13,7 @@
 #include "acquire.h"
 #include "projector.h"
 #include "qcache.h"
+#include "segment.h"
 
 static storage_context_t storage_ctx = {0};
 
@@ -173,6 +174,7 @@ int main(int argc, const char **argv) {
     bool config_required = false;
     int port = 7447;
     int min_pow = -1, lower_limit = -1, upper_limit = -1;     /* -1: from the config */
+    const char *seg_export = NULL, *seg_verify = NULL, *seg_import = NULL, *seg_shard = NULL, *seg_expect = NULL;
 
     if ((getenv("MIN_POW_DIFFICULTY") && (!parse_int(getenv("MIN_POW_DIFFICULTY"), &min_pow) || min_pow < 0)) ||
         (getenv("CREATED_AT_LOWER_LIMIT") && (!parse_int(getenv("CREATED_AT_LOWER_LIMIT"), &lower_limit) || lower_limit < 0)) ||
@@ -203,6 +205,16 @@ int main(int argc, const char **argv) {
         } else if (strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
             config_path = argv[++i];
             config_required = true;
+        } else if (strcmp(argv[i], "--segment-export") == 0 && i + 1 < argc) {
+            seg_export = argv[++i];
+        } else if (strcmp(argv[i], "--segment-verify") == 0 && i + 1 < argc) {
+            seg_verify = argv[++i];
+        } else if (strcmp(argv[i], "--segment-import") == 0 && i + 1 < argc) {
+            seg_import = argv[++i];
+        } else if (strcmp(argv[i], "--shard") == 0 && i + 1 < argc) {
+            seg_shard = argv[++i];
+        } else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) {
+            seg_expect = argv[++i];
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [-database path] [-port num] [-service-url url] [--debug] [--help]\n", argv[0]);
             printf("  -database path                 SQLite database (default: ./nostrogotho.sqlite)\n");
@@ -213,6 +225,10 @@ int main(int argc, const char **argv) {
             printf("  -min-pow bits                  Minimum NIP-13 difficulty\n");
             printf("  -created-at-lower-limit sec    Maximum accepted age, 0 disables\n");
             printf("  -created-at-upper-limit sec    Maximum accepted future offset, 0 disables\n");
+            printf("  --segment-export dir --shard B/S  Write virtual shard S of 2^B (author keyspace) as a\n"
+                   "                                 hash-verified NIP-666 segment, then exit\n");
+            printf("  --segment-verify dir [--expect sha256]  Verify a segment (pieces, ids, signatures), then exit\n");
+            printf("  --segment-import dir [--expect sha256]  Verify, then ingest a segment while serving\n");
             printf("  --help       Show this help message\n");
             return 0;
         } else {
@@ -220,6 +236,36 @@ int main(int argc, const char **argv) {
             return 1;
         }
     }
+
+    if (seg_export) {           /* offline, read-only snapshot of the store */
+        unsigned b = 0, s = 0;
+        char tail;
+        if (!seg_shard || sscanf(seg_shard, "%u/%u%c", &b, &s, &tail) != 2 || b > 24 || (b < 24 && s >= (1u << b))) {
+            fprintf(stderr, "--segment-export needs --shard B/S with 0 <= B <= 24 and S < 2^B\n");
+            return 1;
+        }
+        segment_info_t si;
+        ng_status_t st = segment_export(db_path ? db_path : "./nostrogotho.sqlite", (int) b, s, seg_export, &si);
+        if (st != NG_OK) {
+            fprintf(stderr, "segment export failed: %s\n", st == NG_E_INVALID ? "the directory already holds a segment" : ng_status_str(st));
+            return 1;
+        }
+        printf("segment %s: manifest %s shard %u/%u events %zu pieces %zu bytes %zu q0 %lld id_digest %s\n",
+               seg_export, si.manifest_sha256, s, b, si.events, si.pieces, si.bytes, si.q0, si.id_digest);
+        return 0;
+    }
+    if (seg_verify) {
+        if (!crypto_init()) return 1;
+        segment_info_t si;
+        const char *why = NULL;
+        ng_status_t st = segment_verify(seg_verify, seg_expect, &si, NULL, NULL, &why);
+        if (st != NG_OK) printf("segment %s: INVALID: %s\n", seg_verify, why ? why : ng_status_str(st));
+        else printf("segment %s: OK manifest %s shard %u/%d events %zu pieces %zu q0 %lld id_digest %s\n",
+                    seg_verify, si.manifest_sha256, si.shard, si.bits, si.events, si.pieces, si.q0, si.id_digest);
+        crypto_deinit();
+        return st == NG_OK ? 0 : 1;
+    }
+    if (seg_import) segment_import_request(seg_import, seg_expect);
 
     if (!load_config(config_path, config_required)) return 1;
     if (!apply_config(service_url && *service_url ? service_url : NULL, min_pow, lower_limit, upper_limit)) return 1;

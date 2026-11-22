@@ -48,6 +48,7 @@
 #include "ngb_outbox.h"
 #include "ngb_workers.h"
 #include "acquire.h"
+#include "segment.h"
 #include "projector.h"
 #include "qcache.h"
 #include "ngb_writer.h"
@@ -328,11 +329,13 @@ bool server_run(int port) {
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
         if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
+        if (srv && ok && segment_import_requested() && !segment_import_begin()) ok = false;   /* --segment-import */
         fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d writer=1 backlog=%d\n",
                 port, n_loops, n_shards, ngws_listen_backlog(&cfg));
         ok = ok && srv && ngws_server_run(srv);
     }
 
+    segment_import_stop();      /* like acquire: before the workers and writer stop */
     acquire_stop();             /* its last EVENTs still reach the workers and writer */
     projector_stop();
     ngb_writer_stop();          /* still hands broadcasts to the workers */
