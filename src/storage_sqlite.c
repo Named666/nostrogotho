@@ -65,6 +65,27 @@ static const char *const ps_sql[PS_COUNT] = {
                         " failures = CASE WHEN ?3 THEN 0 ELSE failures + 1 END,"
                         " health = CASE WHEN ?3 THEN 1 ELSE -1 END, source_policy = coalesce(?4, source_policy)"
                         " WHERE relay_id = ?1",
+    /* Social projections (storage_project.c). */
+    [PS_PJ_OUTBOX_SEL] = "SELECT seq, event_id, operation FROM projection_outbox WHERE seq > ?1 ORDER BY seq LIMIT ?2",
+    [PS_PJ_EVENT] = "SELECT pubkey, kind, created_at, tags FROM event WHERE id = ?",
+    [PS_PJ_FOLLOW_CLEAR] = "DELETE FROM follow_edge WHERE follower = ?",
+    [PS_PJ_FOLLOW_ADD] = "INSERT INTO follow_edge (follower, followed, event_id) VALUES (?1, ?2, ?3)"
+                         " ON CONFLICT(follower, followed) DO UPDATE SET event_id = ?3",
+    [PS_PJ_AR_CLEAR] = "DELETE FROM author_relay WHERE pubkey = ?1 AND evidence_kind = ?2",
+    [PS_PJ_AR_ADD] = "INSERT INTO author_relay (pubkey, relay_id, direction, evidence_kind, evidence_event_id, observed_at)"
+                     " VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(pubkey, relay_id, direction, evidence_kind)"
+                     " DO UPDATE SET evidence_event_id = ?5, observed_at = max(observed_at, ?6)",
+    [PS_PJ_REF_ADD] = "INSERT OR IGNORE INTO event_ref (target, rel, source, created_at) VALUES (?, ?, ?, ?)",
+    [PS_PJ_DEL_FOLLOW] = "DELETE FROM follow_edge WHERE event_id = ?",
+    [PS_PJ_DEL_AR] = "DELETE FROM author_relay WHERE evidence_event_id = ? AND evidence_kind IN (1, 2)",
+    [PS_PJ_DEL_REF] = "DELETE FROM event_ref WHERE source = ?",
+    [PS_PJ_TRIM] = "DELETE FROM projection_outbox WHERE seq < ?",
+    [PS_PJ_CKPT_GET] = "SELECT applied_seq FROM projection_checkpoint WHERE projection = 'social' AND partition_id = 0",
+    [PS_PJ_CKPT_PUT] = "INSERT INTO projection_checkpoint (projection, partition_id, applied_seq) VALUES ('social', 0, ?1)"
+                       " ON CONFLICT(projection, partition_id) DO UPDATE SET applied_seq = ?1",
+    [PS_PJ_OBS_AR] = "INSERT INTO author_relay (pubkey, relay_id, direction, evidence_kind, evidence_event_id, observed_at)"
+                     " SELECT pubkey, ?2, 2, 4, NULL, ?3 FROM event WHERE id = ?1"
+                     " ON CONFLICT(pubkey, relay_id, direction, evidence_kind) DO UPDATE SET observed_at = max(observed_at, ?3)",
 };
 static NG_THREAD_LOCAL sqlite3_stmt *ps[PS_COUNT];
 
@@ -91,6 +112,8 @@ static const char *db_sync = "FULL";
 void storage_set_sync_full(bool full) { db_sync = full ? "FULL" : "NORMAL"; }
 static bool db_search = true;
 void storage_set_search(bool on) { db_search = on; }
+bool ngdb_proj_on = false;
+void storage_set_projections(bool on) { ngdb_proj_on = on; }
 bool ngdb_search_enabled(void) { return db_search; }
 static int db_tag_cap = NG_TAG_CAP_DEFAULT;
 static char db_tag_letters[64] = SQ_TAG_LETTERS_DEFAULT;
@@ -596,6 +619,7 @@ static bool storage_init_sqlite3(const char *dsn) {
 
     if (!exec_or_close(schema_sql)) return false;
     if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    if (!ngdb_proj_schema(ngdb_proj_on)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag
      * conditions are JSON checks); storage_read.c drives tag filters from
      * memidx. tag_index = sqlite: the tag table. */
@@ -790,4 +814,6 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->cursor_get = ngdb_cursor_get;
     ctx->cursor_put = ngdb_cursor_put;
     ctx->relay_status = ngdb_relay_status;
+    ctx->project_step = ngdb_project_step;
+    ctx->interest = ngdb_interest;
 }

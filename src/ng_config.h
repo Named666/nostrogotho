@@ -111,6 +111,13 @@ typedef struct {
     int reconnect_min_ms;       /* acquire_reconnect_min_ms: first reconnect delay */
     int reconnect_max_ms;       /* acquire_reconnect_max_ms: backoff cap */
     int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: resume since = cursor - overlap */
+    /* targeted subscriptions (Phase C): authors of interest = these roots
+     * and whom they follow, asked of the relays their relay evidence names */
+    char interest[NG_ACQ_MAX_RELAYS * 65]; /* acquire_interest (repeatable): hex pubkeys, comma-separated */
+    int interest_max;           /* acquire_interest_max: authors of interest kept */
+    int interest_refresh_secs;  /* acquire_interest_refresh_secs: recompute the per-relay author lists */
+    int authors_per_req;        /* acquire_authors_per_req: authors in one targeted REQ */
+    int targeted_lookback_secs; /* acquire_targeted_lookback_secs: first since of a new author set */
 } ng_acquire_t;
 
 /* Cross-key check of the acquire block (pure): NG_OK when off, or when on
@@ -147,6 +154,7 @@ typedef struct {
     ng_relay_info_t info;       /* identity and policy (see ng_relay_info_t) */
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */
     ng_acquire_t acquire;       /* upstream acquisition (see ng_acquire_t) */
+    int projections;            /* projections: social projections without acquire (1); acquire = 1 implies on */
 } ng_config_t;
 
 /* Process-wide relay info, like ng_limits: set once at startup. */

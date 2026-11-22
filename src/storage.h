@@ -322,6 +322,16 @@ typedef struct storage_context {
     ng_status_t (*cursor_get)(int64_t relay_id, const char *stream_id, storage_cursor_t *out);
     ng_status_t (*cursor_put)(int64_t relay_id, const char *stream_id, const storage_cursor_t *c);
     ng_status_t (*relay_status)(int64_t relay_id, int64_t now, bool connected, const char *error);
+
+    /* Social projections (Phase C; writer thread, inside its batch).
+     * project_step: apply up to max queued changes, advancing the
+     * 'social' checkpoint; the count applied (max: more may wait), -1 on
+     * error (rolled back to before the step). interest: per relay, the
+     * authors of interest (roots + their follows) whose relay evidence
+     * names it, or every relay when none does; lists[i] malloc'd. */
+    int (*project_step)(int max, int64_t *applied_seq);
+    ng_status_t (*interest)(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel,
+                            char **lists, int *counts);
 } storage_context_t;
 
 /* ============================================================================
@@ -347,6 +357,9 @@ void storage_set_sync_full(bool full);
 /* NIP-50 full-text index (default on). Off: init drops the index and its
  * triggers (re-enabling rebuilds it from the stored events). */
 void storage_set_search(bool on);
+/* Social projections on (change-capture triggers, rebuild when switched
+ * on). Startup only, before init(). */
+void storage_set_projections(bool on);
 /* NIP-01 tag index scope: only tags named by a letter in `letters`
  * (NULL = keep; default "epaqtdhk", "*" = all 52) are indexed, at most
  * max_per_event per event (default NG_TAG_CAP_DEFAULT). Filters on other

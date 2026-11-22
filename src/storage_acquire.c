@@ -199,7 +199,10 @@ ng_status_t ngdb_source_observe(const char *event_id, int64_t relay_id, int64_t 
     sqlite3_bind_blob(st, 1, idb, 32, SQLITE_STATIC);
     sqlite3_bind_int64(st, 2, relay_id);
     sqlite3_bind_int64(st, 3, now);
-    return step_done(st);
+    ng_status_t r = step_done(st);
+    /* observed-source evidence for the author (projections, Phase C) */
+    if (r == NG_OK && ngdb_proj_on) r = ngdb_observed_author(idb, relay_id, now);
+    return r;
 }
 
 ng_status_t ngdb_cursor_get(int64_t relay_id, const char *stream_id, storage_cursor_t *out) {

@@ -77,6 +77,10 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.reconnect_min_ms = 1000;
     cfg->acquire.reconnect_max_ms = 300000;
     cfg->acquire.cursor_overlap_secs = 60;
+    cfg->acquire.interest_max = 2000;
+    cfg->acquire.interest_refresh_secs = 60;
+    cfg->acquire.authors_per_req = 200;
+    cfg->acquire.targeted_lookback_secs = 7 * 86400;
 }
 
 /* Bounds of the i-th comma-separated entry of list, trimmed; false if none. */
@@ -120,6 +124,13 @@ ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays) {
         }
     }
     if (n_relays) *n_relays = n;
+    for (int i = 0;; i++) {                     /* acquire_interest: 64-hex pubkeys */
+        const char *b; size_t len;
+        if (!list_item(a->interest, i, &b, &len)) break;
+        if (len != 64) return NG_E_INVALID;
+        for (size_t k = 0; k < 64; k++)
+            if (!((b[k] >= '0' && b[k] <= '9') || (b[k] >= 'a' && b[k] <= 'f'))) return NG_E_INVALID;
+    }
     if (!a->enabled) return NG_OK;
     if (n == 0) return NG_E_INVALID;
     if (n > a->max_connections) return NG_E_RANGE;
@@ -229,6 +240,12 @@ static const cfg_key_t keys[] = {
     { "acquire_reconnect_min_ms", K_INT, 10, 3600000,                  F(acquire.reconnect_min_ms) },
     { "acquire_reconnect_max_ms", K_INT, 10, 86400000,                 F(acquire.reconnect_max_ms) },
     { "acquire_cursor_overlap_secs", K_INT, 0, 86400,                  F(acquire.cursor_overlap_secs) },
+    { "acquire_interest",   K_APPEND,  0, sizeof(((ng_acquire_t *) 0)->interest), F(acquire.interest) },
+    { "acquire_interest_max", K_INT,   1, 20000,                         F(acquire.interest_max) },
+    { "acquire_interest_refresh_secs", K_INT, 1, 86400,                 F(acquire.interest_refresh_secs) },
+    { "acquire_authors_per_req", K_INT, 1, 1000,                         F(acquire.authors_per_req) },
+    { "acquire_targeted_lookback_secs", K_INT, 0, 365 * 86400,          F(acquire.targeted_lookback_secs) },
+    { "projections",        K_INT,     0, 1,                             F(projections) },
 };
 #undef F
 

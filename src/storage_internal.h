@@ -27,7 +27,9 @@ extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */
 enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_TAG_OVERFLOW,
-       PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS, PS_COUNT };
+       PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS,
+       PS_PJ_OUTBOX_SEL, PS_PJ_EVENT, PS_PJ_FOLLOW_CLEAR, PS_PJ_FOLLOW_ADD, PS_PJ_AR_CLEAR, PS_PJ_AR_ADD, PS_PJ_REF_ADD,
+       PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR, PS_COUNT };
 /* Tag index rows per multi-row INSERT step (PS_TAG_INSERT_CHUNK). */
 #define TAG_CHUNK 4
 
@@ -49,6 +51,14 @@ ng_status_t ngdb_cursor_put(int64_t relay_id, const char *stream_id, const stora
 ng_status_t ngdb_relay_status(int64_t relay_id, int64_t now, bool connected, const char *error);
 /* Create / check the acquisition tables (storage_sqlite.c init). */
 bool ngdb_acq_schema(void);
+/* Social projections (storage_project.c): tables always; change-capture
+ * triggers only when enabled (rebuilding when they were absent). */
+bool ngdb_proj_schema(bool enabled);
+extern bool ngdb_proj_on;
+int ngdb_project_step(int max, int64_t *applied_seq);
+ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_t now);
+ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel,
+                          char **lists, int *counts);
 
 void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, size_t cap);
 
