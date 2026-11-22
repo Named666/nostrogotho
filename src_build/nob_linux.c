@@ -80,7 +80,8 @@ static void common_flags(Cmd *cmd)
                    "-isystem", THIRD_PARTY_FOLDER"usockets/src",
                    "-isystem", THIRD_PARTY_FOLDER"secp256k1/include",
                    "-isystem", THIRD_PARTY_FOLDER"secp256k1",
-                   "-isystem", THIRD_PARTY_FOLDER"secp256k1/src");
+                   "-isystem", THIRD_PARTY_FOLDER"secp256k1/src",
+                   "-isystem", THIRD_PARTY_FOLDER"bearssl/inc");
 }
 
 /* Vendored code (thirdparty/, see VENDOR.md): compiled to objects with its
@@ -163,6 +164,42 @@ static bool vendor_objects(const char *dir, const char *const *srcs, size_t n, b
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
+/* BearSSL (TLS client for wss:// upstreams): its ~280 TUs compiled once per
+ * variant (rebuilt only when a source is newer than its object) into a
+ * static archive, so the link keeps only what the client profile uses. */
+#include "bearssl_sources.h"
+static const char *const BEARSSL_VENDOR[] = { BEARSSL_SOURCES };
+static bool bearssl_lib(const char *dir, Cmd *out)
+{
+    const char *bdir = nob_temp_sprintf("%s/bearssl", dir);
+    const char *lib = nob_temp_sprintf("%s/libbearssl.a", dir);
+    if (!nob_mkdir_if_not_exists(dir) || !nob_mkdir_if_not_exists(bdir)) return false;
+    Cmd cmd = {0}, ar = {0};
+    nob_cmd_append(&ar, "ar", "rcs", lib);
+    bool changed = !nob_file_exists(lib);
+    Nob_Procs procs = {0};
+    for (size_t i = 0; i < COUNT(BEARSSL_VENDOR); i++) {
+        const char *base = path_name(BEARSSL_VENDOR[i]);
+        const char *obj = nob_temp_sprintf("%s/%.*s.o", bdir, (int) (strlen(base) - 2), base);
+        nob_cmd_append(&ar, obj);
+        if (nob_needs_rebuild1(obj, BEARSSL_VENDOR[i]) == 0) continue;
+        changed = true;
+        cmd.count = 0;
+        vendor_flags(&cmd);
+        nob_cmd_append(&cmd, "-I"THIRD_PARTY_FOLDER"bearssl/inc", "-I"THIRD_PARTY_FOLDER"bearssl/src",
+                       "-c", BEARSSL_VENDOR[i], "-o", obj);
+        if (!nob_cmd_run(&cmd, .async = &procs, .max_procs = 8)) return false;
+    }
+    if (!nob_procs_flush(&procs)) return false;
+    if (changed) {
+        nob_delete_file(lib);
+        if (!nob_cmd_run(&ar)) return false;
+    }
+    free(cmd.items); free(ar.items);
+    nob_cmd_append(out, lib);
+    return true;
+}
+
 int main(void)
 {
     Cmd cmd = {0};
@@ -182,6 +219,7 @@ int main(void)
         if (!append_nips(&cmd)) return 1;
         if (!vendor_objects(objdir, CORE_VENDOR, COUNT(CORE_VENDOR), false, &cmd)) return 1;
         if (!vendor_objects(objdir, US_VENDOR, COUNT(US_VENDOR), false, &cmd)) return 1;
+        if (!bearssl_lib(objdir, &cmd)) return 1;
         nob_cmd_append(&cmd, "-lpthread", "-lm", "-ldl");
         if (!cmd_run(&cmd)) return 1;
     }

@@ -6,7 +6,25 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
 |---|---|---|---|---|
 | uSockets/ | https://github.com/uNetworking/uSockets | 166a048 | v0.8.x | src/ (epoll backend; SSL/QUIC/io_uring/libuv sources removed, built with -DLIBUS_NO_SSL), LICENSE (Apache-2.0) |
 | secp256k1/ | https://github.com/bitcoin-core/secp256k1 | a9a61831bdcd97475e200a4bdd1ebed641f7268d (2026-08-30) | master | include/, src/, COPYING (MIT) |
+| bearssl/ | https://bearssl.org | release tarball bearssl-0.6.tar.gz, sha256 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14 | 0.6 | src/, inc/, LICENSE.txt (MIT), README.txt |
 | sqlite3.c/.h | https://sqlite.org amalgamation | 3.54.1 (zip sha3-256 92281c86…e30, matches sqlite.org) | 3.54.1 | sqlite3.c, sqlite3.h (public domain) |
+
+## BearSSL
+- Upstream: https://bearssl.org/bearssl-0.6.tar.gz (latest release, 2018-08-14)
+- sha256: 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14
+- License: MIT (thirdparty/bearssl/LICENSE.txt)
+- Vendored: src/ and inc/ unmodified (no local patches); the T0 compiler,
+  tools, tests, samples and the upstream Makefile are not kept (the generated
+  T0 outputs are already in src/).
+- Built by nob: `src_build/bearssl_sources.h` lists every TU; `nob_linux.c`
+  compiles them into `build/obj<suffix>/libbearssl.a` (vendor flags, rebuilt
+  only when a source changes) and links the archive, so only the client
+  profile actually referenced ends up in build/main. `nob_win.c` builds the
+  same archive for Windows (MSVC cl/lib, or a GCC-compatible $CC/$AR).
+- Used only by the acquirer (outbound wss:// client). Client-facing TLS stays
+  at the reverse proxy (nginx); there is no server-side TLS.
+- Update: replace src/ and inc/, regenerate bearssl_sources.h
+  (`find thirdparty/bearssl/src -name '*.c' | sort`), update the hash above.
 
 thirdparty/nips is still a gitlink to the NIPs spec fork (not needed to build).
 
