@@ -1,0 +1,768 @@
+/* acquire - see acquire.h. */
+#include "acquire.h"
+
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+#include "crypto.h"
+#include "json_lite.h"
+#include "libusockets.h"
+#include "internal/internal.h"          /* LIBUS_SOCKET_READABLE/WRITABLE for read pausing */
+#define AQ_READABLE ((int) LIBUS_SOCKET_READABLE)
+#define AQ_WRITABLE ((int) LIBUS_SOCKET_WRITABLE)
+#include "ngb_conn.h"
+#include "ngb_workers.h"
+#include "ngb_writer.h"
+#include "platform/ng_alloc.h"
+#include "platform/ng_atomic.h"
+#include "relay_conn_internal.h"
+#include "relay_core.h"
+#include "storage.h"
+#include "ws_proto.h"
+
+#define TICK_MS        100
+#define PERSIST_MS     1000
+#define PING_MS        60000
+#define SOCK_TIMEOUT_S 300          /* nothing received for this long: reconnect */
+#define HS_MAX         8192         /* upstream handshake response bytes */
+#define SUB_LIVE       "ngl"
+#define SUB_BACK       "ngb"
+
+enum { S_IDLE = 0, S_CONNECTING, S_HANDSHAKE, S_OPEN };
+enum { BF_NONE = 0, BF_ACTIVE = 1, BF_DONE = 2 };
+
+/* The connection-like producer the worker sees for one upstream socket.
+ * Freed by its last reference (vc_destroy); the session it names is static. */
+typedef struct {
+    ng_conn_t c;                    /* must be first */
+    int sess;
+    ng_atomic_int inflight;         /* EVENTs queued to the worker without an answer yet */
+} vconn_t;
+
+typedef struct {
+    /* configuration (immutable after acquire_prepare) */
+    char url[256], host[256], path[256];
+    int port;
+    int64_t relay_id;
+    /* acquisition thread only */
+    struct us_socket_t *s;
+    int state;
+    vconn_t *vc;
+    char key[32];
+    unsigned char *rbuf; size_t rlen, rcap;      /* handshake bytes / partial frame */
+    unsigned char *msg; size_t mlen, mcap;       /* fragmented message */
+    bool in_msg;
+    char *obuf; size_t olen, ocap;               /* output the kernel did not take */
+    long long next_connect_ms, last_rx_ms, last_ping_ms, last_persist_ms, sec_start_ms;
+    int backoff_ms;
+    bool paused, paused_rate;
+    size_t sec_bytes;
+    storage_cursor_t live, bf;                   /* durable state as last persisted */
+    bool have_live;
+    long long live_sent_max;                     /* newest created_at sent on this socket (live) */
+    long long live_req_wall;                     /* wall clock when the live REQ was sent */
+    bool live_eose, live_open;
+    int live_hist_n; long long live_hist_min;    /* events before the live EOSE */
+    bool bf_open;
+    int bf_page_n; long long bf_page_min, bf_req_until, bf_next_until;
+    bool bf_pending;                             /* a finished page waits for its OKs before persisting */
+    int bf_pending_state;
+    /* any thread */
+    ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
+} sess_t;
+
+static ng_acquire_t A;
+static sess_t sess[NG_ACQ_MAX_RELAYS];
+static int n_sess;
+static char filter_body[480];                    /* acquire_filter without its outer braces */
+static uint8_t filter_fp[32];
+static long long start_s;
+
+static struct us_loop_t *loop;
+static struct us_socket_context_t *ctx;
+static struct us_timer_t *timer;
+static pthread_t th;
+static bool started;
+static ng_atomic_bool stopping;
+static bool stopped_sockets;
+
+static ng_atomic_ullong st_events, st_accepted, st_dup, st_rejected, st_refused, st_connects, st_disconnects, st_eose;
+
+void acquire_stats(acquire_stats_t *o) {
+    o->events = ng_atomic_load(&st_events); o->accepted = ng_atomic_load(&st_accepted);
+    o->duplicate = ng_atomic_load(&st_dup); o->rejected = ng_atomic_load(&st_rejected);
+    o->refused = ng_atomic_load(&st_refused); o->connects = ng_atomic_load(&st_connects);
+    o->disconnects = ng_atomic_load(&st_disconnects); o->eose = ng_atomic_load(&st_eose);
+}
+
+static long long mono_ms(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+static long long wall_s(void) { return (long long) time(NULL); }
+
+/* ------------------------------------------------- writer metadata jobs -- */
+typedef struct { int64_t relay_id; int64_t now; char id[65]; } obs_job_t;
+static void obs_run(struct storage_context *st, void *arg, bool in_tx) {
+    obs_job_t *j = (obs_job_t *) arg;
+    if (in_tx && st->source_observe) (void) st->source_observe(j->id, j->relay_id, j->now);
+    free(j);
+}
+
+typedef struct { int64_t relay_id; char stream[16]; storage_cursor_t c; } cur_job_t;
+static void cur_run(struct storage_context *st, void *arg, bool in_tx) {
+    cur_job_t *j = (cur_job_t *) arg;
+    if (in_tx && st->cursor_put) (void) st->cursor_put(j->relay_id, j->stream, &j->c);
+    free(j);
+}
+
+typedef struct { int64_t relay_id; int64_t now; bool ok; char err[96]; } stat_job_t;
+static void stat_run(struct storage_context *st, void *arg, bool in_tx) {
+    stat_job_t *j = (stat_job_t *) arg;
+    if (in_tx && st->relay_status) (void) st->relay_status(j->relay_id, j->now, j->ok, j->err);
+    free(j);
+}
+
+static void persist_cursor(sess_t *s, const char *stream, const storage_cursor_t *c) {
+    cur_job_t *j = (cur_job_t *) malloc(sizeof(*j));
+    if (!j) return;                      /* retried at the next persist tick */
+    j->relay_id = s->relay_id;
+    snprintf(j->stream, sizeof(j->stream), "%s", stream);
+    j->c = *c;
+    if (!ngb_writer_meta(cur_run, j)) free(j);
+}
+
+static void persist_status(sess_t *s, bool ok, const char *err) {
+    stat_job_t *j = (stat_job_t *) calloc(1, sizeof(*j));
+    if (!j) return;
+    j->relay_id = s->relay_id; j->now = wall_s(); j->ok = ok;
+    if (err) snprintf(j->err, sizeof(j->err), "%s", err);
+    if (!ngb_writer_meta(stat_run, j)) free(j);
+}
+
+/* -------------------------------------------- the producer connection --- */
+/* The core's answers to one upstream EVENT (worker or writer thread). */
+static void vc_send(relay_conn_t *rc, const char *json, size_t len) {
+    vconn_t *v = (vconn_t *) (void *) rc;
+    sess_t *s = &sess[v->sess];
+    if (len > 8 && !memcmp(json, "[\"NOTICE\"", 9)) {     /* unparsable EVENT: answered by NOTICE */
+        ng_atomic_fetch_sub(&v->inflight, 1);
+        ng_atomic_fetch_add(&st_rejected, 1);
+        return;
+    }
+    if (len < 7 + 64 + 2 || memcmp(json, "[\"OK\",\"", 7) != 0) return;   /* AUTH challenge etc. */
+    const char *id = json + 7;
+    const char *p = id + 64;
+    if (*p != '"' || p[1] != ',') return;
+    p += 2;
+    bool ok = !strncmp(p, "true", 4);
+    const char *m = strchr(p, '"');
+    bool dup = m && !strncmp(m + 1, "duplicate:", 10);
+    bool refused = !ok && m && (!strncmp(m + 1, "error:", 6));   /* overload / storage: retry later */
+    ng_atomic_fetch_sub(&v->inflight, 1);
+    if (ok || dup) {
+        ng_atomic_fetch_add(dup ? &st_dup : &st_accepted, 1);
+        obs_job_t *j = (obs_job_t *) malloc(sizeof(*j));
+        if (j) {
+            j->relay_id = s->relay_id; j->now = wall_s();
+            memcpy(j->id, id, 64); j->id[64] = '\0';
+            if (!ngb_writer_meta(obs_run, j)) free(j);
+        }
+    } else if (refused) {
+        ng_atomic_fetch_add(&st_refused, 1);
+        ng_atomic_store(&s->refused, true);
+    } else {
+        ng_atomic_fetch_add(&st_rejected, 1);
+    }
+}
+static void vc_close(relay_conn_t *rc) { ng_atomic_store(&rc->closed, true); }
+static void vc_destroy(relay_conn_t *rc) { free(rc); }
+static const relay_backend_ops_t vc_ops = { vc_send, vc_close, vc_destroy, NULL };
+
+static uint64_t vc_next_id = (uint64_t) 1 << 62;    /* apart from socket connection ids */
+
+static vconn_t *vc_open(int si) {
+    vconn_t *v = (vconn_t *) calloc(1, sizeof(*v));
+    if (!v) return NULL;
+    v->sess = si;
+    v->c.base.id = vc_next_id++;
+    v->c.base.ops = &vc_ops;
+    v->c.base.shard = si % ngb_workers_count();
+    ng_atomic_init(&v->c.base.refs, 1);             /* ours, handed to the close job */
+    snprintf(v->c.base.peer, sizeof(v->c.base.peer), "acquire:%d", si);
+    if (!ngb_queue_open_direct(&v->c)) { free(v); return NULL; }
+    return v;
+}
+
+static void vc_close_ours(sess_t *s) {
+    vconn_t *v = s->vc;
+    if (!v) return;
+    s->vc = NULL;                    /* queued EVENTs still run, then on_close */
+    if (!ngb_queue_close_direct(&v->c)) relay_conn_unref(&v->c.base);
+}
+
+/* ------------------------------------------------------------ output --- */
+static void out_flush(sess_t *s) {
+    while (s->olen && s->s) {
+        int w = us_socket_write(0, s->s, s->obuf, s->olen > (1u << 30) ? 1 << 30 : (int) s->olen, 0);
+        if (w <= 0) return;
+        memmove(s->obuf, s->obuf + w, s->olen - (size_t) w);
+        s->olen -= (size_t) w;
+    }
+}
+
+static bool out_append(sess_t *s, const void *d, size_t n) {
+    if (s->olen + n > s->ocap) {
+        size_t nc = s->ocap ? s->ocap : 4096;
+        while (nc < s->olen + n) nc *= 2;
+        char *nb = (char *) realloc(s->obuf, nc);
+        if (!nb) return false;
+        s->obuf = nb; s->ocap = nc;
+    }
+    memcpy(s->obuf + s->olen, d, n);
+    s->olen += n;
+    return true;
+}
+
+static uint32_t mask_state = 0x9e3779b9u;
+static void ws_send(sess_t *s, int op, const char *data, size_t len) {
+    unsigned char h[14];
+    size_t hl = ws_frame_header(h, op, len);
+    h[1] |= 0x80;                                    /* client frames are masked */
+    mask_state ^= mask_state << 13; mask_state ^= mask_state >> 17; mask_state ^= mask_state << 5;
+    unsigned char mk[4]; memcpy(mk, &mask_state, 4);
+    memcpy(h + hl, mk, 4); hl += 4;
+    if (!out_append(s, h, hl)) return;
+    size_t base = s->olen;
+    if (!out_append(s, data, len)) { s->olen -= hl; return; }
+    for (size_t i = 0; i < len; i++) s->obuf[base + i] = (char) (s->obuf[base + i] ^ mk[i & 3]);
+    out_flush(s);
+}
+
+/* ------------------------------------------------------ subscriptions --- */
+/* ["REQ",sub,{<filter>,"since":..,"until":..,"limit":..}] */
+static void send_req(sess_t *s, const char *sub, long long since, long long until, int limit) {
+    char b[1024];
+    int n = snprintf(b, sizeof(b), "[\"REQ\",\"%s\",{%s%s", sub, filter_body, filter_body[0] ? "," : "");
+    if (since > 0) n += snprintf(b + n, sizeof(b) - (size_t) n, "\"since\":%lld,", since);
+    if (until > 0) n += snprintf(b + n, sizeof(b) - (size_t) n, "\"until\":%lld,", until);
+    n += snprintf(b + n, sizeof(b) - (size_t) n, "\"limit\":%d}]", limit);
+    if (n > 0 && (size_t) n < sizeof(b)) ws_send(s, WS_OP_TEXT, b, (size_t) n);
+}
+
+static void send_close(sess_t *s, const char *sub) {
+    char b[64];
+    int n = snprintf(b, sizeof(b), "[\"CLOSE\",\"%s\"]", sub);
+    ws_send(s, WS_OP_TEXT, b, (size_t) n);
+}
+
+static void start_backfill_page(sess_t *s) {
+    if (A.backfill_jobs <= 0 || s->bf.reconcile_state != BF_ACTIVE || s->bf_open || s->bf_pending) return;
+    s->bf_open = true; s->bf_page_n = 0; s->bf_page_min = 0;
+    s->bf_req_until = s->bf.until;
+    send_req(s, SUB_BACK, s->bf.since, s->bf.until, A.backfill_limit);
+}
+
+static void start_streams(sess_t *s) {
+    long long since = s->have_live ? s->live.since - A.cursor_overlap_secs : start_s - A.cursor_overlap_secs;
+    if (since < 0) since = 0;
+    s->live_open = true; s->live_eose = false; s->live_hist_n = 0; s->live_hist_min = 0;
+    s->live_sent_max = s->have_live ? s->live.since : 0;
+    s->live_req_wall = wall_s();
+    send_req(s, SUB_LIVE, since, 0, A.backfill_limit);
+    if (!s->have_live && A.backfill_jobs > 0 && s->bf.reconcile_state == BF_NONE) {
+        /* first contact: the history before the live window */
+        memcpy(s->bf.fingerprint, filter_fp, 32);
+        s->bf.since = 0; s->bf.until = since; s->bf.reconcile_state = BF_ACTIVE;
+        persist_cursor(s, "backfill", &s->bf);
+    }
+    s->bf_open = false; s->bf_pending = false;
+    start_backfill_page(s);
+}
+
+/* --------------------------------------------------------- messages ---- */
+static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t olen) {
+    bool live = jl_tok_eq(sub, SUB_LIVE), back = jl_tok_eq(sub, SUB_BACK);
+    if (!live && !back) return;
+    double ca = 0;
+    if (!jl_get_num(jl_str_n(obj, olen), "$.created_at", &ca)) ca = 0;
+    long long c = (long long) ca;
+    /* ["EVENT",<obj>] exactly as a client would publish it */
+    size_t n = 9 + olen + 1;
+    char *m = (char *) ng_malloc_add(n, 1);
+    if (!m || !s->vc) { free(m); return; }
+    memcpy(m, "[\"EVENT\",", 9); memcpy(m + 9, obj, olen); m[n - 1] = ']'; m[n] = '\0';
+    ng_atomic_fetch_add(&s->vc->inflight, 1);
+    if (!ngb_queue_message_direct(&s->vc->c, m, n)) {
+        ng_atomic_fetch_sub(&s->vc->inflight, 1);
+        ng_atomic_store(&s->refused, true);
+    }
+    free(m);
+    ng_atomic_fetch_add(&st_events, 1);
+    if (live) {
+        if (c > s->live_sent_max && c <= wall_s() + 900) s->live_sent_max = c;
+        if (!s->live_eose) { s->live_hist_n++; if (!s->live_hist_min || c < s->live_hist_min) s->live_hist_min = c; }
+    } else {
+        s->bf_page_n++;
+        if (!s->bf_page_min || c < s->bf_page_min) s->bf_page_min = c;
+    }
+    if (ng_atomic_load(&s->vc->inflight) >= A.queue_max && !s->paused && s->s) {
+        s->paused = true;                       /* backpressure: stop reading this upstream */
+        struct us_poll_t *p = (struct us_poll_t *) s->s;
+        us_poll_change(p, loop, us_poll_events(p) & AQ_WRITABLE);
+    }
+}
+
+static void on_eose(sess_t *s, jstr_t sub) {
+    ng_atomic_fetch_add(&st_eose, 1);
+    if (jl_tok_eq(sub, SUB_LIVE)) {
+        s->live_eose = true;
+        if (s->live_hist_n >= A.backfill_limit && A.backfill_jobs > 0) {
+            /* the live window held more than one page: backfill the rest */
+            long long floor = s->have_live ? s->live.since - A.cursor_overlap_secs : 0;
+            if (floor < 0) floor = 0;
+            if (s->bf.reconcile_state == BF_ACTIVE) {
+                if (floor < s->bf.since) s->bf.since = floor;
+                if (s->live_hist_min > s->bf.until) s->bf.until = s->live_hist_min;
+            } else {
+                memcpy(s->bf.fingerprint, filter_fp, 32);
+                s->bf.since = floor; s->bf.until = s->live_hist_min; s->bf.reconcile_state = BF_ACTIVE;
+            }
+            persist_cursor(s, "backfill", &s->bf);
+            start_backfill_page(s);
+        }
+    } else if (jl_tok_eq(sub, SUB_BACK) && s->bf_open) {
+        s->bf_open = false;
+        send_close(s, SUB_BACK);
+        if (s->bf_page_n < A.backfill_limit) { s->bf_pending_state = BF_DONE; s->bf_next_until = s->bf_req_until; }
+        else {
+            s->bf_pending_state = BF_ACTIVE;
+            /* until is inclusive: the next page repeats the oldest second
+             * (deduplicated); a whole page of one second steps past it. */
+            s->bf_next_until = s->bf_page_min < s->bf_req_until ? s->bf_page_min : s->bf_req_until - 1;
+        }
+        s->bf_pending = true;                    /* persisted once this page's OKs are in */
+    }
+}
+
+static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
+    char reason[96] = "";
+    size_t rl = sizeof(reason) - 1;
+    if (why.buf && jl_unescape(why, reason, &rl)) reason[rl] = '\0'; else reason[0] = '\0';
+    fprintf(stderr, "acquire: %s closed %.*s: %s\n", s->url, (int) sub.len, sub.buf, reason);
+    if (jl_tok_eq(sub, SUB_LIVE)) s->live_open = false;
+    if (jl_tok_eq(sub, SUB_BACK)) s->bf_open = false;
+    persist_status(s, false, reason);
+}
+
+/* Elements of a top-level JSON array message. */
+static void on_text(sess_t *s, const char *m, size_t n) {
+    jstr_t el[4]; int k = 0;
+    size_t i = 0;
+    while (i < n && (m[i] == ' ' || m[i] == '\n' || m[i] == '\r' || m[i] == '\t')) i++;
+    if (i >= n || m[i] != '[') return;
+    i++;
+    while (k < 4 && i < n) {
+        while (i < n && (m[i] == ' ' || m[i] == '\n' || m[i] == '\r' || m[i] == '\t' || m[i] == ',')) i++;
+        if (i >= n || m[i] == ']') break;
+        size_t vl = jl_value_len(m + i, n - i);
+        if (!vl) return;
+        el[k++] = jl_str_n(m + i, vl);
+        i += vl;
+    }
+    if (k < 1) return;
+    if (jl_tok_eq(el[0], "EVENT") && k >= 3 && el[2].len && el[2].buf[0] == '{') on_upstream_event(s, el[1], el[2].buf, el[2].len);
+    else if (jl_tok_eq(el[0], "EOSE") && k >= 2) on_eose(s, el[1]);
+    else if (jl_tok_eq(el[0], "CLOSED") && k >= 2) on_closed(s, el[1], k >= 3 ? el[2] : jl_str_n(NULL, 0));
+    /* NOTICE / AUTH / OK / COUNT: nothing to do */
+}
+
+/* ------------------------------------------------------------ frames --- */
+static bool frames_feed(sess_t *s) {
+    size_t off = 0;
+    size_t maxmsg = ng_limits.max_message_length;
+    while (off < s->rlen) {
+        ws_frame_t f;
+        ng_status_t r = ws_parse_header(s->rbuf + off, s->rlen - off, &f);
+        if (r == NG_E_AGAIN) break;
+        if (r != NG_OK || f.len > maxmsg) return false;
+        if (s->rlen - off - f.header_len < f.len) break;
+        unsigned char *p = s->rbuf + off + f.header_len;
+        size_t pl = (size_t) f.len;
+        if (f.masked) ws_unmask(p, pl, f.mask);
+        off += f.header_len + pl;
+        switch (f.opcode) {
+        case WS_OP_PING: ws_send(s, WS_OP_PONG, (const char *) p, pl); break;
+        case WS_OP_PONG: break;
+        case WS_OP_CLOSE: return false;
+        case WS_OP_TEXT: case WS_OP_BIN: case WS_OP_CONT:
+            if (f.opcode != WS_OP_CONT) s->mlen = 0, s->in_msg = true;
+            else if (!s->in_msg) return false;
+            if (f.fin && s->mlen == 0) { on_text(s, (const char *) p, pl); s->in_msg = false; break; }
+            if (s->mlen + pl > maxmsg) return false;
+            if (s->mlen + pl > s->mcap) {
+                size_t nc = s->mcap ? s->mcap : 65536;
+                while (nc < s->mlen + pl) nc *= 2;
+                unsigned char *nb = (unsigned char *) realloc(s->msg, nc);
+                if (!nb) return false;
+                s->msg = nb; s->mcap = nc;
+            }
+            memcpy(s->msg + s->mlen, p, pl); s->mlen += pl;
+            if (f.fin) { on_text(s, (const char *) s->msg, s->mlen); s->mlen = 0; s->in_msg = false; }
+            break;
+        default: return false;
+        }
+        if (!s->s) return true;                  /* closed while handling */
+    }
+    memmove(s->rbuf, s->rbuf + off, s->rlen - off);
+    s->rlen -= off;
+    return true;
+}
+
+static bool rbuf_append(sess_t *s, const char *d, size_t n) {
+    if (s->rlen + n > s->rcap) {
+        size_t nc = s->rcap ? s->rcap : 65536;
+        while (nc < s->rlen + n) nc *= 2;
+        unsigned char *nb = (unsigned char *) realloc(s->rbuf, nc);
+        if (!nb) return false;
+        s->rbuf = nb; s->rcap = nc;
+    }
+    memcpy(s->rbuf + s->rlen, d, n);
+    s->rlen += n;
+    return true;
+}
+
+/* Returns false on a bad handshake. */
+static bool handshake_feed(sess_t *s) {
+    const char *b = (const char *) s->rbuf;
+    const char *end = NULL;
+    for (size_t i = 3; i < s->rlen; i++) if (!memcmp(b + i - 3, "\r\n\r\n", 4)) { end = b + i + 1; break; }
+    if (!end) return s->rlen < HS_MAX;
+    size_t hl = (size_t) (end - b);
+    if (hl < 12 || memcmp(b, "HTTP/1.1 101", 12) != 0) return false;
+    char want[29];
+    ws_accept_key(s->key, strlen(s->key), want);
+    bool ok = false;
+    for (const char *l = b; l < end; ) {
+        const char *e = memchr(l, '\n', (size_t) (end - l));
+        if (!e) break;
+        static const char h[] = "sec-websocket-accept:";
+        if ((size_t) (e - l) > sizeof(h) - 1) {
+            bool match = true;
+            for (size_t i = 0; i < sizeof(h) - 1; i++)
+                if ((l[i] | 0x20) != h[i] && !(h[i] == ':' && l[i] == ':') && !(h[i] == '-' && l[i] == '-')) { match = false; break; }
+            if (match) {
+                const char *v = l + sizeof(h) - 1;
+                while (*v == ' ') v++;
+                ok = !strncmp(v, want, 28);
+            }
+        }
+        l = e + 1;
+    }
+    if (!ok) return false;
+    memmove(s->rbuf, s->rbuf + hl, s->rlen - hl);
+    s->rlen -= hl;
+    s->state = S_OPEN;
+    s->backoff_ms = 0;
+    s->vc = vc_open((int) (s - sess));
+    if (!s->vc) return false;
+    ng_atomic_store(&s->refused, false);
+    ng_atomic_fetch_add(&st_connects, 1);
+    persist_status(s, true, NULL);
+    fprintf(stderr, "acquire: connected to %s\n", s->url);
+    start_streams(s);
+    return frames_feed(s);
+}
+
+/* ------------------------------------------------------ socket events --- */
+static sess_t *S(struct us_socket_t *so) { return &sess[*(int *) us_socket_ext(0, so)]; }
+
+static void schedule_reconnect(sess_t *s, const char *why) {
+    s->backoff_ms = s->backoff_ms ? s->backoff_ms * 2 : A.reconnect_min_ms;
+    if (s->backoff_ms > A.reconnect_max_ms) s->backoff_ms = A.reconnect_max_ms;
+    s->next_connect_ms = mono_ms() + s->backoff_ms;
+    if (why) persist_status(s, false, why);
+}
+
+static void sess_reset(sess_t *s) {
+    vc_close_ours(s);
+    s->s = NULL; s->state = S_IDLE;
+    s->rlen = s->mlen = s->olen = 0; s->in_msg = false;
+    s->paused = s->paused_rate = false;
+    s->live_open = s->bf_open = s->bf_pending = false;
+}
+
+static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *ip, int ipl) {
+    (void) is_client; (void) ip; (void) ipl;
+    sess_t *s = S(so);
+    s->s = so; s->state = S_HANDSHAKE;
+    uint8_t rnd[32]; char seed[64];
+    snprintf(seed, sizeof(seed), "%lld/%p/%d", mono_ms(), (void *) s, (int) wall_s());
+    sha256((const uint8_t *) seed, strlen(seed), rnd);
+    ws_base64(rnd, 16, s->key);
+    char req[1024];
+    int n = snprintf(req, sizeof(req),
+                     "GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nostrogotho-acquire\r\n\r\n",
+                     s->path, s->host, s->port, s->key);
+    if (n > 0 && (size_t) n < sizeof(req)) out_append(s, req, (size_t) n);
+    out_flush(s);
+    s->last_rx_ms = mono_ms();
+    us_socket_timeout(0, so, 30);
+    return so;
+}
+
+static struct us_socket_t *on_data(struct us_socket_t *so, char *data, int len) {
+    sess_t *s = S(so);
+    if (len <= 0) return so;
+    s->last_rx_ms = mono_ms();
+    us_socket_timeout(0, so, SOCK_TIMEOUT_S);
+    s->sec_bytes += (size_t) len;
+    bool ok = rbuf_append(s, data, (size_t) len);
+    if (ok) ok = s->state == S_HANDSHAKE ? handshake_feed(s) : frames_feed(s);
+    if (!ok && s->s) return us_socket_close(0, so, 0, NULL);
+    if (s->s && A.max_bytes_per_sec && s->sec_bytes >= A.max_bytes_per_sec && !s->paused_rate) {
+        s->paused_rate = true;                  /* rate budget: resume next second */
+        struct us_poll_t *p = (struct us_poll_t *) so;
+        us_poll_change(p, loop, us_poll_events(p) & AQ_WRITABLE);
+    }
+    return so;
+}
+
+static struct us_socket_t *on_writable(struct us_socket_t *so) { out_flush(S(so)); return so; }
+
+static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reason) {
+    (void) code; (void) reason;
+    sess_t *s = S(so);
+    bool was_open = s->state == S_OPEN;
+    sess_reset(s);
+    if (was_open) { ng_atomic_fetch_add(&st_disconnects, 1); fprintf(stderr, "acquire: disconnected from %s\n", s->url); }
+    if (!ng_atomic_load(&stopping)) schedule_reconnect(s, was_open ? "disconnected" : "connect/handshake failed");
+    return so;
+}
+
+static struct us_socket_t *on_end(struct us_socket_t *so) { return us_socket_close(0, so, 0, NULL); }
+static struct us_socket_t *on_timeout(struct us_socket_t *so) { return us_socket_close(0, so, 0, NULL); }
+static struct us_socket_t *on_connect_error(struct us_socket_t *so, int code) {
+    (void) code;
+    sess_t *s = S(so);
+    sess_reset(s);
+    if (!ng_atomic_load(&stopping)) schedule_reconnect(s, "connect failed");
+    return so;
+}
+
+static void sess_connect(sess_t *s) {
+    s->state = S_CONNECTING;
+    struct us_socket_t *so = us_socket_context_connect(0, ctx, s->host, s->port, NULL, 0, sizeof(int));
+    if (!so) { s->state = S_IDLE; schedule_reconnect(s, "connect failed"); return; }
+    *(int *) us_socket_ext(0, so) = (int) (s - sess);
+}
+
+/* -------------------------------------------------------------- tick ---- */
+static void resume_reads(sess_t *s) {
+    struct us_poll_t *p = (struct us_poll_t *) s->s;
+    us_poll_change(p, loop, us_poll_events(p) | AQ_READABLE);
+}
+
+static void tick_sess(sess_t *s, long long now) {
+    if (s->state == S_IDLE) {
+        if (now >= s->next_connect_ms) sess_connect(s);
+        return;
+    }
+    if (s->state != S_OPEN || !s->vc) return;
+    int infl = ng_atomic_load(&s->vc->inflight);
+    if (now - s->sec_start_ms >= 1000) {
+        s->sec_start_ms = now; s->sec_bytes = 0;
+        if (s->paused_rate) { s->paused_rate = false; if (!s->paused) resume_reads(s); }
+    }
+    if (s->paused && infl <= A.queue_max / 2) { s->paused = false; if (!s->paused_rate) resume_reads(s); }
+    if (now - s->last_ping_ms >= PING_MS) { s->last_ping_ms = now; ws_send(s, WS_OP_PING, "", 0); }
+    if (ng_atomic_exchange(&s->refused, false)) {
+        /* something was not stored: replay both streams from the durable cursors */
+        if (s->live_open) send_close(s, SUB_LIVE);
+        if (s->bf_open) send_close(s, SUB_BACK);
+        s->bf_pending = false;
+        start_streams(s);
+        return;
+    }
+    if (infl != 0 || now - s->last_persist_ms < PERSIST_MS) return;
+    s->last_persist_ms = now;
+    /* After the live EOSE (with a complete first page, else the backfill
+     * covers the rest) everything the upstream had up to the REQ is here,
+     * and since then it streamed live: with no answer outstanding and
+     * nothing refused, the stream is covered up to now. */
+    long long covered = s->live_eose && !(s->live_hist_n >= A.backfill_limit && s->bf.reconcile_state == BF_ACTIVE)
+                      ? wall_s() : s->live_sent_max;
+    if (s->live_eose && s->live_sent_max > covered) covered = s->live_sent_max;
+    if (s->live_eose && covered > s->live.since) {
+        memcpy(s->live.fingerprint, filter_fp, 32);
+        s->live.since = covered;
+        s->live.last_eose_at = wall_s(); s->live.last_success_at = wall_s();
+        s->live.error[0] = '\0';
+        s->have_live = true;
+        persist_cursor(s, "live", &s->live);
+    }
+    if (s->bf_pending) {
+        s->bf_pending = false;
+        s->bf.until = s->bf_next_until;
+        s->bf.reconcile_state = s->bf_pending_state;
+        s->bf.last_eose_at = wall_s();
+        persist_cursor(s, "backfill", &s->bf);
+        if (s->bf.reconcile_state == BF_DONE) fprintf(stderr, "acquire: %s backfill complete\n", s->url);
+        start_backfill_page(s);
+    }
+}
+
+static void on_tick(struct us_timer_t *t) {
+    (void) t;
+    if (ng_atomic_load(&stopping)) {
+        if (!stopped_sockets) {
+            stopped_sockets = true;
+            for (int i = 0; i < n_sess; i++) {
+                if (sess[i].s) us_socket_close(0, sess[i].s, 0, NULL);
+                else sess_reset(&sess[i]);
+            }
+            us_timer_close(timer); timer = NULL;
+        }
+        return;
+    }
+    long long now = mono_ms();
+    for (int i = 0; i < n_sess; i++) tick_sess(&sess[i], now);
+}
+
+static void on_wakeup(struct us_loop_t *l) { (void) l; }
+static void on_pre(struct us_loop_t *l) { (void) l; }
+static void on_post(struct us_loop_t *l) { (void) l; }
+
+static void *acq_thread(void *arg) {
+    (void) arg;
+#ifdef __linux__
+    pthread_setname_np(pthread_self(), "ng-acquire");
+#endif
+    us_loop_run(loop);
+    return NULL;
+}
+
+/* ------------------------------------------------------------ public --- */
+static bool parse_url(sess_t *s) {
+    const char *u = s->url;
+    if (strncmp(u, "ws://", 5) != 0) return false;
+    const char *h = u + 5, *slash = strchr(h, '/');
+    size_t hl = slash ? (size_t) (slash - h) : strlen(h);
+    snprintf(s->path, sizeof(s->path), "%s", slash ? slash : "/");
+    const char *colon = memchr(h, ':', hl);
+    if (h[0] == '[') return false;               /* IPv6 literals: not in Phase B */
+    size_t nl = colon ? (size_t) (colon - h) : hl;
+    if (!nl || nl >= sizeof(s->host)) return false;
+    memcpy(s->host, h, nl); s->host[nl] = '\0';
+    s->port = 80;
+    if (colon) {
+        char pb[8] = ""; size_t pl = hl - nl - 1;
+        if (!pl || pl >= sizeof(pb)) return false;
+        memcpy(pb, colon + 1, pl);
+        char *e; long p = strtol(pb, &e, 10);
+        if (*e || p < 1 || p > 65535) return false;
+        s->port = (int) p;
+    }
+    return true;
+}
+
+bool acquire_prepare(const ng_acquire_t *cfg) {
+    A = *cfg;
+    if (!A.enabled) return true;
+    storage_context_t *st = relay_core_storage();
+    if (!st || !st->relay_source_ensure || !st->begin_batch) return false;
+    /* filter: an object without since/until/limit (this module sets them) */
+    const char *f = A.filter;
+    while (*f == ' ') f++;
+    size_t fl = strlen(f);
+    while (fl && f[fl - 1] == ' ') fl--;
+    if (fl) {
+        if (f[0] != '{' || f[fl - 1] != '}' || jl_value_len(f, fl) != fl) {
+            fprintf(stderr, "acquire_filter: not a JSON object\n"); return false;
+        }
+        jstr_t obj = jl_str_n(f, fl), k, v;
+        for (size_t o = 0; (o = jl_next(obj, o, &k, &v)) != 0; )
+            if (jl_tok_eq(k, "since") || jl_tok_eq(k, "until") || jl_tok_eq(k, "limit")) {
+                fprintf(stderr, "acquire_filter: since/until/limit are set by the acquirer\n"); return false;
+            }
+        size_t bl = fl - 2;
+        while (bl && (f[1] == ' ')) { f++; bl--; }
+        if (bl >= sizeof(filter_body)) return false;
+        memcpy(filter_body, f + 1, bl); filter_body[bl] = '\0';
+        while (bl && filter_body[bl - 1] == ' ') filter_body[--bl] = '\0';
+    }
+    sha256((const uint8_t *) filter_body, strlen(filter_body), filter_fp);
+    int n = 0;
+    (void) ng_acquire_check(&A, &n);
+    start_s = wall_s();
+    if (!st->begin_batch()) return false;
+    for (int i = 0; i < n && i < NG_ACQ_MAX_RELAYS; i++) {
+        sess_t *s = &sess[n_sess];
+        memset(s, 0, sizeof(*s));
+        char raw[256];
+        if (!ng_acquire_relay(&A, i, raw, sizeof raw) || !storage_relay_url_canon(raw, s->url, sizeof s->url) ||
+            !parse_url(s)) {
+            fprintf(stderr, "acquire_relays: '%s' is not supported (ws:// only: this build has no TLS)\n", raw);
+            if (st->rollback_batch) st->rollback_batch();
+            return false;
+        }
+        if (st->relay_source_ensure(s->url, wall_s(), &s->relay_id) != NG_OK) {
+            if (st->rollback_batch) st->rollback_batch();
+            return false;
+        }
+        /* a cursor from a different filter does not apply */
+        if (st->cursor_get(s->relay_id, "live", &s->live) == NG_OK && !memcmp(s->live.fingerprint, filter_fp, 32)) s->have_live = true;
+        else memset(&s->live, 0, sizeof(s->live));
+        if (st->cursor_get(s->relay_id, "backfill", &s->bf) != NG_OK || memcmp(s->bf.fingerprint, filter_fp, 32) != 0)
+            memset(&s->bf, 0, sizeof(s->bf));
+        n_sess++;
+    }
+    if (!st->commit_batch()) return false;
+    fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}\n", n_sess, filter_body);
+    return true;
+}
+
+bool acquire_start(void) {
+    if (!A.enabled || n_sess == 0) return true;
+    loop = us_create_loop(NULL, on_wakeup, on_pre, on_post, 0);
+    if (!loop) return false;
+    struct us_socket_context_options_t o; memset(&o, 0, sizeof(o));
+    ctx = us_create_socket_context(0, loop, 0, o);
+    if (!ctx) return false;
+    us_socket_context_on_open(0, ctx, on_open);
+    us_socket_context_on_data(0, ctx, on_data);
+    us_socket_context_on_writable(0, ctx, on_writable);
+    us_socket_context_on_close(0, ctx, on_close);
+    us_socket_context_on_end(0, ctx, on_end);
+    us_socket_context_on_timeout(0, ctx, on_timeout);
+    us_socket_context_on_connect_error(0, ctx, on_connect_error);
+    timer = us_create_timer(loop, 0, 0);
+    us_timer_set(timer, on_tick, TICK_MS, TICK_MS);
+    long long now = mono_ms();
+    for (int i = 0; i < n_sess; i++) { sess[i].next_connect_ms = now; sess[i].sec_start_ms = now; }
+    started = pthread_create(&th, NULL, acq_thread, NULL) == 0;
+    return started;
+}
+
+void acquire_stop(void) {
+    if (!started) return;
+    ng_atomic_store(&stopping, true);
+    us_wakeup_loop(loop);
+    pthread_join(th, NULL);
+    started = false;
+    us_socket_context_free(0, ctx); ctx = NULL;
+    us_loop_free(loop); loop = NULL;
+    for (int i = 0; i < n_sess; i++) {
+        free(sess[i].rbuf); free(sess[i].msg); free(sess[i].obuf);
+        sess[i].rbuf = sess[i].msg = NULL; sess[i].obuf = NULL;
+    }
+    acquire_stats_t a; acquire_stats(&a);
+    fprintf(stderr, "acquire: events=%llu accepted=%llu duplicate=%llu rejected=%llu refused=%llu "
+            "connects=%llu disconnects=%llu eose=%llu\n", a.events, a.accepted, a.duplicate, a.rejected,
+            a.refused, a.connects, a.disconnects, a.eose);
+}

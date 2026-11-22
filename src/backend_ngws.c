@@ -47,6 +47,7 @@
 #include "ngb_conn.h"
 #include "ngb_outbox.h"
 #include "ngb_workers.h"
+#include "acquire.h"
 #include "ngb_writer.h"
 #include "ngws/ngws.h"
 #include "ratelimit.h"
@@ -284,6 +285,7 @@ bool server_run(int port) {
     n_shards = ngb_workers_start(n_workers, !(bv && strcmp(bv, "0") == 0));
     bool ok = n_shards > 0 && ngb_writer_start(opt.writer_queue_max);
     if (!ok) fprintf(stderr, "server: could not start worker/writer threads\n");
+    if (ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
 
     if (ok) {
         ngws_config_t cfg; memset(&cfg, 0, sizeof(cfg));
@@ -305,6 +307,7 @@ bool server_run(int port) {
         ok = srv && ngws_server_run(srv);
     }
 
+    acquire_stop();             /* its last EVENTs still reach the workers and writer */
     ngb_writer_stop();          /* still hands broadcasts to the workers */
     ngb_workers_stop();
     if (srv) {

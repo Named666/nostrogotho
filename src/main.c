@@ -10,6 +10,7 @@
 #include "server.h"
 #include "storage.h"
 #include "ratelimit.h"
+#include "acquire.h"
 
 static storage_context_t storage_ctx = {0};
 
@@ -230,6 +231,7 @@ int main(int argc, const char **argv) {
 
     server_configure(&storage_ctx, ng_relay_info.relay_url, ng_relay_info.min_pow_difficulty,
                      (time_t) ng_relay_info.created_at_lower_limit, (time_t) ng_relay_info.created_at_upper_limit);
+    if (!acquire_prepare(&cfg.acquire)) { cleanup(); return 1; }
     const bool result = server_run(port);
     cleanup();
     return result ? 0 : 1;
