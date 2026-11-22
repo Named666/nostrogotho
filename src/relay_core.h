@@ -70,6 +70,11 @@ void relay_core_set_publisher(relay_publish_fn fn);
 typedef enum { RELAY_ADMIT_REQ, RELAY_ADMIT_EVENT } relay_admit_kind_t;
 typedef bool (*relay_admit_fn)(relay_conn_t *conn, relay_admit_kind_t kind, const char **why);
 void relay_core_set_admission(relay_admit_fn fn);
+/* On-demand fetch of what a REQ missed locally (acquire_fetch): event ids
+ * and authors (kinds 0 / 3 / 10002). true = some are being fetched (the
+ * EOSE then carries no NIP-67 "finish"). NULL = off. */
+typedef bool (*relay_fetch_fn)(const char (*ids)[65], int nids, const char (*authors)[65], int naut);
+void relay_core_set_fetcher(relay_fetch_fn fn);
 /* Max bytes of stored events one REQ may queue (0 = unlimited); results
  * past it are dropped, EOSE still follows. */
 void relay_core_set_query_bytes_max(size_t n);

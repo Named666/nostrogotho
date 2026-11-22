@@ -74,7 +74,7 @@ total = len(truth)
 for i, u in enumerate(ups):
     check(f"upstream {i} seeded", count(u) == sum(1 for w in truth.values() if i in w))
 
-conf = ("acquire = 1\nacquire_relays = " + ",".join(u.url for u in ups) +
+conf = ("acquire = 1\nacquire_fetch_misses = 0\nacquire_relays = " + ",".join(u.url for u in ups) +
         "\nacquire_backfill_limit = 100\nacquire_queue_max = 16\nacquire_reconnect_min_ms = 100"
         "\nacquire_reconnect_max_ms = 1000\nacquire_cursor_overlap_secs = 30\n")
 cat = Relay(conf)

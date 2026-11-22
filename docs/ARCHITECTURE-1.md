@@ -731,7 +731,19 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       (deletions, expiry, replacement, new events). Single flight: identical
       concurrent misses under one generation wait for the leader. Bounded by
       query_cache_mb (16; LRU, one entry <= 1/8). tests/test_qcache.py.
-- [ ] Add bounded on-demand backfill on cache misses with coverage reporting.
+- [x] Add bounded on-demand backfill on cache misses with coverage reporting.
+      acquire_fetch_misses (default 1, with acquire = 1): a REQ naming <= 64
+      event ids, or <= 64 authors for kinds 0 / 3 / 10002 only, that the
+      store lacks asks every open upstream in one REQ "ngf" (ids, and
+      authors with kinds [0,3,10002]; up to 100 each; <= 256 waiting; each
+      item asked at most once per 10 min; closed at EOSE or after 15 s;
+      one REQ of acquire_max_subs_per_relay, now 5 by default). Fetched
+      events take the normal ingestion path and reach the asking client on
+      its still-open subscription (plain NIP-01). Coverage: that REQ's EOSE
+      carries no NIP-67 "finish" while a fetch is pending (only a local
+      snapshot was sent, never a completeness claim), its reply is not
+      cached, and the counts are in the shutdown stats (fetch_asked /
+      fetch_reqs / fetch_events / fetch_timeouts). tests/test_fetch.py.
 - [ ] Benchmark warm/cold query latency, ingestion lag, reconnect repair,
       memory and disk on a VPS and Raspberry Pi-class system.
 

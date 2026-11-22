@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""On-demand fetch of local misses (Phase D, acquire_fetch_misses): a REQ for
+event ids, or for kinds 0 / 3 / 10002 of authors, that this relay does not
+have asks the open upstreams once (bounded, deduplicated); the reply's EOSE
+then carries no NIP-67 "finish" (no false completeness), the fetched events
+take the normal ingestion path and arrive on the still-open subscription,
+and a later REQ finds them stored (EOSE "finish"). Not for big id lists
+(> 64), not for other filter shapes, not with acquire_fetch_misses = 0."""
+import os, re, sys, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ngtest import Key, WS, Relay, check, summary
+from fakeup import Upstream
+
+now = int(time.time())
+A, P = Key(), Key()
+E = A.ev("only upstream", 1, [], now - 100)
+prof = P.ev('{"name":"p"}', 0, [], now - 100)
+rl = P.ev("", 10002, [["r", "wss://x.example"]], now - 100)
+other = A.ev("not asked for", 1, [], now - 90)
+u = Upstream([E, prof, rl, other])
+
+def relay(extra=""):
+    return Relay(f"acquire = 1\nacquire_relay = {u.url}\nacquire_firehose = 0\nacquire_hinted_relays = 0\n"
+                 f"acquire_reconnect_min_ms = 100\n{extra}")
+
+def wait_open(r, secs=15):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < secs:
+        if "acquire: connected to" in r.logtext(): return True
+        time.sleep(0.05)
+    return False
+
+def live(ws, sub, secs=8):
+    """events arriving on sub after its EOSE"""
+    got = []; t0 = time.monotonic()
+    while time.monotonic() - t0 < secs:
+        m = ws.recv(0.5)
+        if m and m[0] == "EVENT" and m[1] == sub: got.append(m[2]); break
+    return got
+
+r = relay()
+check("upstream connected", wait_open(r))
+ws = WS(r.port)
+evs, eose = ws.req("a", {"ids": [E["id"]]})
+check("missing id: no stored rows, EOSE without finish", evs == [] and eose and eose[0] == "EOSE" and eose[2:] in ([[]], []), eose)
+got = live(ws, "a")
+check("fetched event arrives on the open subscription", [e["id"] for e in got] == [E["id"]], got)
+evs, eose = ws.req("b", {"ids": [E["id"]]})
+check("now stored: stored row + EOSE finish", [e["id"] for e in evs] == [E["id"]] and eose[2:] == [["finish"]], eose)
+
+evs, eose = ws.req("c", {"kinds": [0], "authors": [P.pk]})
+check("missing profile: EOSE without finish", evs == [] and eose[2:] in ([[]], []), eose)
+got = live(ws, "c")
+check("profile fetched and delivered live", [e["id"] for e in got] == [prof["id"]], got)
+time.sleep(0.5)
+evs, _ = ws.req("d", {"kinds": [10002], "authors": [P.pk]})
+check("the same fetch brought the relay list (kinds 0, 3, 10002)", [e["id"] for e in evs] == [rl["id"]], evs)
+evs, eose = ws.req("e", {"kinds": [1], "authors": [A.pk]})
+check("other filter shapes do not fetch (kind 1 by author: stored only)", [e["id"] for e in evs] == [E["id"]] and eose[2:] == [["finish"]], (len(evs), eose))
+ghost = "ab" * 32
+evs, eose = ws.req("f", {"ids": [ghost]})
+evs2, eose2 = ws.req("g", {"ids": [ghost]})
+check("unknown id: asked once, still pending right after (no finish twice)", eose[2:] in ([[]], []) and eose2[2:] in ([[]], []), (eose, eose2))
+big = [("%064x" % i) for i in range(65)]
+evs, eose = ws.req("h", {"ids": big})
+check("65 ids: over the bound, no fetch (finish)", eose[2:] == [["finish"]], eose)
+time.sleep(0.5)
+ngf = [m for m in u.reqs() if m[1] == "ngf"]
+check("upstream got fetch REQs: ids + authors/kinds 0,3,10002 (3 total)",
+      len(ngf) == 3 and ngf[0][2] == {"ids": [E["id"]]} and ngf[1][2] == {"authors": [P.pk], "kinds": [0, 3, 10002]}, ngf)
+check("fetch REQs closed after EOSE", sum(1 for m in u.msgs if m[0] == "CLOSE" and m[1] == "ngf") >= 3)
+r.stop()
+m = re.search(r"fetch_asked=(\d+) fetch_reqs=(\d+) fetch_events=(\d+) fetch_timeouts=(\d+)", r.logtext())
+check("stats: 3 asked, 3 REQs, 2+ events", m and m.group(1) == "3" and m.group(2) == "3" and int(m.group(3)) >= 3, m and m.group(0))
+
+r = relay("acquire_fetch_misses = 0\n")
+wait_open(r)
+ws = WS(r.port)
+evs, eose = ws.req("a", {"ids": [other["id"]]})
+got = live(ws, "a", 2)
+check("acquire_fetch_misses = 0: EOSE finish, nothing fetched", eose[2:] == [["finish"]] and got == [], (eose, got))
+r.stop()
+sys.exit(summary())

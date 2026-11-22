@@ -278,6 +278,7 @@ bool server_run(int port) {
     if (doc) { info_doc = strdup(doc); info_doc_len = info_doc ? strlen(info_doc) : 0; }
     signal(SIGPIPE, SIG_IGN);
     relay_core_set_publisher(ngb_writer_publish);
+    if (acquire_fetch_enabled()) relay_core_set_fetcher(acquire_fetch);
     relay_core_set_admission(core_admit);
     relay_core_set_query_bytes_max(opt.conn_outbound_max / 2);
     const char *bv = getenv("NG_BATCH_VERIFY");      /* NG_BATCH_VERIFY=0 disables (A/B benchmarks) */

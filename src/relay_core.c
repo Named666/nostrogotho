@@ -112,6 +112,59 @@ static char service_url[256];
 static bool debug_logging;
 static relay_publish_fn publisher;
 static relay_admit_fn admission;
+static relay_fetch_fn fetcher;
+void relay_core_set_fetcher(relay_fetch_fn fn) { fetcher = fn; }
+
+/* Miss tracking for the on-demand fetch: a REQ naming at most MISS_MAX ids
+ * in all, or MISS_MAX authors for kinds 0 / 3 / 10002 only, records which
+ * of them the stored rows covered (every row, delivered or withheld). */
+#define MISS_MAX 64
+static NG_THREAD_LOCAL bool miss_on;
+static NG_THREAD_LOCAL char miss_seen_id[MISS_MAX][65], miss_seen_pk[MISS_MAX][65];
+static NG_THREAD_LOCAL int miss_nid, miss_npk;
+static void miss_note(const event_t *ev) {
+    if (miss_nid < MISS_MAX) memcpy(miss_seen_id[miss_nid++], ev->id, 65);
+    if (miss_npk < MISS_MAX) memcpy(miss_seen_pk[miss_npk++], ev->pubkey, 65);
+}
+static bool seen_in(char (*v)[65], int n, const char *hex) {
+    for (int i = 0; i < n; i++) if (!memcmp(v[i], hex, 64)) return true;
+    return false;
+}
+static bool profile_kinds(const filter_t *f) {
+    if (!f->kinds_count) return false;
+    for (size_t k = 0; k < f->kinds_count; k++)
+        if (f->kinds[k] != 0 && f->kinds[k] != 3 && f->kinds[k] != 10002) return false;
+    return true;
+}
+/* Which filters are candidates (before the query). */
+static bool miss_candidate(const filter_t *filters, size_t count) {
+    size_t ni = 0, na = 0;
+    for (size_t i = 0; i < count; i++) {
+        const filter_t *f = &filters[i];
+        if (f->limit_set && f->limit == 0) continue;
+        ni += f->ids_count;
+        if (!f->ids_count && f->authors_count && profile_kinds(f) && !f->tags_count && !f->search && !f->since && !f->until)
+            na += f->authors_count;
+    }
+    return (ni || na) && ni <= MISS_MAX && na <= MISS_MAX;
+}
+/* After the query: hand the missed ones to the fetcher. */
+static bool miss_fetch(const filter_t *filters, size_t count) {
+    static NG_THREAD_LOCAL char ids[MISS_MAX][65], aut[MISS_MAX][65];
+    int ni = 0, na = 0;
+    for (size_t i = 0; i < count; i++) {
+        const filter_t *f = &filters[i];
+        if (f->limit_set && f->limit == 0) continue;
+        for (size_t j = 0; j < f->ids_count && ni < MISS_MAX; j++)
+            if (strlen(f->ids[j]) == 64 && !seen_in(miss_seen_id, miss_nid, f->ids[j]) && !seen_in(ids, ni, f->ids[j]))
+                memcpy(ids[ni++], f->ids[j], 65);
+        if (!f->ids_count && f->authors_count && profile_kinds(f) && !f->tags_count && !f->search && !f->since && !f->until)
+            for (size_t j = 0; j < f->authors_count && na < MISS_MAX; j++)
+                if (strlen(f->authors[j]) == 64 && !seen_in(miss_seen_pk, miss_npk, f->authors[j]) && !seen_in(aut, na, f->authors[j]))
+                    memcpy(aut[na++], f->authors[j], 65);
+    }
+    return (ni || na) && fetcher((const char (*)[65]) ids, ni, (const char (*)[65]) aut, na);
+}
 
 /* Per-thread query context for the storage streaming callback. */
 static NG_THREAD_LOCAL relay_conn_t *query_connection;
@@ -535,6 +588,7 @@ static void capture_drop(void) {
 
 static void query_sender(const char *json, const event_t *event) {
     if (!query_connection || !event) return;
+    if (miss_on) miss_note(event);
     if (!json) { query_render_failed = true; return; }   /* storage could not render the row */
     /* Storage returns only rows that match the filters exactly (SQL plus
      * the exact tag JSON recheck in both tag_index modes): no second match. */
@@ -567,6 +621,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
     bool have_hll = false;
     int hll_offset = do_count && storage_ctx->count_hll ? plugins_count_hll_offset(filters, count) : -1;
     bool use_hll = hll_offset >= 0 && count == 1;
+    bool fetching = false;
     ng_status_t st = NG_OK;
 
     /* Response cache: anonymous viewers only (see qcache.h). The
@@ -613,11 +668,20 @@ static bool query_events(relay_conn_t *connection, const char *sub,
         qe = NULL;
     } else {
         if (qr == QC_LEAD) { cap_on = true; cap_ok = true; cap_n = 0; cap_prefix = 9 + sub_len + 1; }
+        miss_on = fetcher && !do_count && miss_candidate(filters, count);
+        miss_nid = miss_npk = 0;
         if (use_hll) {
             st = storage_ctx->count_hll(&filters[0], hll_offset, &total_count, hll);
             have_hll = st == NG_OK;
         } else {
             st = storage_ctx->send_records(query_sender, sub, filters, count, do_count, &total_count, &more);
+        }
+        if (miss_on) {
+            miss_on = false;
+            /* the fetched events reach this subscription live; until then
+             * the stored phase is not known complete (no "finish"), and
+             * the reply is not cached */
+            if (st == NG_OK && miss_fetch(filters, count)) { fetching = true; cap_ok = false; }
         }
         if (qr == QC_LEAD) {
             if (st == NG_OK && cap_ok && !query_bytes_dropped && !query_render_failed) {
@@ -678,7 +742,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
             json_builder_start_array(&builder);
             if (auth) json_builder_append_string(&builder, "auth");
             if (more) json_builder_append_string(&builder, "more");
-            else if (!live_only && !query_render_failed) json_builder_append_string(&builder, "finish");
+            else if (!live_only && !query_render_failed && !fetching) json_builder_append_string(&builder, "finish");
             json_builder_end_array(&builder);
             const char *j = json_builder_finish(&builder);
             response = j ? string_dup(j) : NULL;

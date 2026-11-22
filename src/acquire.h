@@ -39,7 +39,17 @@ void acquire_stop(void);
 typedef struct {
     unsigned long long events, accepted, duplicate, rejected, refused;
     unsigned long long connects, disconnects, eose, closed, paused, targeted_reqs, targeted_dropped;
+    unsigned long long fetch_asked, fetch_reqs, fetch_events, fetch_timeouts;
 } acquire_stats_t;
 void acquire_stats(acquire_stats_t *out);
+
+/* On-demand fetch (Phase D, any thread): ask the open upstreams for these
+ * event ids and for kinds 0 / 3 / 10002 of these authors (64-hex each),
+ * bounded and deduplicated (acquire_fetch_misses). true when at least one
+ * of them is being fetched now, so the caller's reply must not claim
+ * completeness (no NIP-67 "finish"). */
+bool acquire_fetch(const char (*ids)[65], int nids, const char (*authors)[65], int naut);
+/* acquire = 1, acquire_fetch_misses = 1 and a REQ left for it (after acquire_prepare). */
+bool acquire_fetch_enabled(void);
 
 #endif /* ACQUIRE_H_ */

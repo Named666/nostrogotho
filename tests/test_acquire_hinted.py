@@ -41,7 +41,7 @@ u1 = Upstream([])                                    # the configured upstream: 
 s = socket.socket(socket.AF_INET6); s.bind(("::1", 0)); dead = f"wss://localhost:{s.getsockname()[1]}"; s.close()
 
 def setup(extra):
-    conf = (f"acquire = 1\nacquire_relay = {u1.url}\nacquire_firehose = 0\nacquire_interest = {R.pk}\n"
+    conf = (f"acquire = 1\nacquire_fetch_misses = 0\nacquire_relay = {u1.url}\nacquire_firehose = 0\nacquire_interest = {R.pk}\n"
             f"acquire_interest_refresh_secs = 1\nacquire_reconnect_min_ms = 100\nacquire_reconnect_max_ms = 400\n"
             f"acquire_tls_ca_file = {ca}\n" + extra)
     cat = Relay(conf); ws = WS(cat.port)

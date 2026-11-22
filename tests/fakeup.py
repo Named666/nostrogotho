@@ -29,6 +29,7 @@ def read_frames(conn, buf):
         buf[0] += d
 
 def match(f, e):
+    if "ids" in f and e["id"] not in f["ids"]: return False
     if "authors" in f and e["pubkey"] not in f["authors"]: return False
     if "kinds" in f and e["kind"] not in f["kinds"]: return False
     if "since" in f and e["created_at"] < f["since"]: return False

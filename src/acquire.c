@@ -36,6 +36,12 @@
 #define SUB_BACK       "ngb"
 #define SUB_TGT        "ngt"        /* + chunk index: targeted (author interest) REQs */
 #define T_MAX_SUBS     16
+#define SUB_FETCH      "ngf"        /* on-demand fetch of what a local REQ missed (Phase D) */
+#define F_MAX_PENDING  256          /* ids / authors waiting for the next fetch REQ (each list) */
+#define F_PER_REQ      100          /* ids and authors per fetch REQ (each) */
+#define F_TIMEOUT_MS   15000        /* a fetch REQ without EOSE by then is closed */
+#define F_RECENT       4096         /* recently asked items (dedupe / negative cache) */
+#define F_RECENT_S     600          /* an item asked is not asked again for this long */
 #define HINT_MAX_FAILURES 3         /* consecutive failures: a hinted session retires; the relay is proposed
                                      * again after its backoff (relay_source.retry_at: 2^failures min, <= 24 h) */
 
@@ -96,6 +102,8 @@ typedef struct {
     storage_cursor_t tcur; bool have_t;
     /* handed over by the writer (int_run), under int_mu */
     char *t_new; int t_new_count; bool t_new_ready;
+    /* on-demand fetch: one REQ at a time (acquisition thread) */
+    bool f_open; long long f_sent_ms;
     /* any thread */
     ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
 } sess_t;
@@ -126,7 +134,8 @@ static ng_atomic_bool stopping;
 static bool stopped_sockets;
 
 static ng_atomic_ullong st_events, st_accepted, st_dup, st_rejected, st_refused, st_connects, st_disconnects, st_eose,
-                        st_paused, st_closed, st_t_reqs, st_t_dropped;
+                        st_paused, st_closed, st_t_reqs, st_t_dropped,
+                        st_f_asked, st_f_reqs, st_f_events, st_f_timeouts;
 
 void acquire_stats(acquire_stats_t *o) {
     o->events = ng_atomic_load(&st_events); o->accepted = ng_atomic_load(&st_accepted);
@@ -135,6 +144,109 @@ void acquire_stats(acquire_stats_t *o) {
     o->disconnects = ng_atomic_load(&st_disconnects); o->eose = ng_atomic_load(&st_eose);
     o->paused = ng_atomic_load(&st_paused); o->closed = ng_atomic_load(&st_closed);
     o->targeted_reqs = ng_atomic_load(&st_t_reqs); o->targeted_dropped = ng_atomic_load(&st_t_dropped);
+    o->fetch_asked = ng_atomic_load(&st_f_asked); o->fetch_reqs = ng_atomic_load(&st_f_reqs);
+    o->fetch_events = ng_atomic_load(&st_f_events); o->fetch_timeouts = ng_atomic_load(&st_f_timeouts);
+}
+
+static void ws_send(sess_t *s, int op, const char *data, size_t len);
+static void send_close(sess_t *s, const char *sub);
+static long long wall_s(void);
+
+/* ------------------------------------------------ on-demand fetch ------ */
+/* A local REQ asked for event ids, or for the profile / relay list / follow
+ * list of authors, that this relay does not have (relay_core: misses).
+ * They are asked of every open upstream in one bounded REQ ("ngf": ids, and
+ * authors with kinds 0, 3, 10002); what comes back takes the same
+ * ingestion path as everything else and reaches the asking client through
+ * its still-open subscription. Each item is asked at most once per
+ * F_RECENT_S (a small hash of recent asks), at most F_MAX_PENDING wait,
+ * and only while some upstream is open. */
+static pthread_mutex_t f_mu = PTHREAD_MUTEX_INITIALIZER;
+static char f_ids[F_MAX_PENDING][65], f_aut[F_MAX_PENDING][65];
+static int f_nids, f_naut;
+static struct { uint64_t key; long long at; } f_recent[F_RECENT];
+static bool fetch_on;
+static ng_atomic_int n_open;                     /* sessions in S_OPEN */
+
+static uint64_t f_key(char type, const char *hex) {
+    uint64_t h = 1469598103934665603ull ^ (unsigned char) type;
+    for (int i = 0; i < 64; i++) { h ^= (unsigned char) hex[i]; h *= 1099511628211ull; }
+    return h | 1;
+}
+
+/* worker threads: true when at least one item is now being fetched (newly
+ * queued, or asked less than F_TIMEOUT_MS ago - its answer may still come) */
+static bool f_enqueue(char type, const char *hex, long long now_s) {
+    uint64_t k = f_key(type, hex);
+    size_t slot = (size_t) (k % F_RECENT);
+    if (f_recent[slot].key == k && now_s - f_recent[slot].at < F_RECENT_S)
+        return now_s - f_recent[slot].at <= F_TIMEOUT_MS / 1000;
+    char (*q)[65] = type == 'i' ? f_ids : f_aut;
+    int *n = type == 'i' ? &f_nids : &f_naut;
+    if (*n >= F_MAX_PENDING) return false;
+    memcpy(q[(*n)++], hex, 65);
+    f_recent[slot].key = k; f_recent[slot].at = now_s;
+    ng_atomic_fetch_add(&st_f_asked, 1);
+    return true;
+}
+
+bool acquire_fetch_enabled(void) { return A.enabled && fetch_on; }
+
+bool acquire_fetch(const char (*ids)[65], int nids, const char (*authors)[65], int naut) {
+    if (!fetch_on || ng_atomic_load(&n_open) <= 0) return false;
+    long long now_s = wall_s();
+    bool any = false;
+    pthread_mutex_lock(&f_mu);
+    for (int i = 0; i < nids; i++) any |= f_enqueue('i', ids[i], now_s);
+    for (int i = 0; i < naut; i++) any |= f_enqueue('a', authors[i], now_s);
+    pthread_mutex_unlock(&f_mu);
+    if (any && loop) us_wakeup_loop(loop);
+    return any;
+}
+
+static void f_list(char *b, size_t *n, char (*q)[65], int cnt) {
+    for (int i = 0; i < cnt; i++) {
+        if (i) b[(*n)++] = ',';
+        b[(*n)++] = '"'; memcpy(b + *n, q[i], 64); *n += 64; b[(*n)++] = '"';
+    }
+}
+
+/* acquisition thread: one fetch REQ to every open upstream without one */
+static void take_fetch(long long now) {
+    for (int i = 0; i < n_sess; i++) {
+        sess_t *s = &sess[i];
+        if (s->f_open && now - s->f_sent_ms >= F_TIMEOUT_MS) {
+            send_close(s, SUB_FETCH);
+            s->f_open = false;
+            ng_atomic_fetch_add(&st_f_timeouts, 1);
+        }
+    }
+    pthread_mutex_lock(&f_mu);
+    if (!f_nids && !f_naut) { pthread_mutex_unlock(&f_mu); return; }
+    static char ids[F_PER_REQ][65], aut[F_PER_REQ][65];
+    int ni = f_nids < F_PER_REQ ? f_nids : F_PER_REQ, na = f_naut < F_PER_REQ ? f_naut : F_PER_REQ;
+    memcpy(ids, f_ids, (size_t) ni * 65); memcpy(aut, f_aut, (size_t) na * 65);
+    memmove(f_ids, f_ids + ni, (size_t) (f_nids - ni) * 65); f_nids -= ni;
+    memmove(f_aut, f_aut + na, (size_t) (f_naut - na) * 65); f_naut -= na;
+    pthread_mutex_unlock(&f_mu);
+    size_t cap = 64 + (size_t) (ni + na) * 67 + 64;
+    char *b = (char *) malloc(cap);
+    if (!b) return;
+    size_t n = (size_t) snprintf(b, cap, "[\"REQ\",\"" SUB_FETCH "\"");
+    if (ni) { memcpy(b + n, ",{\"ids\":[", 9); n += 9; f_list(b, &n, ids, ni); memcpy(b + n, "]}", 2); n += 2; }
+    if (na) {
+        memcpy(b + n, ",{\"authors\":[", 13); n += 13; f_list(b, &n, aut, na);
+        n += (size_t) snprintf(b + n, cap - n, "],\"kinds\":[0,3,10002]}");
+    }
+    b[n++] = ']';
+    for (int i = 0; i < n_sess; i++) {
+        sess_t *s = &sess[i];
+        if (s->retired || s->state != S_OPEN || !s->vc) continue;
+        ws_send(s, WS_OP_TEXT, b, n);            /* replaces an open ngf REQ (NIP-01) */
+        s->f_open = true; s->f_sent_ms = now;
+        ng_atomic_fetch_add(&st_f_reqs, 1);
+    }
+    free(b);
 }
 
 static long long mono_ms(void) {
@@ -544,8 +656,10 @@ static void start_streams(sess_t *s) {
 /* --------------------------------------------------------- messages ---- */
 static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t olen) {
     bool live = jl_tok_eq(sub, SUB_LIVE), back = jl_tok_eq(sub, SUB_BACK);
-    int tk = live || back ? -1 : targeted_idx(sub);
-    if (!live && !back && (tk < 0 || !(s->t_open & (1u << tk)))) return;
+    bool fetch = !live && !back && s->f_open && jl_tok_eq(sub, SUB_FETCH);
+    int tk = live || back || fetch ? -1 : targeted_idx(sub);
+    if (!live && !back && !fetch && (tk < 0 || !(s->t_open & (1u << tk)))) return;
+    if (fetch) ng_atomic_fetch_add(&st_f_events, 1);
     double ca = 0;
     if (!jl_get_num(jl_str_n(obj, olen), "$.created_at", &ca)) ca = 0;
     long long c = (long long) ca;
@@ -579,6 +693,7 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
 static void on_eose(sess_t *s, jstr_t sub) {
     ng_atomic_fetch_add(&st_eose, 1);
     s->resub_backoff_ms = 0;
+    if (jl_tok_eq(sub, SUB_FETCH)) { if (s->f_open) { send_close(s, SUB_FETCH); s->f_open = false; } return; }
     int tk = targeted_idx(sub);
     if (tk >= 0) { s->t_eose |= 1u << tk; return; }
     if (jl_tok_eq(sub, SUB_LIVE)) {
@@ -618,6 +733,7 @@ static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
     fprintf(stderr, "acquire: %s closed %.*s: %s\n", s->url, (int) sub.len, sub.buf, reason);
     if (jl_tok_eq(sub, SUB_LIVE)) s->live_open = false;
     if (jl_tok_eq(sub, SUB_BACK)) s->bf_open = false;
+    if (jl_tok_eq(sub, SUB_FETCH)) { s->f_open = false; ng_atomic_fetch_add(&st_closed, 1); return; }   /* no resubscribe */
     int tk = targeted_idx(sub);
     if (tk >= 0) s->t_open &= ~(1u << tk);
     ng_atomic_fetch_add(&st_closed, 1);
@@ -736,6 +852,7 @@ static bool handshake_feed(sess_t *s) {
     memmove(s->rbuf, s->rbuf + hl, s->rlen - hl);
     s->rlen -= hl;
     s->state = S_OPEN;
+    ng_atomic_fetch_add(&n_open, 1);
     s->backoff_ms = 0;
     s->fails = 0;
     s->vc = vc_open((int) (s - sess));
@@ -779,6 +896,8 @@ static void sess_reset(sess_t *s) {
         else { aq_tls_free(s->tl); s->tl = NULL; }
     }
     s->tl_dead = false;
+    if (s->state == S_OPEN) ng_atomic_fetch_sub(&n_open, 1);
+    s->f_open = false;
     s->s = NULL; s->state = S_IDLE;
     s->rlen = s->mlen = s->olen = 0; s->in_msg = false;
     s->paused = s->paused_rate = false;
@@ -1060,6 +1179,7 @@ static void on_tick(struct us_timer_t *t) {
         }
     }
     if (A.hinted_relays > 0) take_hints(now);
+    if (fetch_on) take_fetch(now);
     for (int i = 0; i < n_sess; i++) tick_sess(&sess[i], now);
 }
 
@@ -1185,12 +1305,17 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
     /* targeted REQs: what the sub budget leaves after live (1) and backfill (1) */
     if (!A.firehose) A.backfill_jobs = 0;
     t_max_subs = A.max_subs_per_relay - (A.firehose ? 1 + (A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 ? 1 : 0) : 0);
-    if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
     targeted_on = A.interest[0] != '\0';
     if (targeted_on && strstr(filter_body, "\"authors\"")) {
         fprintf(stderr, "acquire: acquire_filter names authors: targeted subscriptions off\n");
         targeted_on = false;
     }
+    /* the on-demand fetch REQ takes one, leaving targeted at least one */
+    fetch_on = A.fetch_misses && t_max_subs >= (targeted_on ? 2 : 1);
+    if (fetch_on) t_max_subs--;
+    else if (A.fetch_misses)
+        fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for on-demand fetches: off\n");
+    if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
     if (targeted_on && t_max_subs <= 0)
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
     if (A.hinted_relays > 0 && !targeted_on) {
@@ -1252,6 +1377,8 @@ void acquire_stop(void) {
     acquire_stats_t a; acquire_stats(&a);
     fprintf(stderr, "acquire: events=%llu accepted=%llu duplicate=%llu rejected=%llu refused=%llu "
             "connects=%llu disconnects=%llu eose=%llu closed=%llu read_paused=%llu targeted_reqs=%llu "
-            "targeted_dropped=%llu\n", a.events, a.accepted, a.duplicate, a.rejected, a.refused, a.connects,
-            a.disconnects, a.eose, a.closed, a.paused, a.targeted_reqs, a.targeted_dropped);
+            "targeted_dropped=%llu fetch_asked=%llu fetch_reqs=%llu fetch_events=%llu fetch_timeouts=%llu\n",
+            a.events, a.accepted, a.duplicate, a.rejected, a.refused, a.connects,
+            a.disconnects, a.eose, a.closed, a.paused, a.targeted_reqs, a.targeted_dropped,
+            a.fetch_asked, a.fetch_reqs, a.fetch_events, a.fetch_timeouts);
 }

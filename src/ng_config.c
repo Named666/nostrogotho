@@ -71,7 +71,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->policy.req_ip_burst = 60;
     snprintf(cfg->policy.trusted_proxies, sizeof(cfg->policy.trusted_proxies), "%s", "127.0.0.1,::1");
     cfg->acquire.max_connections = 8;
-    cfg->acquire.max_subs_per_relay = 4;
+    cfg->acquire.max_subs_per_relay = 5;     /* live 1 + backfill 1 + on-demand fetch 1 + targeted 2 */
     cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
     cfg->acquire.queue_max = 4096;
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
@@ -85,6 +85,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.authors_per_req = 200;
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
     cfg->acquire.firehose = 1;
+    cfg->acquire.fetch_misses = 1;
 }
 
 /* Bounds of the i-th comma-separated entry of list, trimmed; false if none. */
@@ -257,6 +258,7 @@ static const cfg_key_t keys[] = {
     { "acquire_hinted_relays", K_INT,  0, NG_ACQ_MAX_RELAYS,             F(acquire.hinted_relays) },
     { "acquire_hinted_private", K_INT, 0, 1,                             F(acquire.hinted_private) },
     { "acquire_firehose",   K_INT,     0, 1,                             F(acquire.firehose) },
+    { "acquire_fetch_misses", K_INT,   0, 1,                             F(acquire.fetch_misses) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
 };
 #undef F

@@ -126,6 +126,7 @@ typedef struct {
     int hinted_relays;          /* acquire_hinted_relays: extra wss:// upstreams from the NIP-65 lists of the authors of interest (default 8, 0 = off) */
     int hinted_private;         /* acquire_hinted_private: 1 = hinted relays may resolve to loopback / private addresses (tests, LANs) */
     int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1, default) or only targeted (0) */
+    int fetch_misses;           /* acquire_fetch_misses: ask the upstreams for ids / profiles a REQ missed locally (1, default) */
 } ng_acquire_t;
 
 /* Cross-key check of the acquire block (pure): NG_OK when off, or when on
