@@ -86,6 +86,13 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_PJ_OBS_AR] = "INSERT INTO author_relay (pubkey, relay_id, direction, evidence_kind, evidence_event_id, observed_at)"
                      " SELECT pubkey, ?2, 2, 4, NULL, ?3 FROM event WHERE id = ?1"
                      " ON CONFLICT(pubkey, relay_id, direction, evidence_kind) DO UPDATE SET observed_at = max(observed_at, ?3)",
+    /* Projection reads (storage_read.c: NIP-45 follower counts). */
+    [PS_PJ_OUTBOX_MAX] = "SELECT max(seq) FROM projection_outbox",
+    /* a queued change that may touch follow_edge: a kind 3, or a row whose event is gone (deleted) */
+    [PS_PJ_PENDING3] = "SELECT EXISTS (SELECT 1 FROM projection_outbox o LEFT JOIN event e ON e.id = o.event_id"
+                       " WHERE o.seq > ?1 AND (e.kind IS NULL OR e.kind = 3))",
+    [PS_PJ_FOLLOWERS_N] = "SELECT count(*) FROM follow_edge WHERE followed = ?",
+    [PS_PJ_FOLLOWERS] = "SELECT follower FROM follow_edge WHERE followed = ?",
 };
 static NG_THREAD_LOCAL sqlite3_stmt *ps[PS_COUNT];
 

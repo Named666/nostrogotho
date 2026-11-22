@@ -34,7 +34,6 @@
 #define PJ_VERSION 1
 #define PJ_KINDS "1, 3, 6, 7, 16, 10002"
 #define PJ_MAX_RELAYS_PER_LIST 32       /* NIP-65 / kind-3 hint rows taken per event */
-#define PJ_MAX_FOLLOWS 20000            /* p tags taken from one kind-3 */
 
 enum { REL_REPLY = 1, REL_ROOT = 2, REL_REACTION = 3, REL_REPOST = 4 };
 enum { DIR_READ = 1, DIR_WRITE = 2, DIR_BOTH = 3 };

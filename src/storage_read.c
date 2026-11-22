@@ -10,6 +10,7 @@
 #include "crypto.h"
 #include "json_util.h"
 #include "memidx.h"
+#include "platform/ng_atomic.h"
 #include "storage_query.h"
 
 /* get_event_by_id - Retrieve a single event by ID from database
@@ -366,6 +367,88 @@ static bool tag_overflow_present(void) {
     return yes;
 }
 
+/* ---------------------------------------------- projection fast paths --- */
+/* NIP-45 follower counts. {"kinds":[3],"#p":[<pk>]} counts the latest
+ * contact list (kind 3 is replaceable: only the newest per author is
+ * stored) of every author who follows pk - exactly the follow_edge rows
+ * with followed = pk (one per follower: a list naming pk twice is still
+ * one event). So COUNT reads one covering index range instead of
+ * re-reading every candidate event by seq; the HLL variant reads the
+ * follower pubkeys from the same range. Nothing is allocated per request
+ * (cached prepared statements, stack buffers). Used only when it gives the
+ * NIP-01 answer: projections on, no other condition in the filter (ids,
+ * authors, since, until, search, another tag), one lowercase 64-hex value
+ * (tag values match exactly, and follow_edge only keeps such pubkeys), no
+ * stored list can exceed the follow_edge cap (max_event_tags <=
+ * PJ_MAX_FOLLOWS), and no change the projector has not applied yet can
+ * touch follow_edge: the queued outbox rows (at most PJ_FRESH_MAX of them,
+ * else a rebuild or a long backlog is running) include no kind 3 and no
+ * deletion. So a client that publishes a contact list and counts right
+ * after gets the same answer as from the event table (read-your-writes);
+ * while such a change waits (normally < 250 ms) the generic path answers.
+ * Expired (NIP-40) and deleted events count exactly as on the generic
+ * path: until their row is gone. */
+static bool followers_target(const filter_t *f, uint8_t pk[32]) {
+    if (!ngdb_proj_on || f->ids_count || f->authors_count || f->search || f->since > 0 || f->until > 0 ||
+        f->kinds_count != 1 || f->kinds[0] != 3 || f->tags_count != 1) return false;
+    const tag_t *t = &f->tags[0];
+    if (t->count != 2 || !t->elements[0] || strcmp(t->elements[0], "p") != 0 || !t->elements[1] ||
+        strlen(t->elements[1]) != 64 || (size_t) ng_limits.max_event_tags > PJ_MAX_FOLLOWS) return false;
+    for (int i = 0; i < 32; i++) {
+        int v = 0;
+        for (int k = 0; k < 2; k++) {
+            char c = t->elements[1][2 * i + k];
+            int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+            if (d < 0) return false;
+            v = v * 16 + d;
+        }
+        pk[i] = (uint8_t) v;
+    }
+    sqlite3_stmt *ck = ngdb_ps(PS_PJ_CKPT_GET);
+    if (!ck) return false;
+    int64_t applied = sqlite3_step(ck) == SQLITE_ROW ? sqlite3_column_int64(ck, 0) : -1;
+    sqlite3_reset(ck);
+    sqlite3_stmt *mx = ngdb_ps(PS_PJ_OUTBOX_MAX);
+    if (!mx || applied < 0) return false;
+    int64_t top = sqlite3_step(mx) == SQLITE_ROW ? sqlite3_column_int64(mx, 0) : 0;
+    sqlite3_reset(mx);
+    if (top <= applied) return true;
+    if (top - applied > PJ_FRESH_MAX) return false;
+    sqlite3_stmt *pd = ngdb_ps(PS_PJ_PENDING3);
+    if (!pd) return false;
+    sqlite3_bind_int64(pd, 1, applied);
+    bool pending = sqlite3_step(pd) != SQLITE_ROW || sqlite3_column_int(pd, 0) != 0;
+    sqlite3_reset(pd);
+    return !pending;
+}
+
+static ng_atomic_ullong fast_reads;
+unsigned long long storage_projection_fast_reads(void) { return ng_atomic_load(&fast_reads); }
+
+/* count / hll (NULL: count only) of pk's followers. */
+static ng_status_t count_followers(const uint8_t pk[32], int *out, uint8_t *hll, int offset) {
+    ng_atomic_fetch_add(&fast_reads, 1);
+    sqlite3_stmt *st = ngdb_ps(hll ? PS_PJ_FOLLOWERS : PS_PJ_FOLLOWERS_N);
+    if (!st) return NG_E_IO;
+    sqlite3_bind_blob(st, 1, pk, 32, SQLITE_STATIC);
+    int rc, n = 0;
+    if (!hll) {
+        rc = sqlite3_step(st);
+        if (rc == SQLITE_ROW) { n = sqlite3_column_int(st, 0); rc = SQLITE_DONE; }
+    } else {
+        while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+            const uint8_t *f = (const uint8_t *) sqlite3_column_blob(st, 0);
+            if (!f || sqlite3_column_bytes(st, 0) != 32) continue;
+            n++;
+            hll_add(hll, offset, f);
+        }
+    }
+    sqlite3_reset(st);
+    if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); return NG_E_IO; }
+    *out = n;
+    return NG_OK;
+}
+
 /* send_records - Query and stream events matching filters (NIP-01, NIP-45)
  *
  * Filters are OR'd: each compiles (storage_query) to one statement with its
@@ -402,6 +485,14 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
         /* NIP-01: limit:0 asks for no stored events (live events only);
          * COUNT ignores limit. */
         if (!do_count && filter->limit_set && filter->limit == 0) continue;
+        uint8_t fpk[32];
+        if (do_count && followers_target(filter, fpk)) {
+            int n = 0;
+            ng_status_t fs = count_followers(fpk, &n, NULL, 0);
+            if (fs != NG_OK) return fs;
+            total_count += n;
+            continue;
+        }
         int limit = !filter->limit_set ? ng_limits.default_limit
                   : filter->limit < ng_limits.max_limit ? filter->limit : ng_limits.max_limit;
 
@@ -467,6 +558,8 @@ ng_status_t ngdb_count_hll(const filter_t *filter, int offset, int *out_count, u
         filter->kinds_count > max_items || filter->tags_count > max_items) return NG_E_TOOBIG;
     memset(hll, 0, 256);
     *out_count = 0;
+    uint8_t fpk[32];
+    if (followers_target(filter, fpk)) return count_followers(fpk, out_count, hll, offset);
     sq_set_overflow(filter->tags_count > 0 && tag_overflow_present());
     size_t drive = mem_drive(filter);
     if (drive < filter->tags_count) {

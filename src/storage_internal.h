@@ -29,7 +29,8 @@ extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
 enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_TAG_OVERFLOW,
        PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS,
        PS_PJ_OUTBOX_SEL, PS_PJ_EVENT, PS_PJ_FOLLOW_CLEAR, PS_PJ_FOLLOW_ADD, PS_PJ_AR_CLEAR, PS_PJ_AR_ADD, PS_PJ_REF_ADD,
-       PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR, PS_COUNT };
+       PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR,
+       PS_PJ_OUTBOX_MAX, PS_PJ_PENDING3, PS_PJ_FOLLOWERS_N, PS_PJ_FOLLOWERS, PS_COUNT };
 /* Tag index rows per multi-row INSERT step (PS_TAG_INSERT_CHUNK). */
 #define TAG_CHUNK 4
 
@@ -55,6 +56,8 @@ bool ngdb_acq_schema(void);
  * triggers only when enabled (rebuilding when they were absent). */
 bool ngdb_proj_schema(bool enabled);
 extern bool ngdb_proj_on;
+#define PJ_MAX_FOLLOWS 20000            /* p tags taken from one kind-3 (follow_edge) */
+#define PJ_FRESH_MAX   4096             /* outbox rows a projection read checks for pending changes (else: the generic path) */
 int ngdb_project_step(int max, int64_t *applied_seq);
 ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_t now);
 ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,

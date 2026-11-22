@@ -26,6 +26,7 @@ run follow_list env RELAY_BIN=$B $PY tests/test_follow_list.py
 run acquire env RELAY_BIN=$B $PY tests/test_acquire.py
 run acquire_bad env RELAY_BIN=$B $PY tests/test_acquire_bad.py
 run projections env RELAY_BIN=$B $PY tests/test_projections.py
+run followers_count env RELAY_BIN=$B $PY tests/test_followers_count.py
 run acquire_targeted env RELAY_BIN=$B $PY tests/test_acquire_targeted.py
 run acquire_tls env RELAY_BIN=$B $PY tests/test_acquire_tls.py
 run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py

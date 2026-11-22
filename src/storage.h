@@ -411,4 +411,7 @@ bool storage_relay_url_canon(const char *in, char *out, size_t cap);
  */
 char *escape_like(const char *str, size_t len);
 
+/* COUNTs answered from a projection (storage_read.c fast paths). */
+unsigned long long storage_projection_fast_reads(void);
+
 #endif /* STORAGE_H_ */
