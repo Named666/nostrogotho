@@ -129,6 +129,39 @@ void ngb_queue_close(ng_conn_t *c) {
     else relay_conn_unref(&c->base);
 }
 
+/* Any thread (no I/O loop): connections that are not sockets, e.g. the
+ * acquisition sessions (acquire.c). One lock per job. */
+static void direct_queue(ng_conn_t *c, job_t *j) {
+    ng_atomic_fetch_add_explicit(&workers[c->base.shard].qbytes, job_cost(j), NG_MO_RELAXED);
+    j->next = NULL;
+    worker_push_list(c->base.shard, j, j);
+}
+
+bool ngb_queue_open_direct(ng_conn_t *c) {
+    job_t *j = job_new(J_OPEN, c, 0);
+    if (!j) return false;
+    relay_conn_retain(&c->base);
+    direct_queue(c, j);
+    return true;
+}
+
+bool ngb_queue_message_direct(ng_conn_t *c, const char *msg, size_t len) {
+    job_t *j = job_new(J_MSG, c, len + 1);
+    if (!j) return false;
+    ng_atomic_fetch_add_explicit(&c->pending, 1, NG_MO_RELAXED);
+    memcpy(j->payload, msg, len); j->payload[len] = '\0'; j->len = len;
+    relay_conn_retain(&c->base);
+    direct_queue(c, j);
+    return true;
+}
+
+bool ngb_queue_close_direct(ng_conn_t *c) {
+    job_t *j = job_new(J_CLOSE, c, 0);              /* inherits the caller's ref */
+    if (!j) return false;
+    direct_queue(c, j);
+    return true;
+}
+
 static void bset_unref(bset_t *s) {
     if (ng_atomic_fetch_sub(&s->refs, 1) == 1) {
         for (int i = 0; i < s->n; i++) relay_bcast_free(s->b[i]);
@@ -247,6 +280,8 @@ static void *worker_thread(void *arg) {
     if (st->thread_close) st->thread_close();
     return NULL;
 }
+
+int ngb_workers_count(void) { return n_workers; }
 
 int ngb_workers_start(int n, bool bv) {
     if (n < 1) n = 1;

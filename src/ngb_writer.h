@@ -39,6 +39,14 @@ void ngb_writer_stop(void);
 /* relay_publish_fn: worker thread. */
 void ngb_writer_publish(relay_conn_t *conn, struct relay_bcast *bcast);
 
+/* Metadata job (acquisition provenance, cursors): fn(storage, arg, in_tx)
+ * runs on the writer thread inside the next batch's transaction (in_tx
+ * false if BEGIN failed) and owns arg. Never refused for queue depth (the
+ * producer bounds itself); false only on allocation failure. Any thread. */
+struct storage_context;
+typedef void (*ngb_meta_fn)(struct storage_context *st, void *arg, bool in_tx);
+bool ngb_writer_meta(ngb_meta_fn fn, void *arg);
+
 /* EVENTs queued for the writer (any thread, relaxed). */
 int ngb_writer_depth(void);
 /* Publishes refused because the queue was full. */

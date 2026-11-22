@@ -22,6 +22,8 @@ typedef struct wjob {
     struct wjob *next;
     relay_conn_t *conn;
     relay_bcast_t *bc;
+    ngb_meta_fn meta;                   /* non-NULL: a metadata job (conn, bc NULL) */
+    void *arg;
 } wjob_t;
 
 /* Queue: producers are the workers, the consumer is the writer. */
@@ -68,13 +70,27 @@ void ngb_writer_publish(relay_conn_t *rc, relay_bcast_t *bc) {
         nip_plugin_send_status(rc, "OK", bc->ev.id, false, full ? NGB_OVERLOAD_MSG : "error: out of memory");
         dedupe_release(bc->ev.id); relay_bcast_free(bc); ngb_unref_later(rc); return;   /* worker thread */
     }
-    w->next = NULL; w->conn = rc; w->bc = bc;
+    w->next = NULL; w->conn = rc; w->bc = bc; w->meta = NULL; w->arg = NULL;
     pthread_mutex_lock(&writer_mu);
     bool was_empty = writer_head == NULL;
     if (writer_tail) writer_tail->next = w; else writer_head = w;
     writer_tail = w;
     pthread_mutex_unlock(&writer_mu);
     if (was_empty) pthread_cond_signal(&writer_cv);
+}
+
+bool ngb_writer_meta(ngb_meta_fn fn, void *arg) {
+    wjob_t *w = (wjob_t *) malloc(sizeof(*w));
+    if (!w) return false;
+    ng_atomic_fetch_add(&writer_depth, 1);
+    w->next = NULL; w->conn = NULL; w->bc = NULL; w->meta = fn; w->arg = arg;
+    pthread_mutex_lock(&writer_mu);
+    bool was_empty = writer_head == NULL;
+    if (writer_tail) writer_tail->next = w; else writer_head = w;
+    writer_tail = w;
+    pthread_mutex_unlock(&writer_mu);
+    if (was_empty) pthread_cond_signal(&writer_cv);
+    return true;
 }
 
 /* ---------------------------------------------- per-batch id set ------
@@ -152,6 +168,11 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
     batch_seen_reset();
     bool tx = st->begin_batch && st->begin_batch();
     for (int i = 0; i < n; i++) {
+        if (batch[i]->meta) {                        /* same transaction, no OK */
+            memset(&results[i], 0, sizeof(results[i]));
+            batch[i]->meta(st, batch[i]->arg, tx);
+            continue;
+        }
         if (!batch_seen_add(batch[i]->bc->ev.id)) {
             results[i] = nip_plugin_duplicate("duplicate: already have this event");
             continue;
@@ -174,9 +195,10 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
 /* Settle dedupe, answer OK, and fan out only events newly written (or
  * ephemeral). Releases every batch entry. */
 static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
-    for (int i = 0; i < n; i++) relay_core_dedupe_settle(&batch[i]->bc->ev, &results[i]);
+    for (int i = 0; i < n; i++) if (!batch[i]->meta) relay_core_dedupe_settle(&batch[i]->bc->ev, &results[i]);
     int k = 0;
     for (int i = 0; i < n; i++) {
+        if (batch[i]->meta) { free(batch[i]); continue; }
         relay_conn_t *rc = batch[i]->conn;
         relay_core_send_ok(rc, &batch[i]->bc->ev, &results[i]);
         if (results[i].accepted && results[i].should_broadcast && !results[i].duplicate) fan[k++] = batch[i]->bc;

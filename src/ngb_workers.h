@@ -30,6 +30,8 @@
 /* Start n (1..RELAY_MAX_SHARDS) workers. batch_verify enables batch
  * Schnorr pre-verification of EVENT bursts. Returns the number started. */
 int ngb_workers_start(int n, bool batch_verify);
+/* Workers running (shards 0..count-1). */
+int ngb_workers_count(void);
 /* Wake every worker, let it finish queued jobs, join it. */
 void ngb_workers_stop(void);
 
@@ -42,6 +44,14 @@ bool ngb_queue_message(ng_conn_t *c, const char *msg, size_t len);
 /* Queue on_close; inherits the socket's reference (released by the worker).
  * On allocation failure the reference is dropped here. */
 void ngb_queue_close(ng_conn_t *c);
+
+/* --- any thread: connections without a socket (acquire.c) --------------- */
+/* Same jobs as above, handed to c's worker immediately (one lock each).
+ * open/message take a reference; close inherits the caller's. false on
+ * allocation failure (close: the caller still owns its reference). */
+bool ngb_queue_open_direct(ng_conn_t *c);
+bool ngb_queue_message_direct(ng_conn_t *c, const char *msg, size_t len);
+bool ngb_queue_close_direct(ng_conn_t *c);
 
 /* Inbound bytes queued + in progress on worker w (any thread, relaxed). */
 size_t ngb_worker_queued_bytes(int w);
