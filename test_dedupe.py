@@ -41,8 +41,7 @@ def rows(sql, *a):
 
 async def conn():
     ws = await websockets.connect(URL, max_size=None)
-    await asyncio.wait_for(ws.recv(), 3)          # AUTH challenge
-    return ws
+    return ws                                     # nip42 off by default: no AUTH challenge
 
 async def collect(ws, secs, pred=lambda m: True):
     out, end = [], time.time() + secs
