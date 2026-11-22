@@ -286,8 +286,6 @@ bool server_run(int port) {
     n_shards = ngb_workers_start(n_workers, !(bv && strcmp(bv, "0") == 0));
     bool ok = n_shards > 0 && ngb_writer_start(opt.writer_queue_max);
     if (!ok) fprintf(stderr, "server: could not start worker/writer threads\n");
-    if (ok && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
-    if (ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
 
     if (ok) {
         ngws_config_t cfg; memset(&cfg, 0, sizeof(cfg));
@@ -304,9 +302,12 @@ bool server_run(int port) {
         cfg.on_http = on_http;
         srv = ngws_server_create(&cfg);
         if (srv) ngb_outbox_set_server(srv);
+        /* after srv exists: workers admit acquired EVENTs against its backlog */
+        if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
+        if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
         fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d writer=1 backlog=%d\n",
                 port, n_loops, n_shards, ngws_listen_backlog(&cfg));
-        ok = srv && ngws_server_run(srv);
+        ok = ok && srv && ngws_server_run(srv);
     }
 
     acquire_stop();             /* its last EVENTs still reach the workers and writer */
