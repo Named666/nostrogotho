@@ -650,7 +650,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
                 memcpy(kinds + nk, filters[i].kinds, filters[i].kinds_count * sizeof(int));
                 nk += filters[i].kinds_count;
             }
-            qr = qcache_get(key, klen, storage_change_gen(kinds, all ? 0 : nk), &qe);
+            qr = qcache_get(key, klen, all || !nk ? storage_change_gen(NULL, 0) : storage_change_gen(kinds, nk), &qe);
             free(key);
         }
     }
