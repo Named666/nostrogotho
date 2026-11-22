@@ -726,7 +726,9 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
         char raw[256];
         if (!ng_acquire_relay(&A, i, raw, sizeof raw) || !storage_relay_url_canon(raw, s->url, sizeof s->url) ||
             !parse_url(s)) {
-            fprintf(stderr, "acquire_relays: '%s' is not supported (ws:// only: this build has no TLS)\n", raw);
+            fprintf(stderr, "acquire_relays: '%s' is not supported: this build has no TLS, so upstreams must be "
+                            "ws://. For a wss:// relay, run a local nginx TLS proxy and list its ws://127.0.0.1:<port> "
+                            "address instead (see docs/ACQUIRE-TLS-PROXY.md)\n", raw);
             if (st->rollback_batch) st->rollback_batch();
             return false;
         }

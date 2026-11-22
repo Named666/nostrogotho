@@ -136,5 +136,12 @@ time.sleep(1)
 plain.stop()
 check("acquire off by default: no upstream connection", "acquire:" not in plain.logtext())
 
+# wss:// is refused at startup with a pointer to the nginx TLS proxy
+try:
+    w = Relay("acquire = 1\nacquire_relays = wss://relay.example\n"); w.stop(); wmsg = "started"
+except RuntimeError as e:
+    wmsg = str(e)
+check("wss:// refused, pointing at the nginx proxy", "nginx" in wmsg and "ACQUIRE-TLS-PROXY" in wmsg, wmsg[-300:])
+
 for u in ups: u.stop()
 sys.exit(summary())
