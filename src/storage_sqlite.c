@@ -163,7 +163,7 @@ static ng_atomic_ullong gen_all;
 static ng_atomic_ullong gen_kind[GEN_BUCKETS];
 static NG_THREAD_LOCAL uint64_t gen_touched[GEN_BUCKETS / 64];
 static NG_THREAD_LOCAL bool gen_any;
-static int db_wal_ckpt;                  /* wal_autocheckpoint emulated by the WAL hook */
+static NG_THREAD_LOCAL int db_wal_ckpt;  /* wal_autocheckpoint emulated by the WAL hook (per writer connection thread) */
 
 void storage_set_change_gen(bool on) { db_gen_on = on; }
 
