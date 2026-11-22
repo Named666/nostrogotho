@@ -93,6 +93,36 @@ typedef struct {
     char trusted_proxies[480];  /* trusted_proxies: addresses / CIDRs whose X-Forwarded-For is believed */
 } ng_policy_t;
 
+/* Upstream acquisition (ARCHITECTURE-1.md 3, 5.1): the relay also fetches
+ * events from a small operator-configured relay set and admits them through
+ * the normal pipeline. Off by default; with acquire = 0 nothing below is used
+ * and the relay behaves exactly as without these keys. */
+#define NG_ACQ_MAX_RELAYS 64    /* acquire_max_connections upper bound */
+typedef struct {
+    int enabled;                /* acquire: 0 = off (default), 1 = on */
+    char relays[480];           /* acquire_relays: ws(s):// URLs, comma-separated */
+    char filter[480];           /* acquire_filter: NIP-01 filter JSON sent upstream ("" = all kinds) */
+    int max_connections;        /* acquire_max_connections: upstream sockets (and relays) */
+    int max_subs_per_relay;     /* acquire_max_subs_per_relay: open upstream REQs per relay */
+    int queue_max;              /* acquire_queue_max: remote events waiting for the writer */
+    size_t max_bytes_per_sec;   /* acquire_max_bytes_per_sec: inbound per relay, 0 = unlimited */
+    int backfill_limit;         /* acquire_backfill_limit: "limit" of one backfill page */
+    int backfill_jobs;          /* acquire_backfill_jobs: concurrent backfill jobs per relay */
+    int reconnect_min_ms;       /* acquire_reconnect_min_ms: first reconnect delay */
+    int reconnect_max_ms;       /* acquire_reconnect_max_ms: backoff cap */
+    int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: resume since = cursor - overlap */
+} ng_acquire_t;
+
+/* Cross-key check of the acquire block (pure): NG_OK when off, or when on
+ * with 1..max_connections relay URLs, each ws:// or wss:// with a host and
+ * no spaces, and reconnect_min_ms <= reconnect_max_ms. NG_E_INVALID or
+ * NG_E_RANGE otherwise. *n_relays (may be NULL) gets the URL count. */
+ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays);
+
+/* Copy the i-th URL of a->relays (0-based, trimmed) into out. false when
+ * there is no such entry or it does not fit. */
+bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
+
 #define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
 #define NG_VERSION      "0.2.0"
 
@@ -116,6 +146,7 @@ typedef struct {
     ng_limits_t limits;         /* protocol limits (see ng_limits_t) */
     ng_relay_info_t info;       /* identity and policy (see ng_relay_info_t) */
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */
+    ng_acquire_t acquire;       /* upstream acquisition (see ng_acquire_t) */
 } ng_config_t;
 
 /* Process-wide relay info, like ng_limits: set once at startup. */

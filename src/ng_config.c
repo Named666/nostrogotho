@@ -68,6 +68,63 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->policy.event_pubkey_burst = 30;
     cfg->policy.req_ip_burst = 60;
     snprintf(cfg->policy.trusted_proxies, sizeof(cfg->policy.trusted_proxies), "%s", "127.0.0.1,::1");
+    cfg->acquire.max_connections = 8;
+    cfg->acquire.max_subs_per_relay = 4;
+    cfg->acquire.queue_max = 4096;
+    cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
+    cfg->acquire.backfill_limit = 500;
+    cfg->acquire.backfill_jobs = 1;
+    cfg->acquire.reconnect_min_ms = 1000;
+    cfg->acquire.reconnect_max_ms = 300000;
+    cfg->acquire.cursor_overlap_secs = 60;
+}
+
+/* Bounds of the i-th comma-separated entry of list, trimmed; false if none. */
+static bool list_item(const char *list, int i, const char **b, size_t *n) {
+    const char *p = list;
+    for (int k = 0; ; k++) {
+        const char *e = strchr(p, ',');
+        size_t len = e ? (size_t) (e - p) : strlen(p);
+        const char *s = p;
+        while (len && isspace((unsigned char) *s)) { s++; len--; }
+        while (len && isspace((unsigned char) s[len - 1])) len--;
+        if (k == i) { *b = s; *n = len; return len > 0; }
+        if (!e) return false;
+        p = e + 1;
+    }
+}
+
+bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap) {
+    const char *b; size_t n;
+    if (!list_item(a->relays, i, &b, &n) || n >= cap) return false;
+    memcpy(out, b, n); out[n] = '\0';
+    return true;
+}
+
+ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays) {
+    int n = 0;
+    const char *p = a->relays;
+    while (isspace((unsigned char) *p)) p++;
+    if (*p) {                                   /* every entry must be a URL */
+        for (;; n++) {
+            const char *b; size_t len;
+            if (!list_item(a->relays, n, &b, &len)) {
+                const char *c = a->relays;      /* past the last entry, or an empty one? */
+                for (int k = 0; k < n && c; k++) { c = strchr(c, ','); if (c) c++; }
+                if (c) return NG_E_INVALID;
+                break;
+            }
+            size_t sch = !strncmp(b, "ws://", 5) ? 5 : !strncmp(b, "wss://", 6) ? 6 : 0;
+            if (!sch || len <= sch) return NG_E_INVALID;
+            for (size_t k = 0; k < len; k++) if (isspace((unsigned char) b[k])) return NG_E_INVALID;
+        }
+    }
+    if (n_relays) *n_relays = n;
+    if (!a->enabled) return NG_OK;
+    if (n == 0) return NG_E_INVALID;
+    if (n > a->max_connections) return NG_E_RANGE;
+    if (a->reconnect_min_ms > a->reconnect_max_ms) return NG_E_RANGE;
+    return NG_OK;
 }
 
 bool ng_parse_size(const char *v, size_t lo, size_t hi, size_t *out) {
@@ -159,6 +216,18 @@ static const cfg_key_t keys[] = {
     { "banned_ips",         K_STR,     0, sizeof(((ng_policy_t *) 0)->banned_ips), F(policy.banned_ips) },
     { "ban_file",           K_STR,     0, sizeof(((ng_policy_t *) 0)->ban_file), F(policy.ban_file) },
     { "trusted_proxies",    K_STR,     0, sizeof(((ng_policy_t *) 0)->trusted_proxies), F(policy.trusted_proxies) },
+    { "acquire",            K_INT,     0, 1,                           F(acquire.enabled) },
+    { "acquire_relays",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
+    { "acquire_filter",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->filter), F(acquire.filter) },
+    { "acquire_max_connections",   K_INT, 1, NG_ACQ_MAX_RELAYS,     F(acquire.max_connections) },
+    { "acquire_max_subs_per_relay", K_INT, 1, 64,                   F(acquire.max_subs_per_relay) },
+    { "acquire_queue_max",  K_INT,     1, (size_t) 1 << 20,            F(acquire.queue_max) },
+    { "acquire_max_bytes_per_sec", K_SIZE, 0, (size_t) 1 << 32,     F(acquire.max_bytes_per_sec) },
+    { "acquire_backfill_limit", K_INT, 1, 5000,                        F(acquire.backfill_limit) },
+    { "acquire_backfill_jobs", K_INT,  0, 16,                          F(acquire.backfill_jobs) },
+    { "acquire_reconnect_min_ms", K_INT, 10, 3600000,                  F(acquire.reconnect_min_ms) },
+    { "acquire_reconnect_max_ms", K_INT, 10, 86400000,                 F(acquire.reconnect_max_ms) },
+    { "acquire_cursor_overlap_secs", K_INT, 0, 86400,                  F(acquire.cursor_overlap_secs) },
 };
 #undef F
 

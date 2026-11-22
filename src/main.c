@@ -61,6 +61,14 @@ static bool apply_config(const char *service_url, int min_pow, int lower_limit, 
         fprintf(stderr, "invalid tag_index '%s': memory or sqlite\n", cfg.limits.tag_index);
         return false;
     }
+    int n_up = 0;
+    ng_status_t acq = ng_acquire_check(&cfg.acquire, &n_up);
+    if (acq != NG_OK) {
+        fprintf(stderr, "invalid acquire settings: %s (acquire = 1 needs 1..acquire_max_connections ws(s):// URLs "
+                        "in acquire_relays, and acquire_reconnect_min_ms <= acquire_reconnect_max_ms)\n",
+                ng_status_str(acq));
+        return false;
+    }
     ng_limits_apply(&cfg.limits);
     ng_relay_info_apply(info);
     server_set_config(&cfg);

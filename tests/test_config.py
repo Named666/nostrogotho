@@ -69,6 +69,15 @@ for text, valid, explicit in [
     ("conn_pending_max = 5X\n", False, True),
     ("listen_backlog = 8192\n", True, True),
     ("listen_backlog = 0\n", False, True),
+    ("acquire = 0\n", True, True),
+    ("acquire_relays = ws://127.0.0.1:1\n", True, True),   # listed but off: no connection
+    ("acquire = 1\n", False, True),                        # on without relays
+    ("acquire = 1\nacquire_relays = http://x\n", False, True),
+    ("acquire = 2\n", False, True),
+    ("acquire_relays = ws://a, ,ws://b\n", False, True),   # empty entry
+    ("acquire = 1\nacquire_relays = ws://a,ws://b\nacquire_max_connections = 1\n", False, True),
+    ("acquire_reconnect_min_ms = 5000\nacquire_reconnect_max_ms = 100\nacquire = 1\n"
+     "acquire_relays = wss://r.example\n", False, True),
 ]:
     check(text, valid, explicit)
-print("PASS: 19 runtime config startup cases")
+print("PASS: 27 runtime config startup cases")

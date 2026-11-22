@@ -112,9 +112,38 @@ static void test_limits_and_info(void) {
     ng_limits_defaults(&l); ng_limits_apply(&l);
 }
 
+static void test_acquire(void) {
+    ng_config_t c; ng_config_defaults(&c);
+    int n = -1; char u[64];
+    CHECK(c.acquire.enabled == 0 && ng_acquire_check(&c.acquire, &n) == NG_OK && n == 0);   /* default off */
+    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", " ws://a:7000 ,wss://b.example/x ") == NG_OK);
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 2);
+    CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "ws://a:7000"));
+    CHECK(ng_acquire_relay(&c.acquire, 1, u, sizeof u) && !strcmp(u, "wss://b.example/x"));
+    CHECK(!ng_acquire_relay(&c.acquire, 2, u, sizeof u));
+    CHECK(!ng_acquire_relay(&c.acquire, 0, u, 5));                         /* does not fit */
+    CHECK(ng_config_set(&c, "acquire_max_connections", "1") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "acquire_max_connections", "65") == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "acquire_max_connections", "8") == NG_OK);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://a,,ws://b") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://a,") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "https://a") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://a b") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://a") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_OK);
+    CHECK(ng_config_set(&c, "acquire_reconnect_min_ms", "9000") == NG_OK &&
+          ng_config_set(&c, "acquire_reconnect_max_ms", "8000") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "acquire", "0") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_OK);  /* off: budgets unchecked */
+    CHECK(ng_config_set(&c, "acquire", "2") == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "acquire_max_bytes_per_sec", "0") == NG_OK && c.acquire.max_bytes_per_sec == 0);
+    CHECK(ng_config_set(&c, "acquire_queue_max", "0") == NG_E_RANGE);
+}
+
 int main(void) {
     test_parse_line();
     test_parse_size();
+    test_acquire();
     test_keys();
     test_load();
     test_limits_and_info();
