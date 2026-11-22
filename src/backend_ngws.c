@@ -49,6 +49,7 @@
 #include "ngb_workers.h"
 #include "acquire.h"
 #include "projector.h"
+#include "qcache.h"
 #include "ngb_writer.h"
 #include "ngws/ngws.h"
 #include "ratelimit.h"
@@ -321,6 +322,12 @@ bool server_run(int port) {
                 (unsigned long long) ng_atomic_load(&stat_shed_loop), (unsigned long long) ng_atomic_load(&stat_shed_core),
                 ngb_writer_shed(), ns.closed_conn_limit, ns.closed_total_limit, ngb_workers_preverified(),
                 (unsigned long long) ng_atomic_load(&stat_read_paused));
+    }
+    if (qcache_enabled()) {
+        qcache_stats_t qs; qcache_stats(&qs);
+        fprintf(stderr, "qcache: hits=%llu coalesced=%llu misses=%llu stale=%llu bypass=%llu evictions=%llu entries=%zu bytes=%zu\n",
+                qs.hits, qs.coalesced, qs.misses, qs.stale, qs.bypass, qs.evictions, qs.entries, qs.bytes);
+        qcache_shutdown();
     }
     relay_core_shutdown();
     ngb_outbox_pool_drain();

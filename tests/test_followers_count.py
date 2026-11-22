@@ -13,7 +13,7 @@ from ngtest import Key, WS, Relay, check, summary
 X, Y = Key(), Key()
 N = int(os.environ.get("NG_FOLLOWERS", "1200"))
 now = int(time.time()) - 1000
-r = Relay("projections = 1\n")
+r = Relay("projections = 1\nquery_cache_mb = 0\n")   # this test measures the projection path itself
 ws = WS(r.port)
 def pub_many(evs):
     for i in range(0, len(evs), 200):
@@ -86,7 +86,7 @@ m = re.search(r"fast_counts=(\d+)", r.logtext())
 check("projection path used (fast_counts)", m and int(m.group(1)) >= 20 + 2, m and m.group(0))
 
 # the same database with projections off: the generic path must agree
-g = Relay("projections = 0\n", db=r.db); w = WS(g.port)
+g = Relay("projections = 0\nquery_cache_mb = 0\n", db=r.db); w = WS(g.port)
 gx, ghx = count(w, {"kinds": [3], "#p": [X.pk]})
 gy, ghy = count(w, {"kinds": [3], "#p": [Y.pk]})
 check("generic COUNT agrees (X, Y)", (gx, gy) == (cx, cy), ((gx, gy), (cx, cy)))

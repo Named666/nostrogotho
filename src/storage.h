@@ -365,6 +365,12 @@ void storage_set_search(bool on);
 /* Social projections on (change-capture triggers, rebuild when switched
  * on). Startup only, before init(). */
 void storage_set_projections(bool on);
+/* Change generations for the response cache (storage_sqlite.c): startup,
+ * before the writer opens. storage_change_gen: the generation of the given
+ * kinds (n = 0: of everything); equal values before two queries mean no
+ * event of those kinds was inserted or deleted in between. */
+void storage_set_change_gen(bool on);
+uint64_t storage_change_gen(const int *kinds, size_t n);
 /* NIP-01 tag index scope: only tags named by a letter in `letters`
  * (NULL = keep; default "epaqtdhk", "*" = all 52) are indexed, at most
  * max_per_event per event (default NG_TAG_CAP_DEFAULT). Filters on other

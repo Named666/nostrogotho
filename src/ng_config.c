@@ -9,7 +9,7 @@
 
 ng_limits_t ng_limits = {
     (size_t) 5 << 20, (size_t) 512 << 10, (size_t) 256 << 10, 5000,
-    100, 20, 100, 500, 500, 5000, 10000, 1, "epaqtdhk", 2000, "memory", 0, 300
+    100, 20, 100, 500, 500, 5000, 10000, 1, "epaqtdhk", 2000, "memory", 0, 300, 16, 30
 };
 
 void ng_limits_defaults(ng_limits_t *l) {
@@ -30,6 +30,8 @@ void ng_limits_defaults(ng_limits_t *l) {
     snprintf(l->tag_index, sizeof(l->tag_index), "%s", "memory");
     l->tag_index_memory_mb = 0;
     l->tag_index_snapshot_secs = 300;
+    l->query_cache_mb = 16;
+    l->query_cache_ttl = 30;
 }
 
 void ng_limits_apply(const ng_limits_t *l) {
@@ -220,6 +222,8 @@ static const cfg_key_t keys[] = {
     { "tag_index",          K_STR,     1, sizeof(((ng_limits_t *) 0)->tag_index), F(limits.tag_index) },
     { "tag_index_memory_mb", K_INT,    0, (size_t) 1 << 24,            F(limits.tag_index_memory_mb) },
     { "tag_index_snapshot_secs", K_INT, 0, 604800,                     F(limits.tag_index_snapshot_secs) },
+    { "query_cache_mb",     K_INT,     0, 65536,                       F(limits.query_cache_mb) },
+    { "query_cache_ttl",    K_INT,     1, 86400,                       F(limits.query_cache_ttl) },
     { "rate_events_per_min_ip",     K_INT, 0, 10000000, F(policy.event_ip_per_min) },
     { "rate_events_burst_ip",       K_INT, 1, 1000000,  F(policy.event_ip_burst) },
     { "rate_events_per_min_pubkey", K_INT, 0, 10000000, F(policy.event_pubkey_per_min) },

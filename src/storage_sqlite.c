@@ -147,6 +147,73 @@ bool storage_set_tag_index_mode(bool memory, size_t memory_mb, int snapshot_secs
     db_tag_snapshot_secs = snapshot_secs;
     return true;
 }
+/* ---- change generations (the response cache, relay_core / qcache.c) ----
+ * Every insert into / delete from `event` on the writer connection (TEMP
+ * triggers calling ng_touch(kind): admission, replacement, NIP-09, NIP-40
+ * expiry, NIP-62, bans - whatever path) marks its kind's bucket; once the
+ * transaction is committed (WAL hook: after the commit, data visible to
+ * new readers) each marked bucket gets the next value of one global
+ * counter. A reader that reads the generation of its kinds BEFORE running
+ * a query can reuse a result computed under the same generation: nothing
+ * of those kinds changed since. Buckets = kind mod 256 (a collision only
+ * invalidates more). Off unless storage_set_change_gen(true). */
+#define GEN_BUCKETS 256
+static bool db_gen_on;
+static ng_atomic_ullong gen_all;
+static ng_atomic_ullong gen_kind[GEN_BUCKETS];
+static NG_THREAD_LOCAL uint64_t gen_touched[GEN_BUCKETS / 64];
+static NG_THREAD_LOCAL bool gen_any;
+static int db_wal_ckpt;                  /* wal_autocheckpoint emulated by the WAL hook */
+
+void storage_set_change_gen(bool on) { db_gen_on = on; }
+
+uint64_t storage_change_gen(const int *kinds, size_t n) {
+    if (!kinds || n == 0) return ng_atomic_load(&gen_all);
+    uint64_t g = 0;
+    for (size_t i = 0; i < n; i++) {
+        uint64_t v = ng_atomic_load(&gen_kind[(unsigned) kinds[i] % GEN_BUCKETS]);
+        if (v > g) g = v;
+    }
+    return g;
+}
+
+static void sql_touch(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void) argc;
+    unsigned b = (unsigned) sqlite3_value_int(argv[0]) % GEN_BUCKETS;
+    gen_touched[b >> 6] |= 1ull << (b & 63);
+    gen_any = true;
+    sqlite3_result_null(ctx);
+}
+
+static void gen_publish(void) {
+    if (!gen_any) return;
+    for (unsigned w = 0; w < GEN_BUCKETS / 64; w++) {
+        uint64_t m = gen_touched[w];
+        while (m) {
+            unsigned bit = (unsigned) __builtin_ctzll(m);
+            m &= m - 1;
+            unsigned long long g = ng_atomic_fetch_add(&gen_all, 1) + 1;
+            ng_atomic_store(&gen_kind[w * 64 + bit], g);
+        }
+        gen_touched[w] = 0;
+    }
+    gen_any = false;
+}
+
+/* After every commit on the writer connection (also autocommit statements,
+ * e.g. the NIP-40 sweep). A rolled-back transaction's marks are published
+ * with the next commit: only an extra invalidation. */
+static int gen_wal_hook(void *arg, sqlite3 *db, const char *name, int frames) {
+    (void) arg;
+    gen_publish();
+    if (db_wal_ckpt > 0 && frames >= db_wal_ckpt) sqlite3_wal_checkpoint(db, name);
+    return SQLITE_OK;
+}
+
+static const char gen_trigger_sql[] =
+    "CREATE TEMP TRIGGER IF NOT EXISTS ng_gen_ins AFTER INSERT ON main.event BEGIN SELECT ng_touch(new.kind); END;"
+    "CREATE TEMP TRIGGER IF NOT EXISTS ng_gen_del AFTER DELETE ON main.event BEGIN SELECT ng_touch(old.kind); END;";
+
 /* Whether this database runs the in-memory index (set by init). */
 static bool db_mem_on;
 bool ngdb_tag_memory(void) { return db_mem_on; }
@@ -538,6 +605,7 @@ static void sql_tagkey(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
 static void register_fns(sqlite3 *db) {
     sqlite3_create_function(db, "ng_tagkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sql_tagkey, NULL, NULL);
     sqlite3_create_function(db, "ng_tomb", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_tomb, NULL, NULL);
+    sqlite3_create_function(db, "ng_touch", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_touch, NULL, NULL);
 }
 
 static bool storage_init_sqlite3(const char *dsn) {
@@ -722,6 +790,15 @@ static bool storage_thread_open_sqlite3(bool readonly) {
             fprintf(stderr, "writer db configuration failed: %s\n", sqlite3_errmsg(ngdb_conn));
             sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL;
             return false;
+        }
+        if (db_gen_on) {
+            db_wal_ckpt = getenv("NG_WAL_CKPT") ? atoi(getenv("NG_WAL_CKPT")) : 0;
+            if (sqlite3_exec(ngdb_conn, gen_trigger_sql, NULL, NULL, NULL) != SQLITE_OK) {
+                fprintf(stderr, "writer change triggers failed: %s\n", sqlite3_errmsg(ngdb_conn));
+                sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL;
+                return false;
+            }
+            sqlite3_wal_hook(ngdb_conn, gen_wal_hook, NULL);   /* replaces wal_autocheckpoint's (emulated) */
         }
     }
     return true;

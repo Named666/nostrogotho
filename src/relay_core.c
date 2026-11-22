@@ -20,6 +20,8 @@
 #include "platform/ng_alloc.h"
 #include "ng_config.h"
 #include "ratelimit.h"
+#include "qcache.h"
+#include "nips/nip42.h"
 
 /* Protocol limits: ng_limits (ng_config.h, nostrogotho.conf). */
 
@@ -117,6 +119,11 @@ static NG_THREAD_LOCAL size_t query_bytes;
 static NG_THREAD_LOCAL bool query_bytes_dropped;   /* NIP-67: budget cut the reply */
 static NG_THREAD_LOCAL bool query_render_failed;   /* a stored row could not be rendered */
 static size_t query_bytes_max;    /* 0 = unlimited */
+/* Response cache capture (leader of a cacheable query): the delivered
+ * bodies, or cap_ok = false when the reply cannot be cached. */
+static NG_THREAD_LOCAL bool cap_on, cap_ok;
+static NG_THREAD_LOCAL relay_body_t **cap_v;
+static NG_THREAD_LOCAL size_t cap_n, cap_cap, cap_prefix;
 void relay_core_set_query_bytes_max(size_t n) { query_bytes_max = n; }
 
 void relay_core_set_debug(bool enabled) { debug_logging = enabled; }
@@ -499,12 +506,41 @@ void relay_core_broadcast_shard(int shard, const relay_bcast_t *b) {
     }
 }
 
+/* Delivery of these depends on time or group state, not only on the
+ * (anonymous) viewer: a reply holding one is not cached. */
+static bool cache_unsafe_event(const event_t *ev) {
+    if (ev->kind == 1059 || ev->kind == 21059 || (ev->kind >= 39000 && ev->kind <= 39003)) return true;
+    return nip_event_has_tag(ev, "expiration", NULL) || nip_event_has_tag(ev, "h", NULL);
+}
+
+static void capture(const char *json, size_t n, const event_t *event) {
+    /* json = ["EVENT",<sub>,{...}]: the body is {...} */
+    if (cache_unsafe_event(event) || n < cap_prefix + 2) { cap_ok = false; return; }
+    if (cap_n == cap_cap) {
+        size_t nc = cap_cap ? cap_cap * 2 : 16;
+        relay_body_t **v = (relay_body_t **) realloc(cap_v, nc * sizeof(*v));
+        if (!v) { cap_ok = false; return; }
+        cap_v = v; cap_cap = nc;
+    }
+    relay_body_t *b = relay_body_new(json + cap_prefix, n - cap_prefix - 1);
+    if (!b) { cap_ok = false; return; }
+    cap_v[cap_n++] = b;
+}
+
+static void capture_drop(void) {
+    for (size_t i = 0; i < cap_n; i++) relay_body_release(cap_v[i]);
+    free(cap_v);
+    cap_v = NULL; cap_n = cap_cap = 0; cap_on = false;
+}
+
 static void query_sender(const char *json, const event_t *event) {
     if (!query_connection || !event) return;
     if (!json) { query_render_failed = true; return; }   /* storage could not render the row */
     /* Storage returns only rows that match the filters exactly (SQL plus
      * the exact tag JSON recheck in both tag_index modes): no second match. */
-    if (plugins_can_deliver(event, query_connection)) {
+    if (!plugins_can_deliver(event, query_connection)) {
+        if (cap_on) cap_ok = false;      /* withheld (group state, expiry...): not cached */
+    } else {
         size_t n = strlen(json);
         /* Byte budget per stored-event reply: a REQ may not queue more than
          * the connection's output budget allows in one burst; the rest is
@@ -512,6 +548,7 @@ static void query_sender(const char *json, const event_t *event) {
         if (query_bytes_max && query_bytes + n > query_bytes_max) { query_bytes_dropped = true; return; }
         query_bytes += n;
         relay_conn_send(query_connection, json, n);
+        if (cap_on && cap_ok) capture(json, n, event);
     }
 }
 
@@ -529,12 +566,71 @@ static bool query_events(relay_conn_t *connection, const char *sub,
     uint8_t hll[256];
     bool have_hll = false;
     int hll_offset = do_count && storage_ctx->count_hll ? plugins_count_hll_offset(filters, count) : -1;
-    ng_status_t st;
-    if (hll_offset >= 0 && count == 1) {
-        st = storage_ctx->count_hll(&filters[0], hll_offset, &total_count, hll);
-        have_hll = st == NG_OK;
+    bool use_hll = hll_offset >= 0 && count == 1;
+    ng_status_t st = NG_OK;
+
+    /* Response cache: anonymous viewers only (see qcache.h). The
+     * generation is read before the query runs. */
+    qc_entry_t *qe = NULL;
+    qc_result_t qr = QC_BYPASS;
+    char sub_json[2 * 1024 + 8];
+    size_t sub_len = 0;
+    if (qcache_enabled() && !nip42_authenticated_pubkey(connection)) {
+        size_t klen = 0;
+        char *key = qcache_key(filters, count, do_count ? (use_hll ? 'H' : 'C') : 'R', use_hll ? hll_offset : -1, &klen);
+        if (key && !do_count) {
+            json_builder_t jb; json_builder_start(&jb); json_builder_append_string(&jb, sub);
+            const char *j = json_builder_finish(&jb);        /* ["<escaped>"] */
+            size_t jl = j ? json_builder_length(&jb) : 0;
+            if (jl >= 2 && jl - 2 < sizeof sub_json) { memcpy(sub_json, j + 1, jl - 2); sub_len = jl - 2; }
+            json_builder_free(&jb);
+            if (!sub_len) { free(key); key = NULL; }
+        }
+        if (key) {
+            int kinds[64];
+            size_t nk = 0;
+            bool all = false;
+            for (size_t i = 0; i < count && !all; i++) {
+                if (!filters[i].kinds_count || nk + filters[i].kinds_count > 64) { all = true; break; }
+                memcpy(kinds + nk, filters[i].kinds, filters[i].kinds_count * sizeof(int));
+                nk += filters[i].kinds_count;
+            }
+            qr = qcache_get(key, klen, storage_change_gen(kinds, all ? 0 : nk), &qe);
+            free(key);
+        }
+    }
+    if (qr == QC_HIT) {
+        for (size_t i = 0; i < qe->n; i++) {
+            size_t n = qe->bodies[i]->len + sub_len + 11;
+            if (query_bytes_max && query_bytes + n > query_bytes_max) { query_bytes_dropped = true; break; }
+            query_bytes += n;
+            relay_conn_send_event(connection, sub_json, sub_len, qe->bodies[i]);
+        }
+        more = qe->more;
+        total_count = qe->count;
+        if (qe->have_hll) { memcpy(hll, qe->hll, 256); have_hll = true; }
+        qcache_release(qe);
+        qe = NULL;
     } else {
-        st = storage_ctx->send_records(query_sender, sub, filters, count, do_count, &total_count, &more);
+        if (qr == QC_LEAD) { cap_on = true; cap_ok = true; cap_n = 0; cap_prefix = 9 + sub_len + 1; }
+        if (use_hll) {
+            st = storage_ctx->count_hll(&filters[0], hll_offset, &total_count, hll);
+            have_hll = st == NG_OK;
+        } else {
+            st = storage_ctx->send_records(query_sender, sub, filters, count, do_count, &total_count, &more);
+        }
+        if (qr == QC_LEAD) {
+            if (st == NG_OK && cap_ok && !query_bytes_dropped && !query_render_failed) {
+                relay_body_t **v = cap_v;
+                size_t n = cap_n;
+                cap_v = NULL; cap_n = cap_cap = 0; cap_on = false;
+                qcache_fill(qe, v, n, more, total_count, have_hll ? hll : NULL);
+            } else {
+                capture_drop();
+                qcache_abandon(qe);
+            }
+            qe = NULL;
+        }
     }
     query_connection = NULL;
     if (st != NG_OK) {

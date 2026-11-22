@@ -12,6 +12,7 @@
 #include "ratelimit.h"
 #include "acquire.h"
 #include "projector.h"
+#include "qcache.h"
 
 static storage_context_t storage_ctx = {0};
 
@@ -53,6 +54,8 @@ static bool apply_config(const char *service_url, int min_pow, int lower_limit, 
     storage_set_sync_full(cfg.db_sync == NG_DB_SYNC_FULL);
     storage_set_search(cfg.limits.search != 0);
     storage_set_projections(cfg.projections || cfg.acquire.enabled);
+    qcache_configure((size_t) cfg.limits.query_cache_mb << 20, cfg.limits.query_cache_ttl);
+    storage_set_change_gen(cfg.limits.query_cache_mb > 0);
     projector_configure(cfg.projections || cfg.acquire.enabled);
     if (!storage_set_tag_index(cfg.limits.tag_index_letters, cfg.limits.tag_index_max_per_event)) {
         fprintf(stderr, "invalid tag_index_letters '%s': letters a-z / A-Z (commas and spaces ignored) or *\n",

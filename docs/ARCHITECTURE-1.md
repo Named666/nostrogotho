@@ -716,7 +716,21 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       (single-flight, partial index event_ref_eng), every candidate
       rechecked against the whole filter by seq (deleted / expired /
       replaced events drop out). tests/test_rank.py.
-- [ ] Add viewer-safe TTL response caching and single-flight coalescing.
+- [x] Add viewer-safe TTL response caching and single-flight coalescing.
+      `src/qcache.c`: the stored-event phase of anonymous REQs (refcounted
+      event bodies + the NIP-67 "more" flag) and COUNT / HLL answers, keyed
+      by the canonical filter set + mode. Viewer safety: only connections
+      without NIP-42 AUTH (every plugin decides alike for them); a reply
+      holding an event whose delivery depends on time or group state
+      (NIP-40 expiration, NIP-29 h tags / 39000-39003, gift wraps) or a
+      withheld row is never cached. Validity: the change generation of the
+      filters' kinds (storage_change_gen: TEMP triggers on the writer mark
+      kind buckets, published by the WAL hook after the commit) read before
+      the query must be unchanged, and the entry younger than
+      query_cache_ttl (30 s) - so a hit is exactly the fresh answer
+      (deletions, expiry, replacement, new events). Single flight: identical
+      concurrent misses under one generation wait for the leader. Bounded by
+      query_cache_mb (16; LRU, one entry <= 1/8). tests/test_qcache.py.
 - [ ] Add bounded on-demand backfill on cache misses with coverage reporting.
 - [ ] Benchmark warm/cold query latency, ingestion lag, reconnect repair,
       memory and disk on a VPS and Raspberry Pi-class system.

@@ -47,6 +47,8 @@ typedef struct {
     char tag_index[16];         /* tag_index: "memory" (default) or "sqlite" */
     int tag_index_memory_mb;    /* tag_index_memory_mb: memory index cap, 0 = none */
     int tag_index_snapshot_secs;/* tag_index_snapshot_secs: memory index snapshot interval, 0 = shutdown only */
+    int query_cache_mb;         /* query_cache_mb: response cache (anonymous REQ/COUNT replies), 0 = off */
+    int query_cache_ttl;        /* query_cache_ttl: seconds an unchanged reply may be reused */
 } ng_limits_t;
 
 /* Relay identity and policy (NIP-11 document, NIP-42 relay tag, NIP-62).
