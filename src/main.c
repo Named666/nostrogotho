@@ -76,7 +76,10 @@ static bool apply_config(const char *service_url, int min_pow, int lower_limit, 
     ng_limits_apply(&cfg.limits);
     ng_relay_info_apply(info);
     server_set_config(&cfg);
-    if (!info->relay_url[0])
+    if (!info->nip42 && info->nip43)
+        fprintf(stderr, "warning: nip43 = 1 without nip42 = 1: NIP-43 join/leave requests are protected (\"-\") "
+                        "events, which need AUTH, so no one can join\n");
+    if (info->nip42 && !info->relay_url[0])
         fprintf(stderr, "warning: relay_url is not set (nostrogotho.conf or SERVICE_URL): NIP-42 AUTH accepts any "
                         "ws(s):// relay tag (the per-connection challenge still binds it to this relay) and NIP-62 "
                         "honors only ALL_RELAYS requests\n");

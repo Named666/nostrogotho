@@ -58,7 +58,7 @@ static bool nip17_plugin_accept_query(relay_conn_t *connection, filter_t *filter
         for (size_t i = 0; i < count && !me; i++) {
             if (!nip17_filter_targets_gift_wraps(&filters[i])) continue;
             nip42_send_challenge(connection);
-            snprintf(reason, reason_size, "auth-required: we can't serve DMs to unauthenticated users");
+            snprintf(reason, reason_size, "%s: we can't serve DMs to unauthenticated users", nip42_deny_prefix());
             return false;
         }
         return true;
@@ -71,7 +71,7 @@ static bool nip17_plugin_accept_query(relay_conn_t *connection, filter_t *filter
         }
         if (!me) {
             nip42_send_challenge(connection);
-            snprintf(reason, reason_size, "auth-required: cannot count other people's DMs");
+            snprintf(reason, reason_size, "%s: cannot count other people's DMs", nip42_deny_prefix());
             return false;
         }
         if (!nip17_filter_only_p(f, me)) {
@@ -90,7 +90,7 @@ static bool nip17_plugin_eose_auth_hint(relay_conn_t *connection,
                                         const filter_t *filters, size_t count,
                                         void *ctx) {
     (void) ctx;
-    if (nip42_authenticated_pubkey(connection)) return false;
+    if (!nip42_enabled() || nip42_authenticated_pubkey(connection)) return false;
     for (size_t i = 0; i < count; i++) {
         if (filters[i].kinds_count == 0) return true;
     }

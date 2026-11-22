@@ -15,6 +15,11 @@ bool nip42_open_challenge(relay_conn_t *connection, char challenge[17]);
 /* nip42_open_challenge + send ["AUTH", <challenge>] (used with auth-required:
  * answers, since the client may have ignored the first challenge). */
 void nip42_send_challenge(relay_conn_t *connection);
+/* Config nip42 (default 0): AUTH offered. Off: send_challenge is a no-op
+ * and no connection ever has an authenticated pubkey. */
+bool nip42_enabled(void);
+/* "auth-required" when AUTH is offered, else "restricted" (CLOSED/OK prefix). */
+const char *nip42_deny_prefix(void);
 /* Discard all authentication state when a connection closes. */
 void nip42_close(relay_conn_t *connection);
 /* Return the authenticated pubkey for a connection, or NULL when unauthenticated. */

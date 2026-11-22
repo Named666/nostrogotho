@@ -3,7 +3,12 @@
 Usage: tests/test_nips.py [section ...]   (default: all sections)"""
 import json, sys, time
 sys.path.insert(0, __import__("os").path.dirname(__file__))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, check, summary
+from ngtest import Relay as _Relay
+
+# NIP-42 is off by default (config nip42); the sections below exercise the
+# AUTH-dependent NIPs with it on. auth_off covers the default.
+def Relay(conf="", **kw): return _Relay("nip42 = 1\n" + conf, **kw)
 
 SECTIONS = {}
 def section(fn): SECTIONS[fn.__name__] = fn; return fn
@@ -777,6 +782,37 @@ def nip26():
     w.publish(delegator.ev("", 5, [["e", ev["id"]]]))
     evs, _ = w.req("d3", {"ids": [ev["id"]]})
     check("delegator cannot delete the delegatee's event", len(evs) == 1)
+    r.stop()
+
+
+@section
+def auth_off():
+    """NIP-42 off (the default): no challenge, not advertised, AUTH-gated features refuse with restricted:."""
+    r = _Relay(); w = WS(r.port); pub = WS(r.port); me = Key()
+    _, d = nip11_doc(r)
+    nips = d.get("supported_nips", [])
+    check("NIP-11 does not list 42 (nor 17 / 43) when AUTH is off", 42 not in nips and 17 not in nips and 43 not in nips, nips)
+    check("limitation.auth_required is false", d.get("limitation", {}).get("auth_required") is False, d.get("limitation"))
+    m = w.recv(0.5, keep_auth=True)
+    check("no AUTH challenge on connect", m is None, m)
+    ev = me.ev("", 22242, [["relay", "ws://127.0.0.1"], ["challenge", "0" * 16]])
+    w.send(["AUTH", ev])
+    m = w.recv(2, keep_auth=True)
+    check("AUTH message -> NOTICE unsupported", m and m[0] == "NOTICE" and m[1].startswith("unsupported:"), m)
+    m = pub.publish(me.ev("protected", 1, [["-"]]))
+    check("protected event -> OK false restricted: (no AUTH to offer)", m and m[2] is False and m[3].startswith("restricted:"), m)
+    pub.publish(Key().ev("wrap", 1059, [["p", me.pk]]))
+    _, end = w.req("dm", {"kinds": [1059], "#p": [me.pk]})
+    check("gift-wrap REQ -> CLOSED restricted: (withheld, no challenge)", end and end[0] == "CLOSED" and end[2].startswith("restricted:")
+          and w.challenge is None, (end, w.challenge))
+    evs, end = w.req("any", {"limit": 50})
+    check("kind-less REQ: no gift wraps, EOSE without an auth hint", end and end[0] == "EOSE"
+          and "auth" not in (end[2] if len(end) > 2 else [])
+          and all(e["kind"] != 1059 for e in evs), end)
+    r.stop()
+    r = _Relay("nip42 = 1\n"); w = WS(r.port)
+    m = w.recv(2, keep_auth=True)
+    check("nip42 = 1: challenge on connect and 42 in NIP-11", m and m[0] == "AUTH" and 42 in nip11_doc(r)[1].get("supported_nips", []), m)
     r.stop()
 
 

@@ -646,7 +646,7 @@ static bool accept_query(relay_conn_t *c, filter_t *filters, size_t count, bool 
     pthread_rwlock_unlock(&lock);
     if (!need) return true;
     nip42_send_challenge(c);
-    snprintf(reason, rs, "auth-required: this group is private");
+    snprintf(reason, rs, "%s: this group is private", nip42_deny_prefix());
     return false;
 }
 

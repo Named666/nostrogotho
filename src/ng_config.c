@@ -207,6 +207,7 @@ static const cfg_key_t keys[] = {
     { "created_at_lower_limit", K_INT, 0, (size_t) 1 << 30,            F(info.created_at_lower_limit) },
     { "created_at_upper_limit", K_INT, 0, (size_t) 1 << 30,            F(info.created_at_upper_limit) },
     { "group_max_age",      K_INT,     0, (size_t) 1 << 30,            F(info.group_max_age) },
+    { "nip42",              K_INT,     0, 1,                           F(info.nip42) },
     { "nip43",              K_INT,     0, 1,                           F(info.nip43) },
     { "members_only",       K_INT,     0, 1,                           F(info.members_only) },
     { "invite_codes",       K_STR,     0, sizeof(((ng_relay_info_t *) 0)->invite_codes), F(info.invite_codes) },

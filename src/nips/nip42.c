@@ -17,6 +17,7 @@
 #include "nip_plugin.h"
 #include "../json_lite.h"
 #include "../json_util.h"
+#include "../ng_config.h"
 
 typedef struct nip42_client {
     char challenge[17];
@@ -143,6 +144,14 @@ const char *nip42_authenticate(relay_conn_t *connection, const event_t *event,
 
 static char nip42_service_url[256];
 
+/* NIP-42 is optional (config nip42, off by default). Off: no challenge on
+ * connect, AUTH messages are answered with a NOTICE, NIP-11 does not list
+ * 42, and whatever needs an authenticated pubkey (gift wraps, private
+ * groups, protected events) is refused with "restricted:" (a client cannot
+ * fix it by authenticating) instead of "auth-required:". */
+bool nip42_enabled(void) { return ng_relay_info.nip42 != 0; }
+const char *nip42_deny_prefix(void) { return nip42_enabled() ? "auth-required" : "restricted"; }
+
 static void nip42_plugin_init(const relay_config_t *config, void *ctx) {
     (void) ctx;
     snprintf(nip42_service_url, sizeof(nip42_service_url), "%s",
@@ -151,6 +160,7 @@ static void nip42_plugin_init(const relay_config_t *config, void *ctx) {
 
 void nip42_send_challenge(relay_conn_t *connection) {
     char challenge[17];
+    if (!nip42_enabled()) return;
     if (!nip42_open_challenge(connection, challenge)) return;
     json_builder_t builder;
     json_builder_start(&builder);
@@ -196,6 +206,10 @@ static bool nip42_plugin_accept_publish(relay_conn_t *connection,
     if (!nip_event_has_tag(event, "-", NULL)) return true;
 
     const char *auth_pubkey = nip42_authenticated_pubkey(connection);
+    if (!auth_pubkey && !nip42_enabled()) {
+        snprintf(reason, reason_size, "restricted: protected events need NIP-42 AUTH, which this relay does not offer");
+        return false;
+    }
     if (!auth_pubkey) {
         nip42_send_challenge(connection);
         snprintf(reason, reason_size, "auth-required: this event may only be published by its author");
@@ -215,6 +229,10 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
     (void) ctx;
     const char *method = json_array_get_string(values, count, 0);
     if (!method || strcmp(method, "AUTH") != 0) return false;
+    if (!nip42_enabled()) {
+        nip_plugin_send_status(connection, "NOTICE", NULL, false, "unsupported: this relay does not offer NIP-42 AUTH");
+        return true;
+    }
 
     if (count != 2 || values[1].type != JSON_TYPE_OBJECT) {
         nip_plugin_send_status(connection, "NOTICE", NULL, false, "invalid: AUTH needs one event");
@@ -242,7 +260,7 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
 static void nip42_plugin_on_connect(relay_conn_t *connection, void *ctx) {
     (void) ctx;
     char challenge[17];
-    if (!nip42_open(connection, challenge)) return;
+    if (!nip42_enabled() || !nip42_open(connection, challenge)) return;
     json_builder_t builder;
     json_builder_start(&builder);
     json_builder_append_string(&builder, "AUTH");
