@@ -141,7 +141,7 @@ class Relay:
         self.log = open(os.path.join(self.dir, "relay.log"), "ab")
         self.p = subprocess.Popen([BIN, "--port", str(self.port), "--db", self.db, "--config", self.conf],
                                   cwd=self.dir, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 10
+        deadline = time.monotonic() + 60     # box freezes of 30-40 s were observed
         while True:
             if self.p.poll() is not None: raise RuntimeError("relay exited: " + self.logtext())
             try:
