@@ -1,6 +1,7 @@
 /* acquire - see acquire.h. */
 #include "acquire.h"
 
+#include <limits.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -8,6 +9,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "acquire_tls.h"
 #include "crypto.h"
 #include "json_lite.h"
 #include "libusockets.h"
@@ -49,11 +51,14 @@ typedef struct {
     /* configuration (immutable after acquire_prepare) */
     char url[256], host[256], path[256];
     bool v6;                                     /* host is an IPv6 literal (bracketed in Host:) */
+    bool tls, ip_lit;                            /* wss://; host is an IP literal (no SNI / name check) */
     int port;
     int64_t relay_id;
     /* acquisition thread only */
     struct us_socket_t *s;
     int state;
+    aq_tls_t *tl;                                /* wss: the TLS engine while the socket is open */
+    bool tl_busy, tl_drop, tl_dead;              /* in tls_pump / freed by sess_reset meanwhile / close at the next tick */
     vconn_t *vc;
     char key[32];
     unsigned char *rbuf; size_t rlen, rcap;      /* handshake bytes / partial frame */
@@ -226,7 +231,13 @@ static void vc_close_ours(sess_t *s) {
 }
 
 /* ------------------------------------------------------------ output --- */
+static bool tls_pump(sess_t *s, const unsigned char *in, size_t inl);
+
 static void out_flush(sess_t *s) {
+    if (s->tl) {                                 /* wss: obuf is plaintext for the engine */
+        if (!s->tl_busy && s->s && !tls_pump(s, NULL, 0)) s->tl_dead = true;
+        return;                                  /* inside tls_pump: its loop takes obuf */
+    }
     while (s->olen && s->s) {
         int w = us_socket_write(0, s->s, s->obuf, s->olen > (1u << 30) ? 1 << 30 : (int) s->olen, 0);
         if (w <= 0) return;
@@ -620,6 +631,11 @@ static void schedule_reconnect(sess_t *s, const char *why) {
 
 static void sess_reset(sess_t *s) {
     vc_close_ours(s);
+    if (s->tl) {
+        if (s->tl_busy) s->tl_drop = true;      /* tls_pump frees it when it unwinds */
+        else { aq_tls_free(s->tl); s->tl = NULL; }
+    }
+    s->tl_dead = false;
     s->s = NULL; s->state = S_IDLE;
     s->rlen = s->mlen = s->olen = 0; s->in_msg = false;
     s->paused = s->paused_rate = false;
@@ -631,20 +647,108 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     (void) is_client; (void) ip; (void) ipl;
     sess_t *s = S(so);
     s->s = so; s->state = S_HANDSHAKE;
+    if (s->tls && !(s->tl = aq_tls_new(s->host, s->ip_lit))) return us_socket_close(0, so, 0, NULL);
     uint8_t rnd[32]; char seed[64];
     snprintf(seed, sizeof(seed), "%lld/%p/%d", mono_ms(), (void *) s, (int) wall_s());
     sha256((const uint8_t *) seed, strlen(seed), rnd);
     ws_base64(rnd, 16, s->key);
-    char req[1024];
+    char req[1024], port[8] = "";
+    if (s->port != (s->tls ? 443 : 80)) snprintf(port, sizeof port, ":%d", s->port);
     int n = snprintf(req, sizeof(req),
-                     "GET %s HTTP/1.1\r\nHost: %s%s%s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                     "GET %s HTTP/1.1\r\nHost: %s%s%s%s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nUser-Agent: nostrogotho-acquire\r\n\r\n",
-                     s->path, s->v6 ? "[" : "", s->host, s->v6 ? "]" : "", s->port, s->key);
+                     s->path, s->v6 ? "[" : "", s->host, s->v6 ? "]" : "", port, s->key);
     if (n > 0 && (size_t) n < sizeof(req)) out_append(s, req, (size_t) n);
     out_flush(s);
     s->last_rx_ms = mono_ms();
     us_socket_timeout(0, so, 30);
     return so;
+}
+
+/* Plaintext from the upstream (the socket for ws://, the TLS engine for wss://). */
+static bool plain_in(sess_t *s, const char *data, size_t len) {
+    if (!rbuf_append(s, data, len)) return false;
+    return s->state == S_HANDSHAKE ? handshake_feed(s) : frames_feed(s);
+}
+
+/* wss: move bytes through the engine until nothing progresses. in: the
+ * ciphertext just read (what the engine cannot take now waits in its
+ * backlog); obuf: plaintext to send. Records go straight to the socket;
+ * when the kernel buffer is full uSockets polls for writable and
+ * on_writable pumps again. false: the engine closed or failed, or the
+ * plaintext was bad (the caller closes the socket). Not reentrant: a
+ * ws_send from inside plain_in only appends to obuf (out_flush sees
+ * tl_busy) and this loop sends it. */
+static bool tls_pump(sess_t *s, const unsigned char *in, size_t inl) {
+    aq_tls_t *t = s->tl;
+    aq_tls_backlog_t *bk = aq_tls_backlog(t);
+    bool ok = true;
+    s->tl_busy = true;
+    for (;;) {
+        if (!s->s || s->tl_drop) { ok = false; break; }    /* closed from a callback */
+        unsigned st = aq_tls_state(t);
+        if (st & AQ_TLS_CLOSED) {
+            int e = aq_tls_error(t);
+            fprintf(stderr, "acquire: TLS %s %s: %s (%d)\n", s->state == S_OPEN ? "closed by" : "handshake with",
+                    s->url, aq_tls_error_str(e), e);
+            ok = false;
+            break;
+        }
+        size_t n;
+        unsigned char *b;
+        if (st & AQ_TLS_SENDREC) {
+            b = aq_tls_sendrec_buf(t, &n);
+            int w = us_socket_write(0, s->s, (const char *) b, n > INT_MAX ? INT_MAX : (int) n, 0);
+            if (w > 0) { aq_tls_sendrec_ack(t, (size_t) w); continue; }
+        }
+        if (st & AQ_TLS_RECVAPP) {
+            b = aq_tls_recvapp_buf(t, &n);
+            bool pok = plain_in(s, (const char *) b, n);
+            if (!s->s || s->tl_drop) { ok = false; break; }
+            aq_tls_recvapp_ack(t, n);
+            if (!pok) { ok = false; break; }
+            continue;
+        }
+        if ((st & AQ_TLS_SENDAPP) && s->olen) {
+            b = aq_tls_sendapp_buf(t, &n);
+            size_t m = n < s->olen ? n : s->olen;
+            memcpy(b, s->obuf, m);
+            aq_tls_sendapp_ack(t, m);
+            memmove(s->obuf, s->obuf + m, s->olen - m);
+            s->olen -= m;
+            if (!s->olen) aq_tls_flush(t);
+            continue;
+        }
+        if (st & AQ_TLS_RECVREC) {
+            const unsigned char *src = bk->len ? bk->buf : in;
+            size_t avail = bk->len ? bk->len : inl;
+            if (avail) {
+                b = aq_tls_recvrec_buf(t, &n);
+                size_t m = n < avail ? n : avail;
+                memcpy(b, src, m);
+                aq_tls_recvrec_ack(t, m);
+                if (bk->len) { memmove(bk->buf, bk->buf + m, bk->len - m); bk->len -= m; }
+                else { in += m; inl -= m; }
+                continue;
+            }
+        }
+        break;
+    }
+    if (ok && inl) {                             /* the engine waits for a record write first */
+        if (bk->len + inl > bk->cap) {
+            size_t nc = bk->cap ? bk->cap : 16384;
+            while (nc < bk->len + inl) nc *= 2;
+            unsigned char *nb = (unsigned char *) realloc(bk->buf, nc);
+            if (!nb) ok = false;
+            else { bk->buf = nb; bk->cap = nc; }
+        }
+        if (ok) { memcpy(bk->buf + bk->len, in, inl); bk->len += inl; }
+    } else if (ok && !bk->len && bk->cap > 65536) {
+        free(bk->buf); bk->buf = NULL; bk->cap = 0;
+    }
+    s->tl_busy = false;
+    if (s->tl_drop) { aq_tls_free(t); s->tl = NULL; s->tl_drop = false; ok = false; }
+    return ok;
 }
 
 static struct us_socket_t *on_data(struct us_socket_t *so, char *data, int len) {
@@ -653,8 +757,7 @@ static struct us_socket_t *on_data(struct us_socket_t *so, char *data, int len) 
     s->last_rx_ms = mono_ms();
     us_socket_timeout(0, so, SOCK_TIMEOUT_S);
     s->sec_bytes += (size_t) len;
-    bool ok = rbuf_append(s, data, (size_t) len);
-    if (ok) ok = s->state == S_HANDSHAKE ? handshake_feed(s) : frames_feed(s);
+    bool ok = s->tl ? tls_pump(s, (const unsigned char *) data, (size_t) len) : plain_in(s, data, (size_t) len);
     if (!ok && s->s) return us_socket_close(0, so, 0, NULL);
     if (s->s && A.max_bytes_per_sec && s->sec_bytes >= A.max_bytes_per_sec && !s->paused_rate) {
         s->paused_rate = true;                  /* rate budget: resume next second */
@@ -664,7 +767,12 @@ static struct us_socket_t *on_data(struct us_socket_t *so, char *data, int len) 
     return so;
 }
 
-static struct us_socket_t *on_writable(struct us_socket_t *so) { out_flush(S(so)); return so; }
+static struct us_socket_t *on_writable(struct us_socket_t *so) {
+    sess_t *s = S(so);
+    if (s->tl && !s->tl_busy) return tls_pump(s, NULL, 0) || !s->s ? so : us_socket_close(0, so, 0, NULL);
+    out_flush(s);
+    return so;
+}
 
 static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reason) {
     (void) code; (void) reason;
@@ -700,6 +808,7 @@ static void resume_reads(sess_t *s) {
 }
 
 static void tick_sess(sess_t *s, long long now) {
+    if (s->tl_dead && s->s) { us_socket_close(0, s->s, 0, NULL); return; }   /* a TLS send failed (out_flush) */
     if (s->state == S_IDLE) {
         if (now >= s->next_connect_ms) sess_connect(s);
         return;
@@ -813,8 +922,9 @@ static void *acq_thread(void *arg) {
 /* ------------------------------------------------------------ public --- */
 static bool parse_url(sess_t *s) {
     const char *u = s->url;
-    if (strncmp(u, "ws://", 5) != 0) return false;
-    const char *h = u + 5, *slash = strchr(h, '/');
+    s->tls = strncmp(u, "wss://", 6) == 0;
+    if (!s->tls && strncmp(u, "ws://", 5) != 0) return false;
+    const char *h = u + (s->tls ? 6 : 5), *slash = strchr(h, '/');
     size_t hl = slash ? (size_t) (slash - h) : strlen(h);
     snprintf(s->path, sizeof(s->path), "%s", slash ? slash : "/");
     const char *colon;
@@ -841,7 +951,8 @@ static bool parse_url(sess_t *s) {
         if (!nl || nl >= sizeof(s->host)) return false;
         memcpy(s->host, h, nl); s->host[nl] = '\0';
     }
-    s->port = 80;
+    s->ip_lit = s->v6 || strspn(s->host, "0123456789.") == strlen(s->host);
+    s->port = s->tls ? 443 : 80;
     if (colon) {
         char pb[8] = ""; size_t pl = hl - nl - 1;
         if (!pl || pl >= sizeof(pb)) return false;
@@ -889,9 +1000,13 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
         char raw[256];
         if (!ng_acquire_relay(&A, i, raw, sizeof raw) || !storage_relay_url_canon(raw, s->url, sizeof s->url) ||
             !parse_url(s)) {
-            fprintf(stderr, "acquire_relays: '%s' is not supported: this build has no TLS, so upstreams must be "
-                            "ws://. For a wss:// relay, run a local nginx TLS proxy and list its ws://127.0.0.1:<port> "
-                            "address instead (see docs/ACQUIRE-TLS-PROXY.md)\n", raw);
+            fprintf(stderr, "acquire_relays: '%s' is not a valid ws:// or wss:// relay URL\n", raw);
+            if (st->rollback_batch) st->rollback_batch();
+            return false;
+        }
+        if (s->tls && s->ip_lit && !A.tls_insecure) {
+            fprintf(stderr, "acquire_relays: '%s': a wss:// IP address cannot be verified (certificates are checked "
+                            "against DNS names); use the relay's host name\n", raw);
             if (st->rollback_batch) st->rollback_batch();
             return false;
         }
@@ -909,6 +1024,12 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
         n_sess++;
     }
     if (!st->commit_batch()) return false;
+    bool any_tls = false;
+    for (int i = 0; i < n_sess; i++) any_tls |= sess[i].tls;
+    if (any_tls) {
+        if (!aq_tls_init(A.tls_ca_file, A.tls_insecure != 0)) return false;
+        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection\n", aq_tls_conn_bytes());
+    }
     /* targeted REQs: what the sub budget leaves after live (1) and backfill (1) */
     if (!A.firehose) A.backfill_jobs = 0;
     t_max_subs = A.max_subs_per_relay - (A.firehose ? 1 + (A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 ? 1 : 0) : 0);
@@ -963,6 +1084,7 @@ void acquire_stop(void) {
         free(sess[i].t_list); free(sess[i].t_new); sess[i].t_list = sess[i].t_new = NULL;
     }
     pthread_mutex_unlock(&int_mu);
+    aq_tls_cleanup();
     acquire_stats_t a; acquire_stats(&a);
     fprintf(stderr, "acquire: events=%llu accepted=%llu duplicate=%llu rejected=%llu refused=%llu "
             "connects=%llu disconnects=%llu eose=%llu closed=%llu read_paused=%llu targeted_reqs=%llu "

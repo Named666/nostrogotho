@@ -36,12 +36,26 @@ def match(f, e):
     return True
 
 class Upstream:
-    def __init__(self, events=()):
-        self.events = list(events); self.msgs = []; self.conns = 0
-        self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self.ls.bind(("127.0.0.1", 0)); self.port = self.ls.getsockname()[1]; self.ls.listen(16)
-        self.url = f"ws://127.0.0.1:{self.port}"
+    """tls: an ssl.SSLContext (server side) -> a wss:// upstream on ::1
+    (url wss://localhost:<port>; "localhost" resolves to ::1 first)."""
+    def __init__(self, events=(), tls=None):
+        self.events = list(events); self.msgs = []; self.conns = 0; self.tls = tls
+        self.live = []; self.tls_errors = []
+        if tls:
+            self.ls = socket.socket(socket.AF_INET6); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.ls.bind(("::1", 0))
+        else:
+            self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self.ls.bind(("127.0.0.1", 0))
+        self.port = self.ls.getsockname()[1]; self.ls.listen(16)
+        self.url = f"wss://localhost:{self.port}" if tls else f"ws://127.0.0.1:{self.port}"
         threading.Thread(target=self._accept, daemon=True).start()
+
+    def drop(self):
+        """Close every open upstream connection (the client reconnects)."""
+        for c in list(self.live):
+            try: c.shutdown(socket.SHUT_RDWR)
+            except OSError: pass
 
     def reqs(self): return [m for m in list(self.msgs) if m and m[0] == "REQ"]
 
@@ -53,6 +67,12 @@ class Upstream:
             threading.Thread(target=self._serve, args=(c,), daemon=True).start()
 
     def _serve(self, c):
+        if self.tls:
+            try:
+                c.settimeout(10); c = self.tls.wrap_socket(c, server_side=True); c.settimeout(None)
+            except (OSError, ValueError) as e:
+                self.tls_errors.append(str(e)); c.close(); return
+        self.live.append(c)
         try:
             h = b""
             while b"\r\n\r\n" not in h: h += c.recv(4096)
@@ -76,6 +96,7 @@ class Upstream:
         except OSError:
             pass
         finally:
+            if c in self.live: self.live.remove(c)
             c.close()
 
     def stop(self):

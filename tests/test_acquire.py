@@ -6,7 +6,7 @@ event_source row per (event, upstream), backfill pages through history
 larger than a page, a tiny acquire_queue_max (backpressure) still converges,
 live events flow after EOSE, SIGKILL of the catcher mid-sync and an upstream
 restart both converge without duplicates, and the default config opens no
-upstream connection."""
+upstream connection; a wss:// IP literal is refused (no name to verify)."""
 import os, random, re, signal, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary
@@ -136,12 +136,13 @@ time.sleep(1)
 plain.stop()
 check("acquire off by default: no upstream connection", "acquire:" not in plain.logtext())
 
-# wss:// is refused at startup with a pointer to the nginx TLS proxy
+# wss:// is direct TLS now (tests/test_acquire_tls.py); an IP literal cannot
+# be verified, so it is refused at startup unless acquire_tls_insecure = 1
 try:
-    w = Relay("acquire = 1\nacquire_relays = wss://relay.example\n"); w.stop(); wmsg = "started"
+    w = Relay("acquire = 1\nacquire_relays = wss://127.0.0.1:1\n"); w.stop(); wmsg = "started"
 except RuntimeError as e:
     wmsg = str(e)
-check("wss:// refused, pointing at the nginx proxy", "nginx" in wmsg and "ACQUIRE-TLS-PROXY" in wmsg, wmsg[-300:])
+check("wss:// IP literal refused (cannot verify the name)", "cannot be verified" in wmsg, wmsg[-300:])
 
 for u in ups: u.stop()
 sys.exit(summary())

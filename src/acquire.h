@@ -19,8 +19,8 @@
  * touch atomics. Metadata (provenance, cursors, relay health) is written by
  * the writer thread (ngb_writer_meta).
  *
- * Scope (Phase B): ws:// only (no TLS in this build); upstream NIP-42 AUTH
- * is not answered; no NIP-77. */
+ * Transport: ws:// and wss:// (acquire_tls.h: BearSSL client, verified
+ * against a CA bundle). Upstream NIP-42 AUTH is not answered; no NIP-77. */
 #ifndef ACQUIRE_H_
 #define ACQUIRE_H_
 
