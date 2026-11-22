@@ -326,8 +326,8 @@ bool server_run(int port) {
     }
     if (qcache_enabled()) {
         qcache_stats_t qs; qcache_stats(&qs);
-        fprintf(stderr, "qcache: hits=%llu coalesced=%llu misses=%llu cold=%llu stale=%llu bypass=%llu evictions=%llu entries=%zu bytes=%zu\n",
-                qs.hits, qs.coalesced, qs.misses, qs.cold, qs.stale, qs.bypass, qs.evictions, qs.entries, qs.bytes);
+        fprintf(stderr, "qcache: hits=%llu coalesced=%llu misses=%llu cold=%llu big=%llu stale=%llu bypass=%llu evictions=%llu entries=%zu bytes=%zu\n",
+                qs.hits, qs.coalesced, qs.misses, qs.cold, qs.big, qs.stale, qs.bypass, qs.evictions, qs.entries, qs.bytes);
         qcache_shutdown();
     }
     relay_core_shutdown();

@@ -683,6 +683,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
              * the reply is not cached */
             if (st == NG_OK && miss_fetch(filters, count)) { fetching = true; cap_ok = false; }
         }
+        if (qr == QC_COLD) qcache_cold_done(query_bytes);
         if (qr == QC_LEAD) {
             if (st == NG_OK && cap_ok && !query_bytes_dropped && !query_render_failed) {
                 relay_body_t **v = cap_v;

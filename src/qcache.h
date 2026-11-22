@@ -22,7 +22,9 @@
  * result (bounded) instead of running the query again.
  *
  * Admission: a key's first miss only records its hash (st.cold); a second
- * miss within 2 x TTL leads and fills, so one-off queries cost no copies.
+ * miss within 2 x TTL leads and fills, so one-off queries cost no copies;
+ * a repeat whose first reply was over max_bytes / 64 is not admitted
+ * (st.big): a few such entries would evict everything else.
  *
  * Memory: entries (key + body pointers + bodies) are accounted and the
  * least recently used ones evicted past max_bytes; one entry may take at
@@ -53,7 +55,7 @@ typedef struct qc_entry {
     char *key;
 } qc_entry_t;
 
-typedef enum { QC_BYPASS = 0, QC_HIT, QC_LEAD } qc_result_t;
+typedef enum { QC_BYPASS = 0, QC_HIT, QC_LEAD, QC_COLD } qc_result_t;
 
 /* Startup: max_bytes 0 = off. */
 void qcache_configure(size_t max_bytes, int ttl_s);
@@ -66,17 +68,20 @@ char *qcache_key(const filter_t *filters, size_t n, char mode, int hll_offset, s
 
 /* Look key up under generation gen. QC_HIT: *out is a retained ready entry
  * (qcache_release it). QC_LEAD: compute, then qcache_fill or
- * qcache_abandon *out. QC_BYPASS: compute without the cache. */
+ * qcache_abandon *out. QC_BYPASS: compute without the cache. QC_COLD: the
+ * key's first miss - compute without the cache, then qcache_cold_done with
+ * the reply's size (a repeat is admitted only if it is <= max_bytes / 64). */
 qc_result_t qcache_get(const char *key, size_t klen, uint64_t gen, qc_entry_t **out);
 /* Leader: publish the result (takes ownership of bodies[0..n), malloc'd
  * array) and drop the leader's reference. */
 void qcache_fill(qc_entry_t *e, relay_body_t **bodies, size_t n, bool more, int count,
                  const uint8_t *hll);
 void qcache_abandon(qc_entry_t *e);
+void qcache_cold_done(size_t reply_bytes);
 void qcache_release(qc_entry_t *e);
 
 typedef struct {
-    unsigned long long hits, misses, coalesced, bypass, evictions, stale, cold;
+    unsigned long long hits, misses, coalesced, bypass, evictions, stale, cold, big;
     size_t bytes, entries;
 } qcache_stats_t;
 void qcache_stats(qcache_stats_t *out);

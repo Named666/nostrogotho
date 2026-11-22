@@ -731,7 +731,8 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       (deletions, expiry, replacement, new events). Admission: a key's first
       miss only leaves a hash (stats "cold"); its second miss within 2 x TTL
       (or a miss right after its entry went stale) fills, so one-off
-      queries pay no capture copies. Single flight: identical
+      queries pay no capture copies; a repeat whose first reply was over
+      1/64 of query_cache_mb is not admitted (stats "big"). Single flight: identical
       concurrent misses under one generation wait for the leader. Bounded by
       query_cache_mb (16; LRU, one entry <= 1/8). tests/test_qcache.py.
 - [x] Add bounded on-demand backfill on cache misses with coverage reporting.

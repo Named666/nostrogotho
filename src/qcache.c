@@ -12,11 +12,13 @@
 
 #include "ng_config.h"
 #include "platform/ng_alloc.h"
+#include "platform/ng_platform.h"
 
 #define QC_MAX_KEY      (16u * 1024u)
 #define QC_WAIT_MS      5000          /* a follower waits at most this for its leader */
 #define QC_NBUCKETS     4096u
 #define QC_GHOSTS       16384u        /* admission: recently missed key hashes */
+#define QC_ADMIT_FRAC   64u           /* admit replies up to max_bytes / 64 (>= 64 fit) */
 
 enum { ST_PENDING = 0, ST_READY = 1, ST_DEAD = 2 };
 
@@ -31,7 +33,8 @@ static qcache_stats_t st;
  * 2 x TTL, so one-off queries (most home feeds) never pay for capture,
  * copies and evictions. Direct-mapped by hash; a collision only delays or
  * advances admission. */
-static struct { uint64_t hash; int64_t ms; } ghost[QC_GHOSTS];
+static struct { uint64_t hash; int64_t ms; size_t bytes; } ghost[QC_GHOSTS];
+static NG_THREAD_LOCAL uint64_t cold_hash;          /* this thread's last cold miss */
 
 void qcache_configure(size_t bytes, int ttl_s) {
     max_bytes = bytes;
@@ -243,10 +246,15 @@ qc_result_t qcache_get(const char *key, size_t klen, uint64_t gen, qc_entry_t **
         int64_t now = now_ms();
         unsigned gi = (unsigned) (h % QC_GHOSTS);
         if (!(ghost[gi].hash == h && now - ghost[gi].ms < 2 * ttl_ms)) {
-            ghost[gi].hash = h; ghost[gi].ms = now;
+            ghost[gi].hash = h; ghost[gi].ms = now; ghost[gi].bytes = 0;   /* size unknown yet */
+            cold_hash = h;
             st.cold++;
             pthread_mutex_unlock(&mu);
-            if (dead) entry_free(dead);
+            return QC_COLD;
+        }
+        if (ghost[gi].bytes > max_bytes / QC_ADMIT_FRAC) {   /* would only churn the cache */
+            st.big++;
+            pthread_mutex_unlock(&mu);
             return QC_BYPASS;
         }
     }
@@ -265,6 +273,15 @@ qc_result_t qcache_get(const char *key, size_t klen, uint64_t gen, qc_entry_t **
     if (dead) entry_free(dead);
     *out = n;
     return QC_LEAD;
+}
+
+void qcache_cold_done(size_t reply_bytes) {
+    if (!cold_hash) return;
+    pthread_mutex_lock(&mu);
+    unsigned gi = (unsigned) (cold_hash % QC_GHOSTS);
+    if (ghost[gi].hash == cold_hash) ghost[gi].bytes = reply_bytes ? reply_bytes : 1;
+    pthread_mutex_unlock(&mu);
+    cold_hash = 0;
 }
 
 void qcache_fill(qc_entry_t *e, relay_body_t **bodies, size_t n, bool more, int count, const uint8_t *hll) {

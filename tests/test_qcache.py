@@ -14,8 +14,8 @@ from ngtest import Key, WS, Relay, check, summary
 
 def stats(r):
     r.stop()
-    m = re.search(r"qcache: hits=(\d+) coalesced=(\d+) misses=(\d+) cold=(\d+) stale=(\d+) bypass=(\d+) evictions=(\d+) entries=(\d+) bytes=(\d+)", r.logtext())
-    return dict(zip("hits coalesced misses cold stale bypass evictions entries bytes".split(), map(int, m.groups()))) if m else None
+    m = re.search(r"qcache: hits=(\d+) coalesced=(\d+) misses=(\d+) cold=(\d+) big=(\d+) stale=(\d+) bypass=(\d+) evictions=(\d+) entries=(\d+) bytes=(\d+)", r.logtext())
+    return dict(zip("hits coalesced misses cold big stale bypass evictions entries bytes".split(), map(int, m.groups()))) if m else None
 
 now = int(time.time())
 A = [Key() for _ in range(5)]
@@ -111,11 +111,14 @@ r = Relay("query_cache_mb = 1\n")
 w = WS(r.port)
 big = [Key().ev("x" * 2000, 1, [], now - i) for i in range(200)]
 for e in big: m = w.publish(e); assert m and m[2]
-for i in range(60):
-    w.req(f"q{i}", {"kinds": [1], "limit": 40, "until": now - i})
-    w.req(f"r{i}", {"kinds": [1], "limit": 40, "until": now - i})   # repeated: admitted
+for i in range(150):
+    if i % 20 == 0: w = WS(r.port)                                 # stay under the per-connection REQ rate
+    w.req(f"q{i}", {"kinds": [1], "limit": 5, "until": now - i})
+    w.req(f"r{i}", {"kinds": [1], "limit": 5, "until": now - i})    # repeated: admitted
+w.req("big1", {"kinds": [1], "limit": 40}); w.req("big2", {"kinds": [1], "limit": 40})
 st = stats(r)
 check("1 MB cache: evictions happen and bytes stay <= 1 MiB", st and st["evictions"] > 0 and st["bytes"] <= 1 << 20, st)
+check("a repeated reply over 1/64 of the cache (~80 KB) is not admitted", st and st["big"] == 1, st)
 
 # off
 r = Relay("query_cache_mb = 0\n")
