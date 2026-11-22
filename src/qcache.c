@@ -16,6 +16,7 @@
 #define QC_MAX_KEY      (16u * 1024u)
 #define QC_WAIT_MS      5000          /* a follower waits at most this for its leader */
 #define QC_NBUCKETS     4096u
+#define QC_GHOSTS       16384u        /* admission: recently missed key hashes */
 
 enum { ST_PENDING = 0, ST_READY = 1, ST_DEAD = 2 };
 
@@ -26,6 +27,11 @@ static int64_t ttl_ms;
 static qc_entry_t *table[QC_NBUCKETS];
 static qc_entry_t *lru_head, *lru_tail;          /* head = most recent; READY entries only */
 static qcache_stats_t st;
+/* Admission (under mu): a key is cached only on its second miss within
+ * 2 x TTL, so one-off queries (most home feeds) never pay for capture,
+ * copies and evictions. Direct-mapped by hash; a collision only delays or
+ * advances admission. */
+static struct { uint64_t hash; int64_t ms; } ghost[QC_GHOSTS];
 
 void qcache_configure(size_t bytes, int ttl_s) {
     max_bytes = bytes;
@@ -219,6 +225,20 @@ qc_result_t qcache_get(const char *key, size_t klen, uint64_t gen, qc_entry_t **
         pthread_mutex_unlock(&mu);
         if (f) entry_free(f);
         return QC_BYPASS;
+    }
+    /* miss: the first one for this key within 2 x TTL only leaves a
+     * ghost; a repeated one (or one whose entry just went stale) becomes
+     * the leader */
+    if (!dead) {
+        int64_t now = now_ms();
+        unsigned gi = (unsigned) (h % QC_GHOSTS);
+        if (!(ghost[gi].hash == h && now - ghost[gi].ms < 2 * ttl_ms)) {
+            ghost[gi].hash = h; ghost[gi].ms = now;
+            st.cold++;
+            pthread_mutex_unlock(&mu);
+            if (dead) entry_free(dead);
+            return QC_BYPASS;
+        }
     }
     /* miss: become the leader */
     qc_entry_t *n = (qc_entry_t *) calloc(1, sizeof(*n));

@@ -728,7 +728,10 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       kind buckets, published by the WAL hook after the commit) read before
       the query must be unchanged, and the entry younger than
       query_cache_ttl (30 s) - so a hit is exactly the fresh answer
-      (deletions, expiry, replacement, new events). Single flight: identical
+      (deletions, expiry, replacement, new events). Admission: a key's first
+      miss only leaves a hash (stats "cold"); its second miss within 2 x TTL
+      (or a miss right after its entry went stale) fills, so one-off
+      queries pay no capture copies. Single flight: identical
       concurrent misses under one generation wait for the leader. Bounded by
       query_cache_mb (16; LRU, one entry <= 1/8). tests/test_qcache.py.
 - [x] Add bounded on-demand backfill on cache misses with coverage reporting.

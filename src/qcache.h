@@ -21,6 +21,9 @@
  * concurrent identical requests under the same generation wait for its
  * result (bounded) instead of running the query again.
  *
+ * Admission: a key's first miss only records its hash (st.cold); a second
+ * miss within 2 x TTL leads and fills, so one-off queries cost no copies.
+ *
  * Memory: entries (key + body pointers + bodies) are accounted and the
  * least recently used ones evicted past max_bytes; one entry may take at
  * most 1/8 of it. */
@@ -73,7 +76,7 @@ void qcache_abandon(qc_entry_t *e);
 void qcache_release(qc_entry_t *e);
 
 typedef struct {
-    unsigned long long hits, misses, coalesced, bypass, evictions, stale;
+    unsigned long long hits, misses, coalesced, bypass, evictions, stale, cold;
     size_t bytes, entries;
 } qcache_stats_t;
 void qcache_stats(qcache_stats_t *out);

@@ -6,7 +6,7 @@ query returns: new events appear at once, deleted / replaced ones vanish,
 expiring events are never cached, other kinds' writes keep the entry,
 another subscription id gets its own id on the cached bodies, AUTH-ed
 viewers never share anonymous entries (gift wraps), concurrent identical
-REQs coalesce, and the cache is bounded (query_cache_mb). Hits and misses
+REQs coalesce, a key is admitted only on its second miss, and the cache is bounded (query_cache_mb). Hits and misses
 from the relay's shutdown stats line."""
 import os, re, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -14,8 +14,8 @@ from ngtest import Key, WS, Relay, check, summary
 
 def stats(r):
     r.stop()
-    m = re.search(r"qcache: hits=(\d+) coalesced=(\d+) misses=(\d+) stale=(\d+) bypass=(\d+) evictions=(\d+) entries=(\d+) bytes=(\d+)", r.logtext())
-    return dict(zip("hits coalesced misses stale bypass evictions entries bytes".split(), map(int, m.groups()))) if m else None
+    m = re.search(r"qcache: hits=(\d+) coalesced=(\d+) misses=(\d+) cold=(\d+) stale=(\d+) bypass=(\d+) evictions=(\d+) entries=(\d+) bytes=(\d+)", r.logtext())
+    return dict(zip("hits coalesced misses cold stale bypass evictions entries bytes".split(), map(int, m.groups()))) if m else None
 
 now = int(time.time())
 A = [Key() for _ in range(5)]
@@ -76,7 +76,7 @@ _, c1 = ws.req("n", {"kinds": [1]}, verb="COUNT")
 _, c2 = ws2.req("o", {"kinds": [1]}, verb="COUNT")
 m = ws.publish(A[2].ev("one more", 1, [], now)); assert m and m[2]
 _, c3 = ws.req("p", {"kinds": [1]}, verb="COUNT")
-check("COUNT reused, then exact after a write", c1[2]["count"] == 120 and c2[2]["count"] == 120 and c3[2]["count"] == 121, (c1, c2, c3))
+check("COUNT computed, repeated, then exact after a write", c1[2]["count"] == 120 and c2[2]["count"] == 120 and c3[2]["count"] == 121, (c1, c2, c3))
 
 # concurrent identical REQs (single flight)
 F2 = {"kinds": [1], "limit": 500}
@@ -88,7 +88,8 @@ th = [threading.Thread(target=go, args=(i,)) for i in range(16)]
 check("16 concurrent identical REQs: identical answers", all(x == res[0] for x in res) and len(res[0]) == 121, len(res[0] or []))
 st = stats(r)
 check("stats line present", st is not None, st)
-check("hits + coalesced = 19 (b, c, d, o + 15 of the 16 concurrent)", st and st["hits"] + st["coalesced"] == 19 and st["misses"] == 11, st)
+check("admission: first misses only leave a ghost (a, g, i, n, first of 16 = 5 cold)", st and st["cold"] == 5, st)
+check("hits + coalesced = 16 (c, d + 14 of the 16 concurrent), misses = 9", st and st["hits"] + st["coalesced"] == 16 and st["misses"] == 9, st)
 print("  stats:", st)
 
 # viewer isolation: AUTH-ed viewers bypass; anonymous never see gift wraps
@@ -112,6 +113,7 @@ big = [Key().ev("x" * 2000, 1, [], now - i) for i in range(200)]
 for e in big: m = w.publish(e); assert m and m[2]
 for i in range(60):
     w.req(f"q{i}", {"kinds": [1], "limit": 40, "until": now - i})
+    w.req(f"r{i}", {"kinds": [1], "limit": 40, "until": now - i})   # repeated: admitted
 st = stats(r)
 check("1 MB cache: evictions happen and bytes stay <= 1 MiB", st and st["evictions"] > 0 and st["bytes"] <= 1 << 20, st)
 
