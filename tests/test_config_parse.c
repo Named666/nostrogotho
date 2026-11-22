@@ -152,8 +152,8 @@ static void test_acquire(void) {
         CHECK(ng_acquire_relay(&c.acquire, NG_ACQ_MAX_RELAYS - 1, raw, sizeof raw) && strstr(raw, "relay-63"));
         CHECK(ng_config_set(&c, "acquire_reconnect_max_ms", "10000") == NG_OK);
         CHECK(ng_config_set(&c, "acquire_max_connections", "64") == NG_OK && ng_config_set(&c, "acquire", "1") == NG_OK);
-        int n = 0;
-        CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_ACQ_MAX_RELAYS);
+        int nrel = 0;
+        CHECK(ng_acquire_check(&c.acquire, &nrel) == NG_OK && nrel == NG_ACQ_MAX_RELAYS);
         CHECK(ng_config_set(&c, "acquire_relay", "") == NG_E_INVALID);
         CHECK(ng_config_set(&c, "acquire_relay", "ws://a,ws://b") == NG_E_INVALID);
         CHECK(ng_config_set(&c, "acquire_relay", "ws://a b") == NG_E_INVALID);
