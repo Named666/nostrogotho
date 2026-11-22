@@ -70,6 +70,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     snprintf(cfg->policy.trusted_proxies, sizeof(cfg->policy.trusted_proxies), "%s", "127.0.0.1,::1");
     cfg->acquire.max_connections = 8;
     cfg->acquire.max_subs_per_relay = 4;
+    cfg->acquire.hinted_relays = 8;          /* only with acquire = 1 and acquire_interest; within max_connections */
     cfg->acquire.queue_max = 4096;
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
     cfg->acquire.backfill_limit = 500;

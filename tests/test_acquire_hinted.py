@@ -88,8 +88,10 @@ pub(V.ev("", 10002, [["r", "wss://elsewhere.example", "write"]], now - 50))
 check("V's new NIP-65 list without h3: h3 retires", wait(lambda: f"hinted relay {h3.url} retired (no author" in cat.logtext()),
       cat.logtext()[-400:])
 check("X stays at h1 (observed publishing there, not only named)", f"hinted relay {h1.url} retired" not in cat.logtext())
-fails = q(cat.db, "SELECT failures FROM relay_source WHERE canonical_url = ?", dead)
-check("the unreachable relay's failures recorded (not proposed again)", fails and fails[0][0] >= 3, fails)
+fails = q(cat.db, "SELECT failures, retry_at - strftime('%s', 'now') FROM relay_source WHERE canonical_url = ?", dead)
+check("the unreachable relay's failures recorded", fails and fails[0][0] >= 3, fails)
+check("and it backs off before being proposed again (2^failures min)",
+      fails and 60 * 2 ** fails[0][0] - 30 <= fails[0][1] <= 60 * 2 ** fails[0][0], fails)
 ws.close(); cat.stop()
 
 # 3. local names are refused without acquire_hinted_private
@@ -100,11 +102,10 @@ check("acquire_hinted_private = 0: no hinted connection to localhost", h1.conns 
       "hinted relay wss://localhost" not in cat.logtext(), (h1.conns, h2.conns))
 ws.close(); cat.stop()
 
-# 4. off by default
+# 4. on by default (8, within acquire_max_connections)
 c2 = h2.conns
 cat, ws, pub, have = setup("acquire_hinted_private = 1\n")
-time.sleep(3)
-check("acquire_hinted_relays = 0 (default): no hinted connection", h2.conns == c2)
+check("acquire_hinted_relays default (8): hinted connection made", wait(lambda: h2.conns > c2), (h2.conns, c2))
 ws.close(); cat.stop()
 shutil.rmtree(D, ignore_errors=True)
 sys.exit(summary())

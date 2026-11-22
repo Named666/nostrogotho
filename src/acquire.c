@@ -36,7 +36,8 @@
 #define SUB_BACK       "ngb"
 #define SUB_TGT        "ngt"        /* + chunk index: targeted (author interest) REQs */
 #define T_MAX_SUBS     16
-#define HINT_MAX_FAILURES 3         /* consecutive failures: a hinted session retires, the relay is not proposed again */
+#define HINT_MAX_FAILURES 3         /* consecutive failures: a hinted session retires; the relay is proposed
+                                     * again after its backoff (relay_source.retry_at: 2^failures min, <= 24 h) */
 
 enum { S_IDLE = 0, S_CONNECTING, S_HANDSHAKE, S_OPEN };
 enum { BF_NONE = 0, BF_ACTIVE = 1, BF_DONE = 2 };
@@ -369,7 +370,7 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     int cauth[NG_ACQ_MAX_RELAYS];
     if (slots > 0 && st->hinted && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
         int64_t cids[NG_ACQ_MAX_RELAYS];
-        int got = st->hinted(A.interest, A.interest_max, HINT_MAX_FAILURES, ids, n, slots, cids, curls, cauth);
+        int got = st->hinted(A.interest, A.interest_max, (int64_t) wall_s(), ids, n, slots, cids, curls, cauth);
         for (int k = 0; k < got; k++) {
             if (!hint_url_ok(curls[k])) continue;
             if (nc != k) { memcpy(curls[nc], curls[k], 256); cauth[nc] = cauth[k]; }

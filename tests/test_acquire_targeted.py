@@ -33,7 +33,7 @@ u1 = Upstream([ny, nz1, old_y, nw])
 u2 = Upstream([nx, nz1])
 
 conf = (f"acquire = 1\nacquire_relay = {u1.url}\nacquire_relay = {u2.url}\nacquire_firehose = 0\n"
-        f"acquire_interest = {R.pk}\nacquire_interest_refresh_secs = 1\nacquire_authors_per_req = 2\n"
+        f"acquire_interest = {R.pk}\nacquire_interest_refresh_secs = 1\nacquire_hinted_relays = 0\nacquire_authors_per_req = 2\n"
         "acquire_max_subs_per_relay = 4\nacquire_reconnect_min_ms = 100\n")
 cat = Relay(conf)
 ws = WS(cat.port)

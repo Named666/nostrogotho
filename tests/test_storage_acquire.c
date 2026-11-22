@@ -65,7 +65,7 @@ int main(void) {
 
     /* fresh database: tables + version */
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 1);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 2);
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('relay_source','author_relay',"
              "'event_source','fetch_cursor','acquisition_job','projection_outbox','projection_checkpoint')") == 7);
 
@@ -115,6 +115,9 @@ int main(void) {
     CHECK(q1("SELECT failures FROM relay_source WHERE relay_id = 2") == 2);
     CHECK(q1("SELECT health FROM relay_source WHERE relay_id = 2") == -1);
     CHECK(q1("SELECT last_connected_at FROM relay_source WHERE relay_id = 1") == 402);
+    /* backoff: second failure at 401 -> 401 + 60 << 2; a connection clears it */
+    CHECK(q1("SELECT retry_at FROM relay_source WHERE relay_id = 2") == 401 + 240);
+    CHECK(q1("SELECT retry_at FROM relay_source WHERE relay_id = 1") == 0);
     s.deinit();
 
     /* restart: idempotent migration, data kept */
@@ -151,8 +154,16 @@ int main(void) {
             "DELETE FROM meta WHERE k = 'acq_schema';");
     CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'event_source'") == 0);
     CHECK(open_db());
-    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 1);
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 2);
     CHECK(q1("SELECT count(*) FROM event_source") == 0 && q1("SELECT count(*) FROM event") == 2);
+    s.deinit();
+
+    /* v1 -> v2: retry_at added, rows kept */
+    exec_rw("INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES ('wss://v1.example', 1, 1);"
+            "ALTER TABLE relay_source DROP COLUMN retry_at; UPDATE meta SET v = '1' WHERE k = 'acq_schema';");
+    CHECK(open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 2);
+    CHECK(q1("SELECT retry_at FROM relay_source WHERE canonical_url = 'wss://v1.example'") == 0);
     s.deinit();
 
     /* a newer schema is refused, nothing changed */

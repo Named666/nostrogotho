@@ -416,15 +416,16 @@ ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t 
  * hints are legacy and shared, observations need a connection first),
  * ranked by how many of those authors name them. wss:// only (verified
  * TLS: nothing is sent in clear to a hinted address), not already a
- * session, fewer than max_failures consecutive failures. Returns the
+ * session, and not backing off (relay_source.retry_at <= now: after a
+ * failure 2^failures minutes, at most 24 h; reset by a connection). Returns the
  * number written to ids/urls/authors (at most max), -1 on error. */
-int ngdb_hinted(const char *roots_csv, int max_authors, int max_failures, const int64_t *exclude, int n_ex,
+int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors) {
     static const char sql[] = INTEREST_CTE
         " SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n"
         " FROM i JOIN author_relay ar ON ar.pubkey = i.pk AND ar.direction IN (2, 3) AND ar.evidence_kind = 1"
         " JOIN relay_source rs ON rs.relay_id = ar.relay_id"
-        " WHERE rs.canonical_url LIKE 'wss://%' AND rs.failures < ?3"
+        " WHERE rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?3"
         " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id";
     sqlite3_stmt *st = NULL;
     if (max <= 0) return 0;
@@ -434,7 +435,7 @@ int ngdb_hinted(const char *roots_csv, int max_authors, int max_failures, const 
     }
     sqlite3_bind_text(st, 1, roots_csv, -1, SQLITE_STATIC);
     sqlite3_bind_int(st, 2, max_authors);
-    sqlite3_bind_int(st, 3, max_failures);
+    sqlite3_bind_int64(st, 3, now);
     int n = 0, rc;
     while (n < max && (rc = sqlite3_step(st)) == SQLITE_ROW) {
         int64_t id = sqlite3_column_int64(st, 0);

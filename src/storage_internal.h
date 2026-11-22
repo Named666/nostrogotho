@@ -62,7 +62,7 @@ int ngdb_project_step(int max, int64_t *applied_seq);
 ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_t now);
 ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                           char **lists, int *counts);
-int ngdb_hinted(const char *roots_csv, int max_authors, int max_failures, const int64_t *exclude, int n_ex,
+int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors);
 
 void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, size_t cap);

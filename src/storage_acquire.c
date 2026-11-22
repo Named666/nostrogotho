@@ -17,7 +17,7 @@
 #include "storage.h"
 #include "storage_internal.h"
 
-#define ACQ_SCHEMA_VERSION 1
+#define ACQ_SCHEMA_VERSION 2      /* 2: relay_source.retry_at */
 
 static const char *const acq_schema_sql =
     /* An upstream relay by canonical URL; relay_id is local and opaque.
@@ -28,6 +28,7 @@ static const char *const acq_schema_sql =
     "    advertised_nips TEXT,"
     "    health INTEGER NOT NULL DEFAULT 0,"
     "    failures INTEGER NOT NULL DEFAULT 0,"
+    "    retry_at INTEGER NOT NULL DEFAULT 0,"      /* hinted proposals wait until then (backoff) */
     "    last_connected_at INTEGER,"
     "    first_seen_at INTEGER NOT NULL,"
     "    last_seen_at INTEGER NOT NULL,"
@@ -110,6 +111,18 @@ bool ngdb_acq_schema(void) {
     }
     if (have == ACQ_SCHEMA_VERSION) return true;
     char *err = NULL;
+    if (have == 1) {                         /* v1 -> v2: the backoff column */
+        if (sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE;"
+                         "ALTER TABLE relay_source ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0;"
+                         "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '2');COMMIT;",
+                         NULL, NULL, &err) != SQLITE_OK) {
+            fprintf(stderr, "storage: acquisition schema migration 1->2: %s\n", err ? err : sqlite3_errmsg(ngdb_conn));
+            sqlite3_free(err);
+            sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+            return false;
+        }
+        return true;
+    }
     char ver[96];
     snprintf(ver, sizeof(ver), "INSERT OR REPLACE INTO meta (k, v) VALUES ('acq_schema', '%d');", ACQ_SCHEMA_VERSION);
     /* One transaction: the tables and the version appear together or not at all. */

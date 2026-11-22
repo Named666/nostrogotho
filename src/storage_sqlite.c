@@ -63,6 +63,8 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_RELAY_STATUS] = "UPDATE relay_source SET last_seen_at = max(last_seen_at, ?2),"
                         " last_connected_at = CASE WHEN ?3 THEN ?2 ELSE last_connected_at END,"
                         " failures = CASE WHEN ?3 THEN 0 ELSE failures + 1 END,"
+                        /* backoff for hinted proposals: 2^n min after the n-th consecutive failure, at most 24 h */
+                        " retry_at = CASE WHEN ?3 THEN 0 ELSE ?2 + min(86400, 60 << min(failures + 1, 11)) END,"
                         " health = CASE WHEN ?3 THEN 1 ELSE -1 END, source_policy = coalesce(?4, source_policy)"
                         " WHERE relay_id = ?1",
     /* Social projections (storage_project.c). */
