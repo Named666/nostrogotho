@@ -70,6 +70,7 @@ typedef struct {
     bool bf_open;
     int bf_page_n; long long bf_page_min, bf_req_until, bf_next_until;
     bool bf_pending;                             /* a finished page waits for its OKs before persisting */
+    long long resub_at_ms; int resub_backoff_ms; /* after an upstream CLOSED */
     int bf_pending_state;
     /* any thread */
     ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
@@ -90,13 +91,15 @@ static bool started;
 static ng_atomic_bool stopping;
 static bool stopped_sockets;
 
-static ng_atomic_ullong st_events, st_accepted, st_dup, st_rejected, st_refused, st_connects, st_disconnects, st_eose;
+static ng_atomic_ullong st_events, st_accepted, st_dup, st_rejected, st_refused, st_connects, st_disconnects, st_eose,
+                        st_paused, st_closed;
 
 void acquire_stats(acquire_stats_t *o) {
     o->events = ng_atomic_load(&st_events); o->accepted = ng_atomic_load(&st_accepted);
     o->duplicate = ng_atomic_load(&st_dup); o->rejected = ng_atomic_load(&st_rejected);
     o->refused = ng_atomic_load(&st_refused); o->connects = ng_atomic_load(&st_connects);
     o->disconnects = ng_atomic_load(&st_disconnects); o->eose = ng_atomic_load(&st_eose);
+    o->paused = ng_atomic_load(&st_paused); o->closed = ng_atomic_load(&st_closed);
 }
 
 static long long mono_ms(void) {
@@ -267,13 +270,18 @@ static void start_backfill_page(sess_t *s) {
     send_req(s, SUB_BACK, s->bf.since, s->bf.until, A.backfill_limit);
 }
 
-static void start_streams(sess_t *s) {
+static long long start_live(sess_t *s) {
     long long since = s->have_live ? s->live.since - A.cursor_overlap_secs : start_s - A.cursor_overlap_secs;
     if (since < 0) since = 0;
     s->live_open = true; s->live_eose = false; s->live_hist_n = 0; s->live_hist_min = 0;
     s->live_sent_max = s->have_live ? s->live.since : 0;
     s->live_req_wall = wall_s();
     send_req(s, SUB_LIVE, since, 0, A.backfill_limit);
+    return since;
+}
+
+static void start_streams(sess_t *s) {
+    long long since = start_live(s);
     if (!s->have_live && A.backfill_jobs > 0 && s->bf.reconcile_state == BF_NONE) {
         /* first contact: the history before the live window */
         memcpy(s->bf.fingerprint, filter_fp, 32);
@@ -312,6 +320,7 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
     }
     if (ng_atomic_load(&s->vc->inflight) >= A.queue_max && !s->paused && s->s) {
         s->paused = true;                       /* backpressure: stop reading this upstream */
+        ng_atomic_fetch_add(&st_paused, 1);
         struct us_poll_t *p = (struct us_poll_t *) s->s;
         us_poll_change(p, loop, us_poll_events(p) & AQ_WRITABLE);
     }
@@ -319,6 +328,7 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
 
 static void on_eose(sess_t *s, jstr_t sub) {
     ng_atomic_fetch_add(&st_eose, 1);
+    s->resub_backoff_ms = 0;
     if (jl_tok_eq(sub, SUB_LIVE)) {
         s->live_eose = true;
         if (s->live_hist_n >= A.backfill_limit && A.backfill_jobs > 0) {
@@ -356,6 +366,11 @@ static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
     fprintf(stderr, "acquire: %s closed %.*s: %s\n", s->url, (int) sub.len, sub.buf, reason);
     if (jl_tok_eq(sub, SUB_LIVE)) s->live_open = false;
     if (jl_tok_eq(sub, SUB_BACK)) s->bf_open = false;
+    ng_atomic_fetch_add(&st_closed, 1);
+    /* resubscribe after a backoff (rate limits, restarts, auth-required) */
+    s->resub_backoff_ms = s->resub_backoff_ms ? s->resub_backoff_ms * 2 : A.reconnect_min_ms;
+    if (s->resub_backoff_ms > A.reconnect_max_ms) s->resub_backoff_ms = A.reconnect_max_ms;
+    s->resub_at_ms = mono_ms() + s->resub_backoff_ms;
     persist_status(s, false, reason);
 }
 
@@ -589,6 +604,10 @@ static void tick_sess(sess_t *s, long long now) {
         start_streams(s);
         return;
     }
+    if (now >= s->resub_at_ms) {
+        if (!s->live_open) start_live(s);
+        start_backfill_page(s);                  /* no-op unless a window waits */
+    }
     if (infl != 0 || now - s->last_persist_ms < PERSIST_MS) return;
     s->last_persist_ms = now;
     /* After the live EOSE (with a complete first page, else the backfill
@@ -763,6 +782,6 @@ void acquire_stop(void) {
     }
     acquire_stats_t a; acquire_stats(&a);
     fprintf(stderr, "acquire: events=%llu accepted=%llu duplicate=%llu rejected=%llu refused=%llu "
-            "connects=%llu disconnects=%llu eose=%llu\n", a.events, a.accepted, a.duplicate, a.rejected,
-            a.refused, a.connects, a.disconnects, a.eose);
+            "connects=%llu disconnects=%llu eose=%llu closed=%llu read_paused=%llu\n", a.events, a.accepted,
+            a.duplicate, a.rejected, a.refused, a.connects, a.disconnects, a.eose, a.closed, a.paused);
 }

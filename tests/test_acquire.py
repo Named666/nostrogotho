@@ -7,7 +7,7 @@ larger than a page, a tiny acquire_queue_max (backpressure) still converges,
 live events flow after EOSE, SIGKILL of the catcher mid-sync and an upstream
 restart both converge without duplicates, and the default config opens no
 upstream connection."""
-import os, random, signal, sqlite3, sys, time
+import os, random, re, signal, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary
 
@@ -127,6 +127,8 @@ check("relay_source health recorded", st == 3, st)
 cat.stop()
 log = cat.logtext()
 check("clean shutdown with acquisition stats", "acquire: events=" in log)
+paused = [int(x) for x in re.findall(r"read_paused=(\d+)", log)]
+check("backpressure paused upstream reads (queue_max 16)", any(x > 0 for x in paused), paused)
 
 # default: no acquisition, no upstream connection attempt
 plain = Relay("acquire_relays = " + ups[0].url + "\n")

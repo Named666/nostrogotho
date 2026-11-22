@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hostile / broken upstream (acquire = 1 against a scripted fake relay):
+"""Hostile / broken upstream (plus an upstream CLOSED that must be resubscribed) (acquire = 1 against a scripted fake relay):
 bad signatures, a wrong id, malformed JSON, an incomplete event object, an
 event over max_event_size and a frame over max_message_length. Nothing
 invalid is stored or credited as provenance; the acquirer keeps going after
@@ -39,8 +39,9 @@ def read_frames(conn, buf):
 
 
 class Fake:
-    def __init__(self, scripts):
-        self.scripts = scripts                # per connection: list of steps for the "ngl" REQ
+    def __init__(self, scripts, per_req=False):
+        self.scripts = scripts                # per connection (or per "ngl" REQ): list of steps
+        self.per_req = per_req; self.ngl_reqs = 0
         self.port = free_port(); self.conns = 0; self.reqs = []
         self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.ls.bind(("127.0.0.1", self.port)); self.ls.listen(8)
@@ -70,6 +71,8 @@ class Fake:
                 m = json.loads(p); self.reqs.append(m)
                 if m[0] != "REQ": continue
                 if m[1] != "ngl": c.sendall(sframe(json.dumps(["EOSE", m[1]]).encode())); continue
+                if self.per_req:
+                    script = self.scripts[min(self.ngl_reqs, len(self.scripts) - 1)]; self.ngl_reqs += 1
                 for step in script:
                     if isinstance(step, (int, float)): time.sleep(step); continue
                     c.sendall(sframe(step if isinstance(step, bytes) else json.dumps(step).encode()))
@@ -93,8 +96,10 @@ script1 = [["EVENT", L, bad_sig], ["EVENT", L, bad_id], b'["EVENT","ngl",{"id":'
            1.5, b'["EVENT","ngl",' + b'"' + b"y" * 100000 + b'"]']     # frame over max_message_length
 script2 = [["EVENT", L, good1], ["EVENT", L, good2], ["EOSE", L]]
 fake = Fake([script1, script2])
+good3 = k.ev("good three", 1, [], now - 1)
+fake2 = Fake([[["CLOSED", L, "rate-limited: slow down"]], [["EVENT", L, good3], ["EOSE", L]]], per_req=True)
 
-cat = Relay(f"acquire = 1\nacquire_relays = ws://127.0.0.1:{fake.port}\nacquire_reconnect_min_ms = 100\n"
+cat = Relay(f"acquire = 1\nacquire_relays = ws://127.0.0.1:{fake.port},ws://127.0.0.1:{fake2.port}\nacquire_reconnect_min_ms = 100\n"
             "acquire_reconnect_max_ms = 500\nmax_message_length = 64K\nmax_event_size = 16K\nacquire_backfill_jobs = 0\n")
 
 
@@ -103,13 +108,15 @@ def have(eid):
 
 
 t0 = time.monotonic()
-while time.monotonic() - t0 < 20 and not (have(good1["id"]) and have(good2["id"])): time.sleep(0.2)
+while time.monotonic() - t0 < 20 and not (have(good1["id"]) and have(good2["id"]) and have(good3["id"])): time.sleep(0.2)
 check("valid event before the bad ones stored", have(good1["id"]) == 1)
 check("valid event after the reconnect stored", have(good2["id"]) == 1)
 for name, e in (("bad signature", bad_sig), ("tampered id", bad_id), ("oversized event", big)):
     check(f"{name} not stored", have(e["id"]) == 0)
 check("incomplete event object not stored", have(part["id"]) == 0)
 check("oversized frame -> disconnect and reconnect", fake.conns >= 2, fake.conns)
+check("CLOSED live sub resubscribed on the same connection", have(good3["id"]) == 1 and fake2.ngl_reqs >= 2
+      and fake2.conns == 1, (fake2.ngl_reqs, fake2.conns))
 check("catcher still serving", cat.p.poll() is None)
 time.sleep(1.5)
 db = sqlite3.connect(f"file:{cat.db}?mode=ro", uri=True, timeout=10)
@@ -117,11 +124,12 @@ src = {r[0] for r in db.execute("SELECT lower(hex(event_id)) FROM event_source")
 n_ev = db.execute("SELECT count(*) FROM event").fetchone()[0]
 live = db.execute("SELECT since_checkpoint FROM fetch_cursor WHERE stream_id = 'live'").fetchall()
 db.close()
-check("provenance only for valid events", src == {good1["id"], good2["id"]}, src)
-check("exactly the two valid events stored", n_ev == 2, n_ev)
-check("live cursor advanced (every answer came back)", len(live) == 1 and live[0][0] >= good2["created_at"], live)
+check("provenance only for valid events", src == {good1["id"], good2["id"], good3["id"]}, src)
+check("exactly the three valid events stored", n_ev == 3, n_ev)
+check("live cursor advanced (every answer came back)", len(live) == 2 and min(r[0] for r in live) >= good3["created_at"], live)
 cat.stop()
 log = cat.logtext()
 stats = [l for l in log.splitlines() if l.startswith("acquire: events=")]
-check("rejections counted, none refused", stats and " refused=0 " in stats[0] and " rejected=0 " not in stats[0], stats)
+check("rejections counted, none refused", stats and " refused=0 " in stats[0] and " rejected=0 " not in stats[0]
+      and " closed=0 " not in stats[0], stats)
 sys.exit(summary())
