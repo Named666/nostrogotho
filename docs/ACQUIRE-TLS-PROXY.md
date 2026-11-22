@@ -1,13 +1,20 @@
-# Acquiring from wss:// relays through an nginx TLS proxy
+# Optional: acquiring from wss:// relays through an nginx TLS proxy
 
-Nostrogotho has no TLS code. Its acquisition client (`acquire = 1`) only
-speaks plain `ws://`. Public relays are almost all `wss://`, so for now an
-nginx **outbound** proxy on loopback handles TLS to the upstream. nginx
-verifies the upstream certificate and SNI. Nostrogotho connects to it with
-plain ws:// on 127.0.0.1. Use one nginx `server` (one local port) per upstream.
+The acquisition client (`acquire = 1`) dials `wss://` upstreams itself with
+the vendored BearSSL (certificate chain verified against
+`acquire_tls_ca_file`, default the system CA bundle, with SNI and a host-name
+check): list `wss://relay.example` in `acquire_relays` and no proxy is needed.
 
-This is a stopgap. The roadmap is to vendor a permissive pure-C TLS client
-(see "TLS roadmap" in docs/ARCHITECTURE-1.md, section 9).
+This page describes the optional alternative: an nginx **outbound** proxy on
+loopback that does the TLS to the upstream while nostrogotho connects to it
+with plain ws:// on 127.0.0.1. Use it when the built-in client cannot reach an
+upstream: BearSSL speaks TLS 1.0-1.2, so a TLS 1.3-only relay needs it, as
+does one that wants a client certificate or another TLS policy nginx offers.
+Use one nginx `server` (one local port) per upstream.
+
+(Client-facing TLS is a different matter: wss:// clients always reach the
+relay through a TLS-terminating reverse proxy; the relay has no server-side
+TLS.)
 
 ## nginx (1.19+; `/etc/nginx/conf.d/nostrogotho-acquire.conf`)
 
@@ -60,4 +67,4 @@ i.e. the loopback ws:// address, not the real upstream. Keep a stable port
 per upstream so the provenance and cursors stay meaningful. Changing the
 port means a new relay_source row, which starts with fresh cursors.
 
-`wss://` in `acquire_relays` is refused at startup with a pointer to this file.
+Both routes can be mixed in one `acquire_relays` list.

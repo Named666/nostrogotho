@@ -27,7 +27,7 @@ Rules:
 - Every allocation whose size is computed (counts, peer-controlled lengths)
   uses `ng_alloc.h` (`ng_malloc_array`, `ng_malloc_flex`, `ng_malloc_add`,
   `ng_size_add`/`ng_size_mul`, `ng_grow_cap`). Overflow fails like OOM.
-- Vendored code (`thirdparty/`: uSockets, SQLite, libsecp256k1) keeps its own
+- Vendored code (`thirdparty/`: uSockets, SQLite, libsecp256k1, BearSSL) keeps its own
   language level (`-std=gnu11`) and is compiled to separate objects with the
   default warnings. Its headers reach our code through `-isystem`, so its
   warnings are never reported as ours. Patches to vendored code are listed in
@@ -36,12 +36,21 @@ Rules:
   measured optimization, the contract is extended here first (one new
   adapter in `src/platform/`), not bypassed in place.
 
-## Roadmap: TLS
+## TLS
 
-The relay has no TLS. Inbound: put a TLS-terminating reverse proxy in front.
-Outbound (`acquire`): wss:// upstreams go through a loopback nginx proxy
-(docs/ACQUIRE-TLS-PROXY.md). TODO: vendor a permissive pure-C TLS client
-(e.g. BearSSL) later so acquire can dial wss:// natively on POSIX and Windows.
+- Inbound (clients): the relay never terminates TLS. A TLS-terminating
+  reverse proxy (nginx) in front of it is a hard requirement for wss://
+  clients; there is no server-side TLS code and none is planned.
+- Outbound (`acquire`): the acquirer dials wss:// upstreams itself through
+  the vendored BearSSL 0.6 (`thirdparty/bearssl`, MIT, pure C, no
+  allocation of its own), built by nob (`nob_linux.c` as a static archive;
+  `nob_win.c` builds the same archive for Windows). Certificates are verified
+  against a PEM CA bundle (`acquire_tls_ca_file`, default: the system bundle)
+  with SNI and a host-name check; `acquire_tls_insecure` exists for tests only.
+  One TLS connection costs 23,640 bytes (engine 3,720 + X.509 3,168 + one
+  16,709-byte BR_SSL_BUFSIZE_MONO buffer), allocated while it is open.
+  BearSSL speaks TLS 1.0-1.2; a TLS 1.3-only upstream can still be reached
+  through the optional loopback nginx proxy (docs/ACQUIRE-TLS-PROXY.md).
 
 ## Warnings
 

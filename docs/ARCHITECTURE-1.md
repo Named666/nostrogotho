@@ -638,14 +638,23 @@ no change to published-event ACK durability.
 catcher; events imported from relay A are queryable on its client-facing port;
 event IDs do not duplicate across three upstreams.
 
-**Implementation note (Chord-DSHT branch, 2026-11-21): TLS roadmap.** The
-acquisition client speaks ws:// only. Decision (user): reach wss:// upstreams
-through a loopback nginx TLS proxy for now (docs/ACQUIRE-TLS-PROXY.md).
-- [ ] TODO: vendor TLS ourselves later. Use a permissive, pure-C, dependency-free
-      client library (BearSSL, MIT, is the leading candidate). Bundle it like
-      libsecp256k1, wire it into the uSockets client path for wss://, verify
-      certificates against a CA bundle with SNI, and keep the Windows build. Then
-      accept wss:// in `acquire_relays` directly.
+**Implementation note (Chord-DSHT branch, 2026-11-21): TLS.** The
+acquisition client dials wss:// directly (Round D).
+- [x] BearSSL 0.6 vendored (MIT, sha256-pinned in thirdparty/VENDOR.md), built
+      by nob on Linux (static archive) and by `nob_win.c` for Windows.
+- [x] `src/acquire_tls.c`: trust anchors parsed once from a PEM CA bundle
+      (`acquire_tls_ca_file`, default the system bundle), SNI + host-name
+      check, `acquire_tls_insecure` for tests only; a wss:// IP literal is
+      refused (BearSSL checks DNS names only). The engine is pumped from the
+      uSockets callbacks without blocking (`tls_pump` in acquire.c: records
+      straight to the socket, plaintext into the existing handshake/frame
+      code; on_writable resumes a blocked record).
+- [x] Memory: one BR_SSL_BUFSIZE_MONO buffer per connection, 23,640 bytes per
+      open wss:// connection in total, nothing while closed.
+- [x] The loopback nginx proxy (docs/ACQUIRE-TLS-PROXY.md) stays as an
+      optional route (TLS 1.3-only upstreams, client certificates).
+- Client-facing TLS still terminates at a reverse proxy (hard requirement);
+  the relay has no server-side TLS.
 
 ### Phase C — Discovery/index integration
 
@@ -657,6 +666,41 @@ through a loopback nginx TLS proxy for now (docs/ACQUIRE-TLS-PROXY.md).
 
 **Exit:** author relay lookup, follows, replies and latest feeds all work
 without separate indexer processes, and all projections are rebuildable.
+
+**Implementation note (Chord-DSHT, Round D): how clients read the
+projections.** Clients keep speaking plain NIP-01/NIP-45; there is no custom
+verb. What real clients send, and what answers it:
+
+| Need | What clients send | Served by |
+|---|---|---|
+| author relay lookup | `{"kinds":[10002],"authors":[pk]}` | author index (latest replaceable event, O(1)) |
+| follows of pk | `{"kinds":[3],"authors":[pk]}` | author index (O(1)) |
+| followers of pk (list) | `{"kinds":[3],"#p":[pk],"limit":n}` | tag index (memidx postings newest first, O(limit) re-reads) |
+| follower count | NIP-45 `COUNT {"kinds":[3],"#p":[pk]}` (+ HLL) | **follow_edge** covering index range, no per-request allocation |
+| replies / thread | `{"kinds":[1],"#e":[id]}` (+ `#E` NIP-22) | tag index, O(limit) |
+| reactions / reposts | `{"kinds":[7],"#e":[id]}`, `{"kinds":[6,16],"#e":[id]}` and their COUNTs | tag index |
+
+Trade-offs: a REQ only needs `limit` newest rows, which the tag index already
+streams in O(limit), so answering REQs from projection tables would add a
+second code path without a gain (and would need a sort by created_at). COUNT
+is different: the generic path re-reads every matching event, O(followers);
+follow_edge answers the follower count from one index range (measured 1.9 ms
+vs 40 ms for 20k followers, COUNT + HLL). It is used only when the answer is
+provably the NIP-01 one: the filter is exactly kinds [3] + one #p value, the
+follow cap cannot truncate a stored list (max_event_tags <= 20000), and no
+queued projection change touches follow_edge (else the generic path answers,
+so read-your-writes holds). event_ref is not used for #e queries: it keeps
+the NIP-10/NIP-25 target (last e tag) while NIP-01 `#e` matches any e tag, so
+it would change answers; reaction/reply COUNTs keep the generic path. Open:
+a count-only memidx shortcut (no re-read) would make those O(postings) too,
+at the cost of trusting 64-bit tag-key hashes.
+
+**Implementation note: hinted upstreams (Round D).** With
+`acquire_hinted_relays = N` the acquirer adds up to N wss:// upstreams within
+`acquire_max_connections`: the relays most authors of interest name as write
+relays in NIP-65 (targeted REQs only, only for those authors), retired when
+no author names them any more or after 3 failed connects; local names and
+private / loopback addresses are refused (SSRF guard). Off by default.
 
 ### Phase D — Fast feeds and cache lifecycle
 
