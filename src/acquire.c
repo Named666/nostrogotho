@@ -31,6 +31,8 @@
 #define HS_MAX         8192         /* upstream handshake response bytes */
 #define SUB_LIVE       "ngl"
 #define SUB_BACK       "ngb"
+#define SUB_TGT        "ngt"        /* + chunk index: targeted (author interest) REQs */
+#define T_MAX_SUBS     16
 
 enum { S_IDLE = 0, S_CONNECTING, S_HANDSHAKE, S_OPEN };
 enum { BF_NONE = 0, BF_ACTIVE = 1, BF_DONE = 2 };
@@ -73,11 +75,24 @@ typedef struct {
     bool bf_pending;                             /* a finished page waits for its OKs before persisting */
     long long resub_at_ms; int resub_backoff_ms; /* after an upstream CLOSED */
     int bf_pending_state;
+    /* targeted subscriptions (Phase C): the authors of interest for this relay */
+    char *t_list; int t_count;                   /* applied list: "hex","hex",... */
+    uint8_t t_fp[32];
+    int t_nsubs; unsigned t_open, t_eose;        /* chunk bitmasks */
+    long long t_req_wall, t_persist_ms;
+    storage_cursor_t tcur; bool have_t;
+    /* handed over by the writer (int_run), under int_mu */
+    char *t_new; int t_new_count; bool t_new_ready;
     /* any thread */
     ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
 } sess_t;
 
 static ng_acquire_t A;
+static bool targeted_on;                         /* acquire_interest set and the filter names no authors */
+static int t_max_subs;                           /* REQs per relay left for targeted chunks */
+static pthread_mutex_t int_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool int_pending, int_closed;
+static long long next_interest_ms;
 static sess_t sess[NG_ACQ_MAX_RELAYS];
 static int n_sess;
 static char filter_body[480];                    /* acquire_filter without its outer braces */
@@ -93,7 +108,7 @@ static ng_atomic_bool stopping;
 static bool stopped_sockets;
 
 static ng_atomic_ullong st_events, st_accepted, st_dup, st_rejected, st_refused, st_connects, st_disconnects, st_eose,
-                        st_paused, st_closed;
+                        st_paused, st_closed, st_t_reqs, st_t_dropped;
 
 void acquire_stats(acquire_stats_t *o) {
     o->events = ng_atomic_load(&st_events); o->accepted = ng_atomic_load(&st_accepted);
@@ -101,6 +116,7 @@ void acquire_stats(acquire_stats_t *o) {
     o->refused = ng_atomic_load(&st_refused); o->connects = ng_atomic_load(&st_connects);
     o->disconnects = ng_atomic_load(&st_disconnects); o->eose = ng_atomic_load(&st_eose);
     o->paused = ng_atomic_load(&st_paused); o->closed = ng_atomic_load(&st_closed);
+    o->targeted_reqs = ng_atomic_load(&st_t_reqs); o->targeted_dropped = ng_atomic_load(&st_t_dropped);
 }
 
 static long long mono_ms(void) {
@@ -281,7 +297,100 @@ static long long start_live(sess_t *s) {
     return since;
 }
 
+/* ---------------------------------------------------- targeted REQs ---- */
+/* Writer thread: recompute every session's author list from the
+ * projections and hand the lists over. */
+static void int_run(struct storage_context *st, void *arg, bool in_tx) {
+    (void) arg; (void) in_tx;
+    char *lists[NG_ACQ_MAX_RELAYS] = { 0 };
+    int counts[NG_ACQ_MAX_RELAYS] = { 0 };
+    int64_t ids[NG_ACQ_MAX_RELAYS];
+    for (int i = 0; i < n_sess; i++) ids[i] = sess[i].relay_id;
+    bool ok = st->interest && st->interest(A.interest, A.interest_max, ids, n_sess, lists, counts) == NG_OK;
+    pthread_mutex_lock(&int_mu);
+    for (int i = 0; i < n_sess; i++) {
+        if (!ok || int_closed) { free(lists[i]); continue; }
+        free(sess[i].t_new);
+        sess[i].t_new = lists[i]; sess[i].t_new_count = counts[i]; sess[i].t_new_ready = true;
+    }
+    int_pending = false;
+    pthread_mutex_unlock(&int_mu);
+}
+
+static int targeted_idx(jstr_t sub) {            /* "ngtK" -> K, else -1 */
+    if (sub.len < 6 || sub.len > 7 || memcmp(sub.buf, "\"" SUB_TGT, 4) != 0 || sub.buf[sub.len - 1] != '"') return -1;
+    int k = 0;
+    for (size_t i = 4; i < sub.len - 1; i++) {
+        if (sub.buf[i] < '0' || sub.buf[i] > '9') return -1;
+        k = k * 10 + (sub.buf[i] - '0');
+    }
+    return k < T_MAX_SUBS ? k : -1;
+}
+
+/* Chunk k of t_list: authors [k*per, (k+1)*per). Each entry is 66 bytes
+ * plus a comma. */
+static void send_targeted(sess_t *s, int k, long long since) {
+    size_t per = (size_t) A.authors_per_req, ent = 67;
+    size_t from = (size_t) k * per;
+    if (from >= (size_t) s->t_count) return;
+    size_t cnt = (size_t) s->t_count - from < per ? (size_t) s->t_count - from : per;
+    size_t alen = cnt * ent - 1;
+    size_t cap = strlen(filter_body) + alen + 128;
+    char *b = (char *) malloc(cap);
+    if (!b) return;
+    int n = snprintf(b, cap, "[\"REQ\",\"" SUB_TGT "%d\",{%s%s\"authors\":[", k, filter_body, filter_body[0] ? "," : "");
+    if (n < 0 || (size_t) n + alen + 64 > cap) { free(b); return; }
+    memcpy(b + n, s->t_list + from * ent, alen); n += (int) alen;
+    n += snprintf(b + n, cap - (size_t) n, "],\"since\":%lld,\"limit\":%d}]", since, A.backfill_limit);
+    ws_send(s, WS_OP_TEXT, b, (size_t) n);
+    free(b);
+    s->t_open |= 1u << k; s->t_eose &= ~(1u << k);
+    ng_atomic_fetch_add(&st_t_reqs, 1);
+}
+
+static long long targeted_since(const sess_t *s) {
+    long long since = s->have_t && !memcmp(s->tcur.fingerprint, s->t_fp, 32)
+                    ? s->tcur.since - A.cursor_overlap_secs : wall_s() - A.targeted_lookback_secs;
+    return since < 0 ? 0 : since;
+}
+
+static void start_targeted(sess_t *s) {
+    s->t_open = s->t_eose = 0; s->t_nsubs = 0;
+    if (!s->t_list || !s->t_count || t_max_subs <= 0) return;
+    int need = (s->t_count + A.authors_per_req - 1) / A.authors_per_req;
+    s->t_nsubs = need < t_max_subs ? need : t_max_subs;
+    if (need > s->t_nsubs) {
+        int dropped = s->t_count - s->t_nsubs * A.authors_per_req;
+        ng_atomic_fetch_add(&st_t_dropped, (unsigned long long) dropped);
+        fprintf(stderr, "acquire: %s: %d authors of interest over the REQ budget (%d x %d)\n", s->url, dropped,
+                s->t_nsubs, A.authors_per_req);
+    }
+    long long since = targeted_since(s);
+    s->t_req_wall = wall_s();
+    for (int k = 0; k < s->t_nsubs; k++) send_targeted(s, k, since);
+}
+
+/* A new list from the writer: re-subscribe only when it changed. */
+static void take_targeted(sess_t *s) {
+    char *nl = NULL; int nc = 0;
+    pthread_mutex_lock(&int_mu);
+    if (s->t_new_ready) { nl = s->t_new; nc = s->t_new_count; s->t_new = NULL; s->t_new_ready = false; }
+    else { pthread_mutex_unlock(&int_mu); return; }
+    pthread_mutex_unlock(&int_mu);
+    uint8_t fp[32];
+    sha256((const uint8_t *) (nl ? nl : ""), nl ? strlen(nl) : 0, fp);
+    if (!memcmp(fp, s->t_fp, 32) && (s->t_list != NULL) == (nl != NULL)) { free(nl); return; }
+    for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) {
+        char sub[8]; snprintf(sub, sizeof sub, SUB_TGT "%d", k); send_close(s, sub);
+    }
+    free(s->t_list);
+    s->t_list = nl; s->t_count = nc; memcpy(s->t_fp, fp, 32);
+    start_targeted(s);
+}
+
 static void start_streams(sess_t *s) {
+    if (s->t_list) start_targeted(s);
+    if (!A.firehose) return;                     /* targeted only */
     long long since = start_live(s);
     if (!s->have_live && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 && s->bf.reconcile_state == BF_NONE) {
         /* first contact: the history before the live window */
@@ -296,7 +405,8 @@ static void start_streams(sess_t *s) {
 /* --------------------------------------------------------- messages ---- */
 static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t olen) {
     bool live = jl_tok_eq(sub, SUB_LIVE), back = jl_tok_eq(sub, SUB_BACK);
-    if (!live && !back) return;
+    int tk = live || back ? -1 : targeted_idx(sub);
+    if (!live && !back && (tk < 0 || !(s->t_open & (1u << tk)))) return;
     double ca = 0;
     if (!jl_get_num(jl_str_n(obj, olen), "$.created_at", &ca)) ca = 0;
     long long c = (long long) ca;
@@ -315,7 +425,7 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
     if (live) {
         if (c > s->live_sent_max && c <= wall_s() + 900) s->live_sent_max = c;
         if (!s->live_eose) { s->live_hist_n++; if (!s->live_hist_min || c < s->live_hist_min) s->live_hist_min = c; }
-    } else {
+    } else if (back) {
         s->bf_page_n++;
         if (!s->bf_page_min || c < s->bf_page_min) s->bf_page_min = c;
     }
@@ -330,6 +440,8 @@ static void on_upstream_event(sess_t *s, jstr_t sub, const char *obj, size_t ole
 static void on_eose(sess_t *s, jstr_t sub) {
     ng_atomic_fetch_add(&st_eose, 1);
     s->resub_backoff_ms = 0;
+    int tk = targeted_idx(sub);
+    if (tk >= 0) { s->t_eose |= 1u << tk; return; }
     if (jl_tok_eq(sub, SUB_LIVE)) {
         s->live_eose = true;
         if (s->live_hist_n >= A.backfill_limit && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2) {
@@ -367,6 +479,8 @@ static void on_closed(sess_t *s, jstr_t sub, jstr_t why) {
     fprintf(stderr, "acquire: %s closed %.*s: %s\n", s->url, (int) sub.len, sub.buf, reason);
     if (jl_tok_eq(sub, SUB_LIVE)) s->live_open = false;
     if (jl_tok_eq(sub, SUB_BACK)) s->bf_open = false;
+    int tk = targeted_idx(sub);
+    if (tk >= 0) s->t_open &= ~(1u << tk);
     ng_atomic_fetch_add(&st_closed, 1);
     /* resubscribe after a backoff (rate limits, restarts, auth-required) */
     s->resub_backoff_ms = s->resub_backoff_ms ? s->resub_backoff_ms * 2 : A.reconnect_min_ms;
@@ -510,6 +624,7 @@ static void sess_reset(sess_t *s) {
     s->rlen = s->mlen = s->olen = 0; s->in_msg = false;
     s->paused = s->paused_rate = false;
     s->live_open = s->bf_open = s->bf_pending = false;
+    s->t_open = s->t_eose = 0; s->t_nsubs = 0;
 }
 
 static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *ip, int ipl) {
@@ -601,13 +716,31 @@ static void tick_sess(sess_t *s, long long now) {
         /* something was not stored: replay both streams from the durable cursors */
         if (s->live_open) send_close(s, SUB_LIVE);
         if (s->bf_open) send_close(s, SUB_BACK);
+        for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) {
+            char sub[8]; snprintf(sub, sizeof sub, SUB_TGT "%d", k); send_close(s, sub);
+        }
         s->bf_pending = false;
         start_streams(s);
         return;
     }
+    if (targeted_on) take_targeted(s);
     if (now >= s->resub_at_ms) {
-        if (!s->live_open) start_live(s);
+        if (!s->live_open && A.firehose) start_live(s);
         start_backfill_page(s);                  /* no-op unless a window waits */
+        for (int k = 0; k < s->t_nsubs; k++)
+            if (!(s->t_open & (1u << k))) send_targeted(s, k, targeted_since(s));
+    }
+    /* targeted: every chunk past its EOSE, nothing outstanding or refused
+     * (own timer: a list change must not use up the live stream's turn) */
+    unsigned all = s->t_nsubs ? (s->t_nsubs >= 32 ? ~0u : (1u << s->t_nsubs) - 1) : 0;
+    if (infl == 0 && all && (s->t_eose & all) == all && (s->t_open & all) == all &&
+        now - s->t_persist_ms >= PERSIST_MS && wall_s() > s->tcur.since) {
+        s->t_persist_ms = now;
+        memcpy(s->tcur.fingerprint, s->t_fp, 32);
+        s->tcur.since = wall_s();
+        s->tcur.last_eose_at = s->tcur.last_success_at = wall_s();
+        s->have_t = true;
+        persist_cursor(s, "targeted", &s->tcur);
     }
     if (infl != 0 || now - s->last_persist_ms < PERSIST_MS) return;
     s->last_persist_ms = now;
@@ -651,6 +784,16 @@ static void on_tick(struct us_timer_t *t) {
         return;
     }
     long long now = mono_ms();
+    if (targeted_on && now >= next_interest_ms) {
+        next_interest_ms = now + (long long) A.interest_refresh_secs * 1000;
+        pthread_mutex_lock(&int_mu);
+        bool post = !int_pending;
+        if (post) int_pending = true;
+        pthread_mutex_unlock(&int_mu);
+        if (post && !ngb_writer_meta(int_run, NULL)) {
+            pthread_mutex_lock(&int_mu); int_pending = false; pthread_mutex_unlock(&int_mu);
+        }
+    }
     for (int i = 0; i < n_sess; i++) tick_sess(&sess[i], now);
 }
 
@@ -761,10 +904,24 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
         else memset(&s->live, 0, sizeof(s->live));
         if (st->cursor_get(s->relay_id, "backfill", &s->bf) != NG_OK || memcmp(s->bf.fingerprint, filter_fp, 32) != 0)
             memset(&s->bf, 0, sizeof(s->bf));
+        s->have_t = st->cursor_get(s->relay_id, "targeted", &s->tcur) == NG_OK;
+        if (!s->have_t) memset(&s->tcur, 0, sizeof(s->tcur));
         n_sess++;
     }
     if (!st->commit_batch()) return false;
-    fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}\n", n_sess, filter_body);
+    /* targeted REQs: what the sub budget leaves after live (1) and backfill (1) */
+    if (!A.firehose) A.backfill_jobs = 0;
+    t_max_subs = A.max_subs_per_relay - (A.firehose ? 1 + (A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 ? 1 : 0) : 0);
+    if (t_max_subs > T_MAX_SUBS) t_max_subs = T_MAX_SUBS;
+    targeted_on = A.interest[0] != '\0';
+    if (targeted_on && strstr(filter_body, "\"authors\"")) {
+        fprintf(stderr, "acquire: acquire_filter names authors: targeted subscriptions off\n");
+        targeted_on = false;
+    }
+    if (targeted_on && t_max_subs <= 0)
+        fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
+    fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s\n", n_sess, filter_body,
+            targeted_on ? ", targeted by author interest" : "");
     return true;
 }
 
@@ -798,12 +955,17 @@ void acquire_stop(void) {
     started = false;
     us_socket_context_free(0, ctx); ctx = NULL;
     us_loop_free(loop); loop = NULL;
+    pthread_mutex_lock(&int_mu);
+    int_closed = true;                           /* an int_run still queued frees its own lists */
     for (int i = 0; i < n_sess; i++) {
         free(sess[i].rbuf); free(sess[i].msg); free(sess[i].obuf);
         sess[i].rbuf = sess[i].msg = NULL; sess[i].obuf = NULL;
+        free(sess[i].t_list); free(sess[i].t_new); sess[i].t_list = sess[i].t_new = NULL;
     }
+    pthread_mutex_unlock(&int_mu);
     acquire_stats_t a; acquire_stats(&a);
     fprintf(stderr, "acquire: events=%llu accepted=%llu duplicate=%llu rejected=%llu refused=%llu "
-            "connects=%llu disconnects=%llu eose=%llu closed=%llu read_paused=%llu\n", a.events, a.accepted,
-            a.duplicate, a.rejected, a.refused, a.connects, a.disconnects, a.eose, a.closed, a.paused);
+            "connects=%llu disconnects=%llu eose=%llu closed=%llu read_paused=%llu targeted_reqs=%llu "
+            "targeted_dropped=%llu\n", a.events, a.accepted, a.duplicate, a.rejected, a.refused, a.connects,
+            a.disconnects, a.eose, a.closed, a.paused, a.targeted_reqs, a.targeted_dropped);
 }

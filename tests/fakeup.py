@@ -1,0 +1,83 @@
+"""A tiny in-process upstream relay for acquisition tests: answers REQ from
+a fixed event list by authors / kinds / since / until / limit, then EOSE;
+records every client message. Unmasked server frames, thread per socket."""
+import base64, hashlib, json, socket, struct, threading
+
+GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+def sframe(data, op=1):
+    n = len(data)
+    if n < 126: h = bytes([0x80 | op, n])
+    elif n < 65536: h = bytes([0x80 | op, 126]) + struct.pack(">H", n)
+    else: h = bytes([0x80 | op, 127]) + struct.pack(">Q", n)
+    return h + data
+
+def read_frames(conn, buf):
+    while True:
+        b = buf[0]
+        if len(b) >= 2:
+            n = b[1] & 127; o = 2; ok = True
+            if n == 126: ok = len(b) >= 4; n = struct.unpack(">H", b[2:4])[0] if ok else 0; o = 4
+            elif n == 127: ok = len(b) >= 10; n = struct.unpack(">Q", b[2:10])[0] if ok else 0; o = 10
+            if ok and len(b) >= o + 4 + n:
+                m = b[o:o + 4]; p = bytes(c ^ m[i & 3] for i, c in enumerate(b[o + 4:o + 4 + n]))
+                buf[0] = b[o + 4 + n:]
+                yield b[0] & 15, p
+                continue
+        d = conn.recv(65536)
+        if not d: return
+        buf[0] += d
+
+def match(f, e):
+    if "authors" in f and e["pubkey"] not in f["authors"]: return False
+    if "kinds" in f and e["kind"] not in f["kinds"]: return False
+    if "since" in f and e["created_at"] < f["since"]: return False
+    if "until" in f and e["created_at"] > f["until"]: return False
+    return True
+
+class Upstream:
+    def __init__(self, events=()):
+        self.events = list(events); self.msgs = []; self.conns = 0
+        self.ls = socket.socket(); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.ls.bind(("127.0.0.1", 0)); self.port = self.ls.getsockname()[1]; self.ls.listen(16)
+        self.url = f"ws://127.0.0.1:{self.port}"
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def reqs(self): return [m for m in list(self.msgs) if m and m[0] == "REQ"]
+
+    def _accept(self):
+        while True:
+            try: c, _ = self.ls.accept()
+            except OSError: return
+            self.conns += 1
+            threading.Thread(target=self._serve, args=(c,), daemon=True).start()
+
+    def _serve(self, c):
+        try:
+            h = b""
+            while b"\r\n\r\n" not in h: h += c.recv(4096)
+            key = [l.split(b":", 1)[1].strip() for l in h.split(b"\r\n") if l.lower().startswith(b"sec-websocket-key:")][0]
+            acc = base64.b64encode(hashlib.sha1(key + GUID.encode()).digest())
+            c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                      b"Sec-WebSocket-Accept: " + acc + b"\r\n\r\n")
+            buf = [h.split(b"\r\n\r\n", 1)[1]]
+            for op, p in read_frames(c, buf):
+                if op == 8: return
+                if op == 9: c.sendall(sframe(p, 10)); continue
+                if op != 1: continue
+                m = json.loads(p); self.msgs.append(m)
+                if m[0] != "REQ": continue
+                out = []
+                for f in m[2:]:
+                    hits = sorted((e for e in self.events if match(f, e)), key=lambda e: -e["created_at"])
+                    out += hits[:f.get("limit", len(hits))]
+                for e in out: c.sendall(sframe(json.dumps(["EVENT", m[1], e]).encode()))
+                c.sendall(sframe(json.dumps(["EOSE", m[1]]).encode()))
+        except OSError:
+            pass
+        finally:
+            c.close()
+
+    def stop(self):
+        try: self.ls.close()
+        except OSError: pass

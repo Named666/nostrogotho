@@ -38,7 +38,7 @@ void acquire_stop(void);
 
 typedef struct {
     unsigned long long events, accepted, duplicate, rejected, refused;
-    unsigned long long connects, disconnects, eose, closed, paused;
+    unsigned long long connects, disconnects, eose, closed, paused, targeted_reqs, targeted_dropped;
 } acquire_stats_t;
 void acquire_stats(acquire_stats_t *out);
 

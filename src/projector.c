@@ -88,6 +88,6 @@ void projector_stop(void) {
     pthread_join(th, NULL);
     started = false;
     projector_stats_t s; projector_stats(&s);
-    fprintf(stderr, "projector: steps=%llu applied=%llu errors=%llu checkpoint=%lld\n",
+    fprintf(stderr, "projector: steps=%llu applied=%llu errors=%llu last_seq=%lld\n",
             s.steps, s.applied, s.errors, (long long) s.applied_seq);
 }

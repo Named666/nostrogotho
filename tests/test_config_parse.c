@@ -160,6 +160,13 @@ static void test_acquire(void) {
         CHECK(ng_config_set(&c, "acquire_relays", "ws://x") == NG_OK && !strcmp(c.acquire.relays, "ws://x"));  /* replaces */
         CHECK(ng_config_set(&c, "acquire", "0") == NG_OK);
     }
+    /* acquire_interest: repeatable 64-hex pubkeys, checked by ng_acquire_check */
+    CHECK(ng_config_set(&c, "acquire_interest", "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef") == NG_OK);
+    CHECK(ng_acquire_check(&c.acquire, NULL) == NG_OK);
+    CHECK(ng_config_set(&c, "acquire_interest", "XYZ") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_firehose", "2") == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "acquire_authors_per_req", "0") == NG_E_RANGE);
+    CHECK(ng_config_set(&c, "projections", "1") == NG_OK && c.projections == 1);
 }
 
 int main(void) {

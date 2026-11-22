@@ -81,6 +81,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.interest_refresh_secs = 60;
     cfg->acquire.authors_per_req = 200;
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
+    cfg->acquire.firehose = 1;
 }
 
 /* Bounds of the i-th comma-separated entry of list, trimmed; false if none. */
@@ -245,6 +246,7 @@ static const cfg_key_t keys[] = {
     { "acquire_interest_refresh_secs", K_INT, 1, 86400,                 F(acquire.interest_refresh_secs) },
     { "acquire_authors_per_req", K_INT, 1, 1000,                         F(acquire.authors_per_req) },
     { "acquire_targeted_lookback_secs", K_INT, 0, 365 * 86400,          F(acquire.targeted_lookback_secs) },
+    { "acquire_firehose",   K_INT,     0, 1,                             F(acquire.firehose) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
 };
 #undef F
