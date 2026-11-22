@@ -638,6 +638,15 @@ no change to published-event ACK durability.
 catcher; events imported from relay A are queryable on its client-facing port;
 event IDs do not duplicate across three upstreams.
 
+**Implementation note (Chord-DSHT branch, 2026-11-21): TLS roadmap.** The
+acquisition client speaks ws:// only. Decision (user): reach wss:// upstreams
+through a loopback nginx TLS proxy for now (docs/ACQUIRE-TLS-PROXY.md).
+- [ ] TODO: vendor TLS ourselves later. Use a permissive, pure-C, dependency-free
+      client library (BearSSL, MIT, is the leading candidate). Bundle it like
+      libsecp256k1, wire it into the uSockets client path for wss://, verify
+      certificates against a CA bundle with SNI, and keep the Windows build. Then
+      accept wss:// in `acquire_relays` directly.
+
 ### Phase C — Discovery/index integration
 
 - [ ] Index latest kind-10002 (NIP-65) read/write relays, kind-3 follow lists,

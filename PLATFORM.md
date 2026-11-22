@@ -36,6 +36,13 @@ Rules:
   measured optimization, the contract is extended here first (one new
   adapter in `src/platform/`), not bypassed in place.
 
+## Roadmap: TLS
+
+The relay has no TLS. Inbound: put a TLS-terminating reverse proxy in front.
+Outbound (`acquire`): wss:// upstreams go through a loopback nginx proxy
+(docs/ACQUIRE-TLS-PROXY.md). TODO: vendor a permissive pure-C TLS client
+(e.g. BearSSL) later so acquire can dial wss:// natively on POSIX and Windows.
+
 ## Warnings
 
 First-party code builds with:
