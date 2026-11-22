@@ -56,12 +56,22 @@ for k in keys: QUERIES += [{"#p": [k.pk], "limit": 500}, {"#p": [k.pk], "kinds":
 for t in topics: QUERIES += [{"#t": [t], "limit": 500}, {"#t": [t, topics[0]], "kinds": [1], "limit": 20}]
 QUERIES += [{"#e": targets[:4], "#t": [topics[1]], "limit": 500}, {"#p": [keys[0].pk], "authors": [keys[1].pk], "limit": 500}]
 
+SLOW = []                                   # replies slower than 10 s (box stalls), for the log
+
 def answers(rel):
+    """Every query's ids and COUNT. Waits up to 120 s per reply: a box stall
+    longer than a short client timeout used to turn a late reply into a
+    "different answer". A reply that never comes still fails (None)."""
     w = WS(rel.port); out = []
+    def ask(sub, f, verb):
+        t0 = time.monotonic()
+        evs, end = w.req(sub, f, verb=verb, timeout=120)
+        if time.monotonic() - t0 > 10: SLOW.append((sub, round(time.monotonic() - t0, 1)))
+        return evs, end
     for i, f in enumerate(QUERIES):
-        evs, end = w.req("q%d" % i, f, timeout=20); w.send(["CLOSE", "q%d" % i])
-        out.append([e["id"] for e in evs])
-        _, c = w.req("c%d" % i, {k: v for k, v in f.items() if k != "limit"}, verb="COUNT", timeout=20)
+        evs, end = ask("q%d" % i, f, "REQ"); w.send(["CLOSE", "q%d" % i])
+        out.append([e["id"] for e in evs] if end and end[0] == "EOSE" else None)
+        _, c = ask("c%d" % i, {k: v for k, v in f.items() if k != "limit"}, "COUNT")
         out.append(c[2]["count"] if c and c[0] == "COUNT" else None)
     w.close()
     return out
@@ -74,6 +84,7 @@ def restart(rel, conf=None):
 restart(r)                                  # snapshot (~1 s old) + replay after a SIGKILL
 a = answers(r)
 check("after SIGKILL: loaded the snapshot and replayed", "memidx: snapshot" in r.logtext(), r.logtext()[-400:])
+check("every query answered", None not in a)
 check("queries return rows", sum(len(x) for x in a if isinstance(x, list)) > 500)
 r.stop()                                    # clean shutdown writes a covering snapshot
 restart(r); b = answers(r); r.stop()
@@ -95,4 +106,5 @@ s = Relay("tag_index = sqlite\n", db=copy); e = answers(s); s.stop()
 diff = [QUERIES[i // 2] for i in range(len(a)) if a[i] != e[i]]
 check("tag_index = sqlite on the same database == memory", a == e, diff[:2])
 check("no SQL errors logged", "SQL error" not in r.logtext() + s.logtext())
+if SLOW: print("note: slow replies (box stalls):", SLOW[:5])
 sys.exit(summary())
