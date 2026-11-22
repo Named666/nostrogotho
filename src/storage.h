@@ -69,6 +69,19 @@ typedef void (*send_records_callback_t)(const char *json_event, const event_t *e
  * Storage Context Structure
  * ============================================================================ */
 
+/* Resume state of one upstream stream (fetch_cursor row). since is the
+ * newest created_at fully received up to an EOSE; fingerprint identifies
+ * the filter the stream was built from (a different filter restarts it);
+ * error is "" when the last attempt succeeded. */
+typedef struct {
+    uint8_t fingerprint[32];
+    int64_t since;
+    int64_t last_eose_at;
+    int64_t last_success_at;
+    int reconcile_state;
+    char error[128];
+} storage_cursor_t;
+
 /* storage_context_t - Abstract storage backend interface
  * 
  * Function pointers to storage operations. Allows switching between
@@ -292,6 +305,21 @@ typedef struct {
     /* Checkpointer thread: PASSIVE WAL checkpoint on this thread's own
      * connection (never blocks the writer). false on error. */
     bool (*checkpoint)(void);
+
+    /* Acquisition metadata (docs/ARCHITECTURE-1.md 4.2), written by the
+     * single writer thread only, inside its batch like event inserts.
+     * relay_source_ensure: the local id of an upstream URL (created on
+     * first use). source_observe: record that relay_id supplied event_id
+     * (64 hex) at `now`; repeating it only widens first/last_seen, so a
+     * duplicate from another relay adds provenance, never a second event.
+     * cursor_get / cursor_put: per (relay, stream) resume state;
+     * cursor_get is NG_E_UNKNOWN for a stream never stored.
+     * relay_status: a connect (connected) or a failure with its error. */
+    ng_status_t (*relay_source_ensure)(const char *url, int64_t now, int64_t *relay_id);
+    ng_status_t (*source_observe)(const char *event_id, int64_t relay_id, int64_t now);
+    ng_status_t (*cursor_get)(int64_t relay_id, const char *stream_id, storage_cursor_t *out);
+    ng_status_t (*cursor_put)(int64_t relay_id, const char *stream_id, const storage_cursor_t *c);
+    ng_status_t (*relay_status)(int64_t relay_id, int64_t now, bool connected, const char *error);
 } storage_context_t;
 
 /* ============================================================================
@@ -335,6 +363,12 @@ bool storage_set_tag_index(const char *letters, int max_per_event);
 bool storage_set_tag_index_mode(bool memory, size_t memory_mb, int snapshot_secs);
 
 void storage_context_init_sqlite3(storage_context_t *ctx);
+
+/* Canonical form of an upstream relay URL (relay_source.canonical_url):
+ * ws:// or wss:// (any case), lowercase host, default port (80 / 443) and
+ * a lone trailing "/" dropped, path kept as is. false when it is not a
+ * ws(s) URL with a host or does not fit in cap. */
+bool storage_relay_url_canon(const char *in, char *out, size_t cap);
 
 /* ============================================================================
  * Utility Functions

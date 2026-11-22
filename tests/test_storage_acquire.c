@@ -1,0 +1,170 @@
+/* test_storage_acquire - acquisition metadata (storage_acquire.c,
+ * docs/ARCHITECTURE-1.md 4.2): the migration creates the tables once and is
+ * idempotent; an old database gains them with its events intact; a newer
+ * schema is refused; one event seen from three relays (twice each) is one
+ * event row and three provenance rows; cursors round-trip; committed
+ * metadata survives a crash (child _exit mid-batch) and uncommitted does not. */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <sys/wait.h>
+#include <sqlite3.h>
+#include "storage.h"
+#include "storage_internal.h"
+
+static int failures, checks;
+#define CHECK(c) do { checks++; if (!(c)) { failures++; printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); } } while (0)
+
+static char dsn[96], path[64];
+static storage_context_t s;
+
+static long long q1(const char *sql) {
+    sqlite3 *db = NULL; sqlite3_stmt *st = NULL; long long v = -1;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+        v = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st); sqlite3_close(db);
+    return v;
+}
+static void exec_rw(const char *sql) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open(path, &db) == SQLITE_OK) sqlite3_exec(db, sql, NULL, NULL, NULL);
+    sqlite3_close(db);
+}
+static bool open_db(void) { memset(&s, 0, sizeof(s)); storage_context_init_sqlite3(&s); return s.init(dsn); }
+
+static void mk_event(event_t *e, int i) {
+    memset(e, 0, sizeof(*e));
+    snprintf(e->id, sizeof(e->id), "%064x", 0xabc000 + i);
+    snprintf(e->pubkey, sizeof(e->pubkey), "%064x", 7);
+    memset(e->sig, 'b', MAX_SIG_SIZE); e->sig[MAX_SIG_SIZE] = '\0';
+    e->created_at = 1700000000 + i; e->kind = 1;
+    e->tags_json = (char *) "[]"; e->tags_json_len = 2;
+    e->content = (char *) "hi"; e->content_len = 2;
+}
+
+static void test_canon(void) {
+    char o[128];
+    CHECK(storage_relay_url_canon(" WSS://Relay.Example.COM:443/ ", o, sizeof o) && !strcmp(o, "wss://relay.example.com"));
+    CHECK(storage_relay_url_canon("ws://h:80", o, sizeof o) && !strcmp(o, "ws://h"));
+    CHECK(storage_relay_url_canon("ws://h:7000/Path", o, sizeof o) && !strcmp(o, "ws://h:7000/Path"));
+    CHECK(storage_relay_url_canon("wss://h:80", o, sizeof o) && !strcmp(o, "wss://h:80"));
+    CHECK(!storage_relay_url_canon("https://h", o, sizeof o));
+    CHECK(!storage_relay_url_canon("ws://", o, sizeof o));
+    CHECK(!storage_relay_url_canon("ws:///x", o, sizeof o));
+    CHECK(!storage_relay_url_canon("ws://a b", o, sizeof o));
+    CHECK(!storage_relay_url_canon("ws://abcdef", o, 8));
+}
+
+int main(void) {
+    snprintf(path, sizeof path, "/tmp/ng_acq_%d.sqlite", (int) getpid());
+    snprintf(dsn, sizeof dsn, "file:%s", path);
+    unlink(path);
+    test_canon();
+
+    /* fresh database: tables + version */
+    CHECK(open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 1);
+    CHECK(q1("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name IN ('relay_source','author_relay',"
+             "'event_source','fetch_cursor','acquisition_job','projection_outbox','projection_checkpoint')") == 7);
+
+    /* one event, three relays, each seen twice */
+    int64_t r[3], again = 0;
+    const char *urls[3] = { "ws://127.0.0.1:7001", "ws://127.0.0.1:7002", "wss://R3.example/" };
+    CHECK(s.begin_batch());
+    for (int i = 0; i < 3; i++) CHECK(s.relay_source_ensure(urls[i], 100, &r[i]) == NG_OK);
+    CHECK(s.relay_source_ensure("WSS://r3.example:443", 150, &again) == NG_OK && again == r[2]);
+    CHECK(r[0] != r[1] && r[1] != r[2]);
+    CHECK(s.relay_source_ensure("http://x", 1, &again) == NG_E_INVALID);
+    event_t e; mk_event(&e, 1);
+    CHECK(s.insert_event(&e) == STORAGE_PUT_INSERTED);
+    for (int pass = 0; pass < 2; pass++)
+        for (int i = 0; i < 3; i++) {
+            if (pass) CHECK(s.insert_event(&e) == STORAGE_PUT_DUPLICATE);
+            CHECK(s.source_observe(e.id, r[i], 200 + pass * 10 + i) == NG_OK);
+        }
+    CHECK(s.source_observe(e.id, r[0], 150) == NG_OK);            /* an older sighting widens first_seen */
+    CHECK(s.source_observe("zz", r[0], 1) == NG_E_INVALID);
+    CHECK(s.source_observe(e.id, 999999, 1) == NG_E_IO);          /* unknown relay: foreign key */
+    CHECK(s.commit_batch());
+    CHECK(q1("SELECT count(*) FROM event") == 1);
+    CHECK(q1("SELECT count(*) FROM event_source") == 3);
+    CHECK(q1("SELECT min(first_seen_at) FROM event_source") == 150);
+    CHECK(q1("SELECT max(last_seen_at) FROM event_source") == 212);
+    CHECK(q1("SELECT count(*) FROM relay_source") == 3);
+    CHECK(q1("SELECT last_seen_at FROM relay_source WHERE canonical_url = 'wss://r3.example'") == 150);
+
+    /* cursors and relay status */
+    storage_cursor_t c, g;
+    memset(&c, 0, sizeof c);
+    CHECK(s.begin_batch());
+    CHECK(s.cursor_get(r[0], "live", &g) == NG_E_UNKNOWN);
+    memset(c.fingerprint, 0x5a, 32); c.since = 1700000123; c.last_eose_at = 300; c.last_success_at = 301;
+    c.reconcile_state = 2; snprintf(c.error, sizeof c.error, "%s", "closed: rate-limited");
+    CHECK(s.cursor_put(r[0], "live", &c) == NG_OK);
+    c.since = 1700000200; c.error[0] = '\0';
+    CHECK(s.cursor_put(r[0], "live", &c) == NG_OK);
+    CHECK(s.cursor_get(r[0], "live", &g) == NG_OK && g.since == 1700000200 && g.last_eose_at == 300 &&
+          g.reconcile_state == 2 && !g.error[0] && g.fingerprint[31] == 0x5a);
+    CHECK(s.relay_status(r[1], 400, false, "connect refused") == NG_OK);
+    CHECK(s.relay_status(r[1], 401, false, NULL) == NG_OK);
+    CHECK(s.relay_status(r[0], 402, true, NULL) == NG_OK);
+    CHECK(s.commit_batch());
+    CHECK(q1("SELECT count(*) FROM fetch_cursor") == 1);
+    CHECK(q1("SELECT failures FROM relay_source WHERE relay_id = 2") == 2);
+    CHECK(q1("SELECT health FROM relay_source WHERE relay_id = 2") == -1);
+    CHECK(q1("SELECT last_connected_at FROM relay_source WHERE relay_id = 1") == 402);
+    s.deinit();
+
+    /* restart: idempotent migration, data kept */
+    CHECK(open_db());
+    CHECK(q1("SELECT count(*) FROM event_source") == 3 && q1("SELECT count(*) FROM fetch_cursor") == 1);
+    s.deinit();
+
+    /* crash: committed batch survives, the open one does not */
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (!open_db()) _exit(2);
+        int64_t rid = 0;
+        event_t e2; mk_event(&e2, 2);
+        if (!s.begin_batch() || s.relay_source_ensure("ws://crash.example", 500, &rid) != NG_OK ||
+            s.insert_event(&e2) != STORAGE_PUT_INSERTED || s.source_observe(e2.id, rid, 500) != NG_OK ||
+            !s.commit_batch()) _exit(3);
+        event_t e3; mk_event(&e3, 3);
+        if (!s.begin_batch() || s.insert_event(&e3) != STORAGE_PUT_INSERTED ||
+            s.source_observe(e3.id, rid, 501) != NG_OK) _exit(4);
+        _exit(9);                                    /* no commit, no close */
+    }
+    int ws = 0;
+    waitpid(pid, &ws, 0);
+    CHECK(WIFEXITED(ws) && WEXITSTATUS(ws) == 9);
+    CHECK(open_db());
+    CHECK(q1("SELECT count(*) FROM event") == 2);
+    CHECK(q1("SELECT count(*) FROM event_source") == 4);
+    CHECK(q1("SELECT count(*) FROM relay_source WHERE canonical_url = 'ws://crash.example'") == 1);
+    s.deinit();
+
+    /* migration of a database from before these tables */
+    exec_rw("DROP TABLE event_source; DROP TABLE fetch_cursor; DROP TABLE author_relay; DROP TABLE acquisition_job;"
+            "DROP TABLE projection_outbox; DROP TABLE projection_checkpoint; DROP TABLE relay_source;"
+            "DELETE FROM meta WHERE k = 'acq_schema';");
+    CHECK(q1("SELECT count(*) FROM sqlite_master WHERE name = 'event_source'") == 0);
+    CHECK(open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 1);
+    CHECK(q1("SELECT count(*) FROM event_source") == 0 && q1("SELECT count(*) FROM event") == 2);
+    s.deinit();
+
+    /* a newer schema is refused, nothing changed */
+    exec_rw("UPDATE meta SET v = '99' WHERE k = 'acq_schema'");
+    CHECK(!open_db());
+    CHECK(q1("SELECT v FROM meta WHERE k = 'acq_schema'") == 99);
+
+    char side[96];
+    unlink(path);
+    snprintf(side, sizeof side, "%s-wal", path); unlink(side);
+    snprintf(side, sizeof side, "%s-shm", path); unlink(side);
+    snprintf(side, sizeof side, "%s-tagidx", path); unlink(side);
+    printf("%s: %d checks, %d failures\n", failures ? "FAIL" : "PASS", checks, failures);
+    return failures ? 1 : 0;
+}

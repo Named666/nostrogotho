@@ -26,7 +26,8 @@ extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
 
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */
-enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_TAG_OVERFLOW, PS_COUNT };
+enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_TAG_OVERFLOW,
+       PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS, PS_COUNT };
 /* Tag index rows per multi-row INSERT step (PS_TAG_INSERT_CHUNK). */
 #define TAG_CHUNK 4
 
@@ -40,6 +41,15 @@ void ngdb_row_event(sqlite3_stmt *stmt, event_t *ev);
 /* Bind hex (id, pubkey, sig) as its bytes, decoded into buf (cap bytes) and
  * bound SQLITE_STATIC: buf must outlive the step and reset. Malformed or
  * too-long hex binds NULL, as unhex() returning NULL did. */
+/* Acquisition metadata (storage_acquire.c; writer thread only). */
+ng_status_t ngdb_relay_source_ensure(const char *url, int64_t now, int64_t *relay_id);
+ng_status_t ngdb_source_observe(const char *event_id, int64_t relay_id, int64_t now);
+ng_status_t ngdb_cursor_get(int64_t relay_id, const char *stream_id, storage_cursor_t *out);
+ng_status_t ngdb_cursor_put(int64_t relay_id, const char *stream_id, const storage_cursor_t *c);
+ng_status_t ngdb_relay_status(int64_t relay_id, int64_t now, bool connected, const char *error);
+/* Create / check the acquisition tables (storage_sqlite.c init). */
+bool ngdb_acq_schema(void);
+
 void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, size_t cap);
 
 /* The statement, reset and with bindings cleared; NULL on prepare error. */

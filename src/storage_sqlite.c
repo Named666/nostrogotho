@@ -44,6 +44,25 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_VANISH_CHECK] = "SELECT 1 FROM vanished WHERE pubkey = ? AND until >= ?",
     [PS_FTS_FEED] = "INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event"
                     " WHERE seq >= ? AND content != '' AND " NG_SEARCH_KIND_SQL("kind"),
+    /* Acquisition metadata (storage_acquire.c). */
+    [PS_RELAY_ENSURE] = "INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES (?1, ?2, ?2)"
+                        " ON CONFLICT(canonical_url) DO UPDATE SET last_seen_at = max(last_seen_at, excluded.last_seen_at)"
+                        " RETURNING relay_id",
+    [PS_SRC_OBSERVE] = "INSERT INTO event_source (event_id, relay_id, first_seen_at, last_seen_at) VALUES (?1, ?2, ?3, ?3)"
+                       " ON CONFLICT(event_id, relay_id) DO UPDATE SET"
+                       " first_seen_at = min(first_seen_at, excluded.first_seen_at),"
+                       " last_seen_at = max(last_seen_at, excluded.last_seen_at)",
+    [PS_CURSOR_GET] = "SELECT query_fingerprint, since_checkpoint, last_eose_at, last_success_at, last_error, reconcile_state"
+                      " FROM fetch_cursor WHERE relay_id = ? AND stream_id = ?",
+    [PS_CURSOR_PUT] = "INSERT INTO fetch_cursor (relay_id, stream_id, query_fingerprint, since_checkpoint, last_eose_at,"
+                      " last_success_at, last_error, reconcile_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                      " ON CONFLICT(relay_id, stream_id) DO UPDATE SET query_fingerprint = ?3, since_checkpoint = ?4,"
+                      " last_eose_at = ?5, last_success_at = ?6, last_error = ?7, reconcile_state = ?8",
+    [PS_RELAY_STATUS] = "UPDATE relay_source SET last_seen_at = max(last_seen_at, ?2),"
+                        " last_connected_at = CASE WHEN ?3 THEN ?2 ELSE last_connected_at END,"
+                        " failures = CASE WHEN ?3 THEN 0 ELSE failures + 1 END,"
+                        " health = CASE WHEN ?3 THEN 1 ELSE -1 END, source_policy = coalesce(?4, source_policy)"
+                        " WHERE relay_id = ?1",
 };
 static NG_THREAD_LOCAL sqlite3_stmt *ps[PS_COUNT];
 
@@ -574,6 +593,7 @@ static bool storage_init_sqlite3(const char *dsn) {
         fprintf(stderr, "storage: rebuilding the author index as (pubkey, kind, created_at)...\n");
 
     if (!exec_or_close(schema_sql)) return false;
+    if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag
      * conditions are JSON checks); storage_read.c drives tag filters from
      * memidx. tag_index = sqlite: the tag table. */
@@ -763,4 +783,9 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->commit_batch = storage_commit_sqlite3;
     ctx->rollback_batch = storage_rollback_sqlite3;
     ctx->checkpoint = storage_checkpoint_sqlite3;
+    ctx->relay_source_ensure = ngdb_relay_source_ensure;
+    ctx->source_observe = ngdb_source_observe;
+    ctx->cursor_get = ngdb_cursor_get;
+    ctx->cursor_put = ngdb_cursor_put;
+    ctx->relay_status = ngdb_relay_status;
 }
