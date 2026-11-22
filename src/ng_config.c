@@ -144,7 +144,7 @@ bool ng_parse_size(const char *v, size_t lo, size_t hi, size_t *out) {
 }
 
 /* Value kinds of the key table. */
-typedef enum { K_SYNC, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64 } kind_t;
+typedef enum { K_SYNC, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -218,6 +218,7 @@ static const cfg_key_t keys[] = {
     { "trusted_proxies",    K_STR,     0, sizeof(((ng_policy_t *) 0)->trusted_proxies), F(policy.trusted_proxies) },
     { "acquire",            K_INT,     0, 1,                           F(acquire.enabled) },
     { "acquire_relays",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
+    { "acquire_relay",      K_APPEND,  0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
     { "acquire_filter",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->filter), F(acquire.filter) },
     { "acquire_max_connections",   K_INT, 1, NG_ACQ_MAX_RELAYS,     F(acquire.max_connections) },
     { "acquire_max_subs_per_relay", K_INT, 1, 64,                   F(acquire.max_subs_per_relay) },
@@ -261,6 +262,16 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         if (n >= k->hi) return NG_E_RANGE;
         for (size_t i = 0; i < n; i++) if ((unsigned char) value[i] < 0x20) return NG_E_INVALID;
         memcpy(field, value, n + 1);
+        return NG_OK;
+    }
+    case K_APPEND: {                            /* repeatable: one list item per occurrence */
+        size_t n = strlen(value), have = strlen(field);
+        if (!n) return NG_E_INVALID;
+        for (size_t i = 0; i < n; i++)
+            if ((unsigned char) value[i] <= 0x20 || value[i] == ',') return NG_E_INVALID;
+        if (have + (have ? 1 : 0) + n >= k->hi) return NG_E_RANGE;
+        if (have) field[have++] = ',';
+        memcpy(field + have, value, n + 1);
         return NG_OK;
     }
     case K_HEX64:

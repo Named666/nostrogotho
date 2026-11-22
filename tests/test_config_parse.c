@@ -138,6 +138,28 @@ static void test_acquire(void) {
     CHECK(ng_config_set(&c, "acquire", "2") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "acquire_max_bytes_per_sec", "0") == NG_OK && c.acquire.max_bytes_per_sec == 0);
     CHECK(ng_config_set(&c, "acquire_queue_max", "0") == NG_E_RANGE);
+    /* acquire_relay appends one URL per line: lists longer than one config line */
+    {
+        char raw[256], url[80];
+        CHECK(ng_config_set(&c, "acquire_relays", "") == NG_OK);
+        CHECK(ng_config_set(&c, "acquire_relay", "ws://[::1]:7000") == NG_OK);
+        for (int i = 1; i < NG_ACQ_MAX_RELAYS; i++) {
+            snprintf(url, sizeof url, "ws://relay-%02d.some-long-domain-name.example:7447/n", i);
+            CHECK(ng_config_set(&c, "acquire_relay", url) == NG_OK);
+        }
+        CHECK(strlen(c.acquire.relays) > 480);
+        CHECK(ng_acquire_relay(&c.acquire, 0, raw, sizeof raw) && !strcmp(raw, "ws://[::1]:7000"));
+        CHECK(ng_acquire_relay(&c.acquire, NG_ACQ_MAX_RELAYS - 1, raw, sizeof raw) && strstr(raw, "relay-63"));
+        CHECK(ng_config_set(&c, "acquire_reconnect_max_ms", "10000") == NG_OK);
+        CHECK(ng_config_set(&c, "acquire_max_connections", "64") == NG_OK && ng_config_set(&c, "acquire", "1") == NG_OK);
+        int n = 0;
+        CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_ACQ_MAX_RELAYS);
+        CHECK(ng_config_set(&c, "acquire_relay", "") == NG_E_INVALID);
+        CHECK(ng_config_set(&c, "acquire_relay", "ws://a,ws://b") == NG_E_INVALID);
+        CHECK(ng_config_set(&c, "acquire_relay", "ws://a b") == NG_E_INVALID);
+        CHECK(ng_config_set(&c, "acquire_relays", "ws://x") == NG_OK && !strcmp(c.acquire.relays, "ws://x"));  /* replaces */
+        CHECK(ng_config_set(&c, "acquire", "0") == NG_OK);
+    }
 }
 
 int main(void) {

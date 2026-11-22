@@ -100,7 +100,7 @@ typedef struct {
 #define NG_ACQ_MAX_RELAYS 64    /* acquire_max_connections upper bound */
 typedef struct {
     int enabled;                /* acquire: 0 = off (default), 1 = on */
-    char relays[480];           /* acquire_relays: ws(s):// URLs, comma-separated */
+    char relays[NG_ACQ_MAX_RELAYS * 64]; /* acquire_relays (replace) / acquire_relay (append one): comma-separated URLs */
     char filter[480];           /* acquire_filter: NIP-01 filter JSON sent upstream ("" = all kinds) */
     int max_connections;        /* acquire_max_connections: upstream sockets (and relays) */
     int max_subs_per_relay;     /* acquire_max_subs_per_relay: open upstream REQs per relay */
