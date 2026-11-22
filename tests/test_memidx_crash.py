@@ -83,7 +83,11 @@ restart(r); c = answers(r); r.stop()
 check("full rebuild (snapshot removed) == after SIGKILL", a == c and "memidx: rebuilt" in r.logtext())
 data = bytearray(open(snap, "rb").read()); data[len(data) // 2] ^= 0x5a; open(snap, "wb").write(bytes(data))
 restart(r); d = answers(r); r.stop()
-check("corrupt snapshot rejected and rebuilt, same answers", a == d and "unusable" in r.logtext())
+def diff(x, y):                             # which answers differ (query index, verb, sizes)
+    return [(i // 2, "REQ" if i % 2 == 0 else "COUNT", len(u) if isinstance(u, list) else u,
+             len(v) if isinstance(v, list) else v) for i, (u, v) in enumerate(zip(x, y)) if u != v][:6]
+check("corrupt snapshot rejected and rebuilt, same answers", a == d and "unusable" in r.logtext(),
+      diff(a, d) or r.logtext()[-300:])
 copy = os.path.join(r.dir, "s.sqlite"); shutil.copy(r.db, copy)
 for ext in ("-wal", "-shm"):
     if os.path.exists(r.db + ext): shutil.copy(r.db + ext, copy + ext)
