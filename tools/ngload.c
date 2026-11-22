@@ -749,7 +749,7 @@ int main(int argc, char **argv) {
             printf(" storm_left=%d storm_recover_s=%.2f", ng_atomic_load(&storm_left), d > s0 ? (double) (d - s0) / 1e9 : -1.0);
         }
     }
-    if (h->n) printf(" lat_us_p50=%.0f p99=%.0f p999=%.0f max=%.0f", hq(h, .5) / 1e3, hq(h, .99) / 1e3, hq(h, .999) / 1e3, (double) h->max / 1e3);
+    if (h->n) printf(" lat_us_p50=%.0f p95=%.0f p99=%.0f p999=%.0f max=%.0f", hq(h, .5) / 1e3, hq(h, .95) / 1e3, hq(h, .99) / 1e3, hq(h, .999) / 1e3, (double) h->max / 1e3);
     if (server_pid) {
         printf(" srv_rss_base_mb=%.1f srv_rss_conn_mb=%.1f bytes_per_conn=%.0f srv_rss_end_mb=%.1f srv_cpu_pct=%.0f",
                (double) rss0 / 1024.0, (double) rss1 / 1024.0,
