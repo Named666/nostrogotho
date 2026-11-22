@@ -62,10 +62,15 @@ static void kb_put(kb_t *k, const void *p, size_t n) {
     k->len += n;
     k->b[k->len] = '\0';
 }
-static void kb_num(kb_t *k, char tag, long long v) {
+static void kb_num(kb_t *k, char tag, long long v) {   /* tag, decimal, ';' (no snprintf: hot) */
     char t[32];
-    int n = snprintf(t, sizeof t, "%c%lld;", tag, v);
-    kb_put(k, t, (size_t) n);
+    char *e = t + sizeof t, *p = e;
+    unsigned long long u = v < 0 ? 0ull - (unsigned long long) v : (unsigned long long) v;
+    *--p = ';';
+    do { *--p = (char) ('0' + u % 10); u /= 10; } while (u);
+    if (v < 0) *--p = '-';
+    *--p = tag;
+    kb_put(k, p, (size_t) (e - p));
 }
 static void kb_str(kb_t *k, const char *s) {          /* length-prefixed: any byte is safe */
     size_t n = s ? strlen(s) : 0;
@@ -93,6 +98,11 @@ static int cmp_tag(const void *a, const void *b) {
 }
 
 char *qcache_key(const filter_t *f, size_t n, char mode, int hll_offset, size_t *len) {
+    /* cheap lower bound first: a filter set naming many ids / authors
+     * (follow-list feeds) would only be built to be thrown away */
+    size_t est = 0;
+    for (size_t i = 0; i < n; i++) est += (f[i].ids_count + f[i].authors_count) * 66u;
+    if (est >= QC_MAX_KEY) return NULL;
     kb_t k = { NULL, 0, 0, false };
     char m[2] = { mode, 0 };
     kb_put(&k, m, 1);
