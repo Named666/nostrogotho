@@ -32,6 +32,9 @@ struct relay_bcast;
 /* Start the writer and checkpoint threads. false if the writer could not
  * be created. queue_max: EVENTs waiting before publish refuses. */
 bool ngb_writer_start(int queue_max);
+/* Before ngb_writer_start: call fn every secs seconds on the checkpoint
+ * thread (live stats); secs <= 0 = never. */
+void ngb_writer_set_periodic(void (*fn)(void), int secs);
 /* Drain the queue, stop and join both threads (after the I/O loops stopped,
  * before the workers stop: the writer still hands broadcasts to them). */
 void ngb_writer_stop(void);

@@ -261,6 +261,10 @@ static void *writer_thread(void *arg) {
 }
 
 /* -------------------------------------------------------- checkpointer -- */
+static void (*periodic_fn)(void);
+static int periodic_ms;
+void ngb_writer_set_periodic(void (*fn)(void), int secs) { periodic_fn = fn; periodic_ms = secs > 0 ? secs * 1000 : 0; }
+
 static void *checkpoint_thread(void *arg) {
     (void) arg;
 #ifdef __linux__
@@ -269,10 +273,15 @@ static void *checkpoint_thread(void *arg) {
     storage_context_t *st = relay_core_storage();
     if (!st->checkpoint || (st->thread_open && !st->thread_open(false))) return NULL;
     int ms = env_int("NG_CKPT_MS", 250);
+    long long next_periodic = periodic_ms ? now_ms() + periodic_ms : 0;
     while (!ng_atomic_load(&stopping)) {
         struct timespec ts = { ms / 1000, (long) (ms % 1000) * 1000000L };
         nanosleep(&ts, NULL);
         st->checkpoint();
+        if (next_periodic && now_ms() >= next_periodic) {   /* live stats (stats_log_secs) */
+            periodic_fn();
+            next_periodic = now_ms() + periodic_ms;
+        }
     }
     st->checkpoint();
     if (st->thread_close) st->thread_close();

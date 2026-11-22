@@ -73,6 +73,38 @@ r.stop()
 m = re.search(r"fetch_asked=(\d+) fetch_reqs=(\d+) fetch_events=(\d+) fetch_timeouts=(\d+)", r.logtext())
 check("stats: 3 asked, 3 REQs, 2+ events", m and m.group(1) == "3" and m.group(2) == "3" and int(m.group(3)) >= 3, m and m.group(0))
 
+# source outage while a fetch is pending: local reads are never blocked
+u2 = Upstream([E])
+u2.mute.add("ngf")                                   # hangs on fetches
+r = Relay(f"acquire = 1\nacquire_relay = {u2.url}\nacquire_firehose = 0\nacquire_hinted_relays = 0\n"
+          "acquire_reconnect_min_ms = 100\nstats_log_secs = 1\n")
+check("outage: upstream connected", wait_open(r))
+ws = WS(r.port)
+loc = A.ev("local note", 1, [], now - 50)
+m = ws.publish(loc); assert m and m[2], m
+for s in ("w1", "w2"): ws.req(s, {"kinds": [1], "limit": 5})       # second miss: cached
+gone = "cd" * 32
+t0 = time.monotonic(); evs, eose = ws.req("p", {"ids": [gone]}); tp = time.monotonic() - t0
+check("hung source: the fetching REQ still gets its EOSE at once (no finish)", tp < 1.0 and eose[2:] in ([[]], []), (tp, eose))
+time.sleep(0.3)
+check("the hung fetch was sent", any(m[1] == "ngf" for m in u2.reqs()), u2.reqs())
+t0 = time.monotonic(); evs, eose = ws.req("q", {"kinds": [1], "limit": 5}); tq = time.monotonic() - t0
+check("while it is pending: the cached query answers at once", tq < 0.5 and [e["id"] for e in evs][:1] == [loc["id"]], (tq, len(evs)))
+u2.stop(); u2.drop()                                 # the source goes away mid-fetch
+t0 = time.monotonic()
+while "acquire: disconnected from" not in r.logtext() and time.monotonic() - t0 < 5: time.sleep(0.05)
+time.sleep(0.5)                                      # reconnect attempts now fail
+t0 = time.monotonic(); evs, eose = ws.req("s", {"ids": [loc["id"]]}); ts = time.monotonic() - t0
+check("source down: stored reads answer at once with finish", ts < 0.5 and [e["id"] for e in evs] == [loc["id"]] and eose[2:] == [["finish"]], (ts, eose))
+t0 = time.monotonic(); evs, eose = ws.req("t", {"kinds": [1], "limit": 5}); tt = time.monotonic() - t0
+check("source down: cached query answers at once", tt < 0.5 and [e["id"] for e in evs][:1] == [loc["id"]], tt)
+evs, eose = ws.req("v", {"ids": ["ef" * 32]})
+check("no open upstream: a miss is not fetched, local EOSE finish", eose[2:] == [["finish"]], eose)
+time.sleep(1.5)
+m = re.findall(r"stats: .* fetch_asked=(\d+) fetch_reqs=(\d+)", r.logtext())
+check("live stats line carries the fetch counters (1 asked, 1 REQ)", m and m[-1] == ("1", "1"), m[-1:])
+r.stop()
+
 r = relay("acquire_fetch_misses = 0\n")
 wait_open(r)
 ws = WS(r.port)

@@ -256,6 +256,26 @@ static void on_close(ngws_socket_t *ws, int code) {
 /* ----------------------------------------------------------------- run --- */
 void server_set_config(const ng_config_t *cfg) { opt = *cfg; opt_set = true; }
 
+/* stats_log_secs: one live line with the counters otherwise printed only at
+ * shutdown (overload, response cache, on-demand fetch). Checkpoint thread. */
+static void stats_log(void) {
+    char q[256] = "", f[160] = "";
+    if (qcache_enabled()) {
+        qcache_stats_t qs; qcache_stats(&qs);
+        snprintf(q, sizeof q, " qcache_hits=%llu qcache_coalesced=%llu qcache_misses=%llu qcache_cold=%llu qcache_big=%llu"
+                 " qcache_stale=%llu qcache_evictions=%llu qcache_entries=%zu qcache_bytes=%zu",
+                 qs.hits, qs.coalesced, qs.misses, qs.cold, qs.big, qs.stale, qs.evictions, qs.entries, qs.bytes);
+    }
+    if (acquire_fetch_enabled()) {
+        acquire_stats_t a; acquire_stats(&a);
+        snprintf(f, sizeof f, " fetch_asked=%llu fetch_reqs=%llu fetch_events=%llu fetch_timeouts=%llu",
+                 a.fetch_asked, a.fetch_reqs, a.fetch_events, a.fetch_timeouts);
+    }
+    fprintf(stderr, "stats: conns=%llu shed_inline=%llu shed_admission=%llu shed_writer_full=%llu%s%s\n",
+            (unsigned long long) ng_atomic_load(&stat_open_conns), (unsigned long long) ng_atomic_load(&stat_shed_loop),
+            (unsigned long long) ng_atomic_load(&stat_shed_core), ngb_writer_shed(), q, f);
+}
+
 static long usable_cpus(void) {
     /* CPUs this process may run on (taskset/cgroup cpusets), not all online. */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -286,6 +306,7 @@ bool server_run(int port) {
     n_io_loops = n_loops;
     ngb_workers_on_drained(on_worker_drained, opt.worker_queue_max / 2);
     n_shards = ngb_workers_start(n_workers, !(bv && strcmp(bv, "0") == 0));
+    if (opt.stats_log_secs > 0) ngb_writer_set_periodic(stats_log, opt.stats_log_secs);
     bool ok = n_shards > 0 && ngb_writer_start(opt.writer_queue_max);
     if (!ok) fprintf(stderr, "server: could not start worker/writer threads\n");
 

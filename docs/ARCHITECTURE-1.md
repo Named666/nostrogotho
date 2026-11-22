@@ -747,7 +747,11 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       carries no NIP-67 "finish" while a fetch is pending (only a local
       snapshot was sent, never a completeness claim), its reply is not
       cached, and the counts are in the shutdown stats (fetch_asked /
-      fetch_reqs / fetch_events / fetch_timeouts). tests/test_fetch.py.
+      fetch_reqs / fetch_events / fetch_timeouts; live every stats_log_secs
+      in one "stats:" log line, off by default). Source outage: a hung or
+      vanished upstream never delays the EOSE of the fetching REQ, stored
+      reads or cache hits, and with no upstream open a miss is not fetched
+      (local "finish"). tests/test_fetch.py.
 - [ ] Benchmark warm/cold query latency, ingestion lag, reconnect repair,
       memory and disk on a VPS and Raspberry Pi-class system.
 

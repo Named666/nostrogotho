@@ -42,6 +42,7 @@ class Upstream:
     def __init__(self, events=(), tls=None):
         self.events = list(events); self.msgs = []; self.conns = 0; self.tls = tls
         self.live = []; self.tls_errors = []
+        self.mute = set()          # sub ids this upstream never answers (a hung source)
         if tls:
             self.ls = socket.socket(socket.AF_INET6); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.ls.bind(("::1", 0))
@@ -87,7 +88,7 @@ class Upstream:
                 if op == 9: c.sendall(sframe(p, 10)); continue
                 if op != 1: continue
                 m = json.loads(p); self.msgs.append(m)
-                if m[0] != "REQ": continue
+                if m[0] != "REQ" or m[1] in self.mute: continue
                 out = []
                 for f in m[2:]:
                     hits = sorted((e for e in self.events if match(f, e)), key=lambda e: -e["created_at"])
@@ -101,6 +102,8 @@ class Upstream:
             c.close()
 
     def stop(self):
+        try: self.ls.shutdown(socket.SHUT_RDWR)          # wakes accept(): no more connections
+        except OSError: pass
         try: self.ls.close()
         except OSError: pass
 

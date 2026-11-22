@@ -120,6 +120,19 @@ st = stats(r)
 check("1 MB cache: evictions happen and bytes stay <= 1 MiB", st and st["evictions"] > 0 and st["bytes"] <= 1 << 20, st)
 check("a repeated reply over 1/64 of the cache (~80 KB) is not admitted", st and st["big"] == 1, st)
 
+# live counters: stats_log_secs
+r = Relay("stats_log_secs = 1\n")
+w = WS(r.port)
+for i in range(3): w.req(f"l{i}", {"kinds": [1], "limit": 3})
+time.sleep(2.5)
+m = re.findall(r"stats: conns=(\d+) .*qcache_hits=(\d+) .*qcache_misses=(\d+) qcache_cold=(\d+)", r.logtext())
+check("stats_log_secs = 1: live stats line with the cache counters (1 cold, 1 miss, 1 hit)",
+      m and m[-1][1:] == ("1", "1", "1") and int(m[-1][0]) >= 1, m[-1:] if m else r.logtext()[-300:])
+r.stop()
+r = Relay("")
+w = WS(r.port); w.req("a", F); time.sleep(1.5); r.stop()
+check("stats_log_secs default 0: no live stats line", "stats: " not in r.logtext())
+
 # off
 r = Relay("query_cache_mb = 0\n")
 w = WS(r.port); w.req("a", F)
