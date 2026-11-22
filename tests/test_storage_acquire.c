@@ -101,12 +101,12 @@ int main(void) {
     CHECK(s.begin_batch());
     CHECK(s.cursor_get(r[0], "live", &g) == NG_E_UNKNOWN);
     memset(c.fingerprint, 0x5a, 32); c.since = 1700000123; c.last_eose_at = 300; c.last_success_at = 301;
-    c.reconcile_state = 2; snprintf(c.error, sizeof c.error, "%s", "closed: rate-limited");
+    c.reconcile_state = 2; c.until = 77; snprintf(c.error, sizeof c.error, "%s", "closed: rate-limited");
     CHECK(s.cursor_put(r[0], "live", &c) == NG_OK);
     c.since = 1700000200; c.error[0] = '\0';
     CHECK(s.cursor_put(r[0], "live", &c) == NG_OK);
     CHECK(s.cursor_get(r[0], "live", &g) == NG_OK && g.since == 1700000200 && g.last_eose_at == 300 &&
-          g.reconcile_state == 2 && !g.error[0] && g.fingerprint[31] == 0x5a);
+          g.reconcile_state == 2 && g.until == 77 && !g.error[0] && g.fingerprint[31] == 0x5a);
     CHECK(s.relay_status(r[1], 400, false, "connect refused") == NG_OK);
     CHECK(s.relay_status(r[1], 401, false, NULL) == NG_OK);
     CHECK(s.relay_status(r[0], 402, true, NULL) == NG_OK);

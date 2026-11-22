@@ -62,6 +62,7 @@ static const char *const acq_schema_sql =
     "    stream_id TEXT NOT NULL,"
     "    query_fingerprint BLOB,"
     "    since_checkpoint INTEGER NOT NULL DEFAULT 0,"
+    "    until_checkpoint INTEGER NOT NULL DEFAULT 0,"
     "    last_eose_at INTEGER,"
     "    last_success_at INTEGER,"
     "    last_error TEXT,"
@@ -219,6 +220,7 @@ ng_status_t ngdb_cursor_get(int64_t relay_id, const char *stream_id, storage_cur
         const unsigned char *e = sqlite3_column_text(st, 4);
         if (e) snprintf(out->error, sizeof(out->error), "%s", (const char *) e);
         out->reconcile_state = sqlite3_column_int(st, 5);
+        out->until = sqlite3_column_int64(st, 6);
     } else if (rc == SQLITE_DONE) {
         r = NG_E_UNKNOWN;
     } else {
@@ -242,6 +244,7 @@ ng_status_t ngdb_cursor_put(int64_t relay_id, const char *stream_id, const stora
     if (c->error[0]) sqlite3_bind_text(st, 7, c->error, -1, SQLITE_STATIC);
     else sqlite3_bind_null(st, 7);
     sqlite3_bind_int(st, 8, c->reconcile_state);
+    sqlite3_bind_int64(st, 9, c->until);
     return step_done(st);
 }
 

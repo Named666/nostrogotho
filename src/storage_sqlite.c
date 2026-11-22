@@ -52,12 +52,14 @@ static const char *const ps_sql[PS_COUNT] = {
                        " ON CONFLICT(event_id, relay_id) DO UPDATE SET"
                        " first_seen_at = min(first_seen_at, excluded.first_seen_at),"
                        " last_seen_at = max(last_seen_at, excluded.last_seen_at)",
-    [PS_CURSOR_GET] = "SELECT query_fingerprint, since_checkpoint, last_eose_at, last_success_at, last_error, reconcile_state"
+    [PS_CURSOR_GET] = "SELECT query_fingerprint, since_checkpoint, last_eose_at, last_success_at, last_error, reconcile_state,"
+                      " until_checkpoint"
                       " FROM fetch_cursor WHERE relay_id = ? AND stream_id = ?",
     [PS_CURSOR_PUT] = "INSERT INTO fetch_cursor (relay_id, stream_id, query_fingerprint, since_checkpoint, last_eose_at,"
-                      " last_success_at, last_error, reconcile_state) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"
+                      " last_success_at, last_error, reconcile_state, until_checkpoint) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"
                       " ON CONFLICT(relay_id, stream_id) DO UPDATE SET query_fingerprint = ?3, since_checkpoint = ?4,"
-                      " last_eose_at = ?5, last_success_at = ?6, last_error = ?7, reconcile_state = ?8",
+                      " last_eose_at = ?5, last_success_at = ?6, last_error = ?7, reconcile_state = ?8,"
+                      " until_checkpoint = ?9",
     [PS_RELAY_STATUS] = "UPDATE relay_source SET last_seen_at = max(last_seen_at, ?2),"
                         " last_connected_at = CASE WHEN ?3 THEN ?2 ELSE last_connected_at END,"
                         " failures = CASE WHEN ?3 THEN 0 ELSE failures + 1 END,"

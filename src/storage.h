@@ -69,13 +69,15 @@ typedef void (*send_records_callback_t)(const char *json_event, const event_t *e
  * Storage Context Structure
  * ============================================================================ */
 
-/* Resume state of one upstream stream (fetch_cursor row). since is the
- * newest created_at fully received up to an EOSE; fingerprint identifies
- * the filter the stream was built from (a different filter restarts it);
- * error is "" when the last attempt succeeded. */
+/* Resume state of one upstream stream (fetch_cursor row). Live stream:
+ * since is the newest created_at known stored. Backfill stream: the window
+ * [since, until] still to fetch, until moving down page by page.
+ * fingerprint identifies the filter the stream was built from (a different
+ * filter restarts it); error is "" when the last attempt succeeded. */
 typedef struct {
     uint8_t fingerprint[32];
     int64_t since;
+    int64_t until;
     int64_t last_eose_at;
     int64_t last_success_at;
     int reconcile_state;
@@ -98,7 +100,7 @@ typedef struct {
  * 
  * Thread safety: NOT thread-safe; caller must synchronize
  */
-typedef struct {
+typedef struct storage_context {
     /* Initialization and cleanup */
     
     /* init - Initialize storage backend
