@@ -816,4 +816,5 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->relay_status = ngdb_relay_status;
     ctx->project_step = ngdb_project_step;
     ctx->interest = ngdb_interest;
+    ctx->hinted = ngdb_hinted;
 }

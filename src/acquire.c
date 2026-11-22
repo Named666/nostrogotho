@@ -3,6 +3,7 @@
 
 #include <limits.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,7 @@
 #define SUB_BACK       "ngb"
 #define SUB_TGT        "ngt"        /* + chunk index: targeted (author interest) REQs */
 #define T_MAX_SUBS     16
+#define HINT_MAX_FAILURES 3         /* consecutive failures: a hinted session retires, the relay is not proposed again */
 
 enum { S_IDLE = 0, S_CONNECTING, S_HANDSHAKE, S_OPEN };
 enum { BF_NONE = 0, BF_ACTIVE = 1, BF_DONE = 2 };
@@ -44,11 +46,16 @@ enum { BF_NONE = 0, BF_ACTIVE = 1, BF_DONE = 2 };
 typedef struct {
     ng_conn_t c;                    /* must be first */
     int sess;
+    int64_t relay_id;               /* the session's relay when opened (a hinted slot can be reused) */
     ng_atomic_int inflight;         /* EVENTs queued to the worker without an answer yet */
 } vconn_t;
 
 typedef struct {
-    /* configuration (immutable after acquire_prepare) */
+    /* configuration: immutable after acquire_prepare for the configured
+     * upstreams; a hinted slot is (re)initialised on the acquisition thread
+     * under int_mu (int_run reads relay_id / retired under it) */
+    bool dyn, retired;                           /* hinted session; retired (slot reusable) */
+    int fails;                                   /* consecutive connect / handshake failures */
     char url[256], host[256], path[256];
     bool v6;                                     /* host is an IPv6 literal (bracketed in Host:) */
     bool tls, ip_lit;                            /* wss://; host is an IP literal (no SNI / name check) */
@@ -99,7 +106,12 @@ static pthread_mutex_t int_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool int_pending, int_closed;
 static long long next_interest_ms;
 static sess_t sess[NG_ACQ_MAX_RELAYS];
-static int n_sess;
+static int n_sess;                               /* slots in use (written under int_mu) */
+static int n_static;                             /* the configured upstreams: sess[0, n_static) */
+/* hinted relays proposed by int_run, taken by the acquisition thread (int_mu) */
+typedef struct { int64_t relay_id; char url[256]; char *list; int count; storage_cursor_t tcur; bool have_t; int authors; } hint_t;
+static hint_t hints[NG_ACQ_MAX_RELAYS];
+static int n_hints;
 static char filter_body[480];                    /* acquire_filter without its outer braces */
 static uint8_t filter_fp[32];
 static long long start_s;
@@ -193,7 +205,7 @@ static void vc_send(relay_conn_t *rc, const char *json, size_t len) {
         ng_atomic_fetch_add(dup ? &st_dup : &st_accepted, 1);
         obs_job_t *j = (obs_job_t *) malloc(sizeof(*j));
         if (j) {
-            j->relay_id = s->relay_id; j->now = wall_s();
+            j->relay_id = v->relay_id; j->now = wall_s();
             memcpy(j->id, id, 64); j->id[64] = '\0';
             if (!ngb_writer_meta(obs_run, j)) free(j);
         }
@@ -214,6 +226,7 @@ static vconn_t *vc_open(int si) {
     vconn_t *v = (vconn_t *) calloc(1, sizeof(*v));
     if (!v) return NULL;
     v->sess = si;
+    v->relay_id = sess[si].relay_id;
     v->c.base.id = vc_next_id++;
     v->c.base.ops = &vc_ops;
     v->c.base.shard = si % ngb_workers_count();
@@ -311,21 +324,85 @@ static long long start_live(sess_t *s) {
 /* ---------------------------------------------------- targeted REQs ---- */
 /* Writer thread: recompute every session's author list from the
  * projections and hand the lists over. */
+static bool parse_url(sess_t *s);
+
+/* A hinted URL we may dial: wss:// with a host name (verified TLS), and
+ * unless acquire_hinted_private no obviously local name (the address is
+ * checked again once connected: on_open). */
+static bool hint_url_ok(const char *url) {
+    static sess_t t;                             /* writer thread only */
+    memset(&t, 0, sizeof t);
+    snprintf(t.url, sizeof t.url, "%s", url);
+    if (!parse_url(&t) || !t.tls || t.ip_lit) return false;
+    if (A.hinted_private) return true;
+    size_t hl = strlen(t.host);
+    static const char *const local[] = { ".localhost", ".local", ".internal", ".lan", ".home.arpa" };
+    if (!strcmp(t.host, "localhost")) return false;
+    for (size_t i = 0; i < sizeof local / sizeof local[0]; i++) {
+        size_t l = strlen(local[i]);
+        if (hl > l && !strcmp(t.host + hl - l, local[i])) return false;
+    }
+    return strchr(t.host, '.') != NULL;          /* a bare name resolves through the local search domain */
+}
+
+/* Writer thread: recompute every session's author list from the
+ * projections and hand the lists over; with acquire_hinted_relays, also
+ * propose the relays most authors of interest write to (NIP-65) for the
+ * free connection slots, each with its list and its targeted cursor. */
 static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     (void) arg; (void) in_tx;
     char *lists[NG_ACQ_MAX_RELAYS] = { 0 };
     int counts[NG_ACQ_MAX_RELAYS] = { 0 };
     int64_t ids[NG_ACQ_MAX_RELAYS];
-    for (int i = 0; i < n_sess; i++) ids[i] = sess[i].relay_id;
-    bool ok = st->interest && st->interest(A.interest, A.interest_max, ids, n_sess, lists, counts) == NG_OK;
+    int idx[NG_ACQ_MAX_RELAYS], n = 0, n_all = 0, dyn_live = 0;
     pthread_mutex_lock(&int_mu);
     for (int i = 0; i < n_sess; i++) {
-        if (!ok || int_closed) { free(lists[i]); continue; }
-        free(sess[i].t_new);
-        sess[i].t_new = lists[i]; sess[i].t_new_count = counts[i]; sess[i].t_new_ready = true;
+        if (sess[i].retired) continue;
+        idx[n] = i; ids[n++] = sess[i].relay_id;
+        if (i < n_static) n_all = n; else dyn_live++;
+    }
+    pthread_mutex_unlock(&int_mu);
+    int slots = A.hinted_relays - dyn_live;
+    if (slots > A.max_connections - n_static - dyn_live) slots = A.max_connections - n_static - dyn_live;
+    int nc = 0;
+    char (*curls)[256] = NULL;
+    int cauth[NG_ACQ_MAX_RELAYS];
+    if (slots > 0 && st->hinted && (curls = (char (*)[256]) malloc((size_t) slots * 256)) != NULL) {
+        int64_t cids[NG_ACQ_MAX_RELAYS];
+        int got = st->hinted(A.interest, A.interest_max, HINT_MAX_FAILURES, ids, n, slots, cids, curls, cauth);
+        for (int k = 0; k < got; k++) {
+            if (!hint_url_ok(curls[k])) continue;
+            if (nc != k) { memcpy(curls[nc], curls[k], 256); cauth[nc] = cauth[k]; }
+            ids[n + nc++] = cids[k];
+        }
+    }
+    bool ok = st->interest && st->interest(A.interest, A.interest_max, ids, n + nc, n_all, lists, counts) == NG_OK;
+    storage_cursor_t tc[NG_ACQ_MAX_RELAYS];
+    bool have_t[NG_ACQ_MAX_RELAYS];
+    for (int k = 0; ok && k < nc; k++) {
+        have_t[k] = st->cursor_get && st->cursor_get(ids[n + k], "targeted", &tc[k]) == NG_OK;
+        if (!have_t[k]) memset(&tc[k], 0, sizeof tc[k]);
+    }
+    pthread_mutex_lock(&int_mu);
+    for (int j = 0; j < n; j++) {
+        sess_t *s = &sess[idx[j]];
+        if (!ok || int_closed || s->retired || s->relay_id != ids[j]) { free(lists[j]); continue; }
+        free(s->t_new);
+        s->t_new = lists[j]; s->t_new_count = counts[j]; s->t_new_ready = true;
+    }
+    for (int i = 0; i < n_hints; i++) free(hints[i].list);   /* not taken yet: superseded */
+    n_hints = 0;
+    for (int k = 0; k < nc; k++) {
+        if (!ok || int_closed || !counts[n + k]) { free(lists[n + k]); continue; }
+        hint_t *h = &hints[n_hints++];
+        h->relay_id = ids[n + k];
+        memcpy(h->url, curls[k], sizeof h->url);
+        h->list = lists[n + k]; h->count = counts[n + k];
+        h->tcur = tc[k]; h->have_t = have_t[k]; h->authors = cauth[k];
     }
     int_pending = false;
     pthread_mutex_unlock(&int_mu);
+    free(curls);
 }
 
 static int targeted_idx(jstr_t sub) {            /* "ngtK" -> K, else -1 */
@@ -381,6 +458,55 @@ static void start_targeted(sess_t *s) {
     for (int k = 0; k < s->t_nsubs; k++) send_targeted(s, k, since);
 }
 
+/* A hinted session leaves: its socket closes and its slot can be reused
+ * (take_hints). Not while a connect is in flight (that socket would land
+ * in the reused slot); the callers only retire idle or open sessions. */
+static void sess_reset(sess_t *s);
+static void retire(sess_t *s, const char *why) {
+    if (s->state == S_CONNECTING) return;
+    pthread_mutex_lock(&int_mu);
+    s->retired = true;                           /* before the close: no reconnect, no failure recorded */
+    pthread_mutex_unlock(&int_mu);
+    if (s->s) us_socket_close(0, s->s, 0, NULL);
+    else sess_reset(s);
+    fprintf(stderr, "acquire: hinted relay %s retired (%s)\n", s->url, why);
+}
+
+/* Acquisition thread: start the hinted relays int_run proposed, in a
+ * retired slot or a new one, within acquire_hinted_relays and
+ * acquire_max_connections. */
+static void take_hints(long long now) {
+    pthread_mutex_lock(&int_mu);
+    for (int k = 0; k < n_hints; k++) {
+        hint_t *h = &hints[k];
+        int slot = -1, dyn_live = 0;
+        bool dup = false;
+        for (int i = 0; i < n_sess; i++) {
+            if (sess[i].retired) { if (slot < 0) slot = i; continue; }
+            if (sess[i].relay_id == h->relay_id) dup = true;
+            if (sess[i].dyn) dyn_live++;
+        }
+        if (slot < 0 && n_sess < A.max_connections && n_sess < NG_ACQ_MAX_RELAYS) slot = n_sess;
+        if (dup || slot < 0 || dyn_live >= A.hinted_relays) { free(h->list); continue; }
+        sess_t *s = &sess[slot];
+        free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new);
+        memset(s, 0, offsetof(sess_t, refused));  /* refused: atomic, a late OK may still touch it */
+        ng_atomic_store(&s->refused, false);
+        snprintf(s->url, sizeof s->url, "%s", h->url);
+        s->dyn = true;
+        if (slot == n_sess) n_sess++;
+        if (!parse_url(s)) { s->retired = true; free(h->list); continue; }
+        s->relay_id = h->relay_id;
+        s->t_list = h->list; s->t_count = h->count;
+        sha256((const uint8_t *) h->list, strlen(h->list), s->t_fp);
+        s->tcur = h->tcur; s->have_t = h->have_t;
+        s->next_connect_ms = now; s->sec_start_ms = now;
+        fprintf(stderr, "acquire: hinted relay %s (NIP-65 write relay of %d authors of interest)\n", s->url, h->authors);
+    }
+    n_hints = 0;
+    pthread_mutex_unlock(&int_mu);
+}
+
 /* A new list from the writer: re-subscribe only when it changed. */
 static void take_targeted(sess_t *s) {
     char *nl = NULL; int nc = 0;
@@ -391,6 +517,7 @@ static void take_targeted(sess_t *s) {
     uint8_t fp[32];
     sha256((const uint8_t *) (nl ? nl : ""), nl ? strlen(nl) : 0, fp);
     if (!memcmp(fp, s->t_fp, 32) && (s->t_list != NULL) == (nl != NULL)) { free(nl); return; }
+    if (s->dyn && (!nl || !nc)) { free(nl); retire(s, "no author of interest names it any more"); return; }
     for (int k = 0; k < s->t_nsubs; k++) if (s->t_open & (1u << k)) {
         char sub[8]; snprintf(sub, sizeof sub, SUB_TGT "%d", k); send_close(s, sub);
     }
@@ -401,7 +528,7 @@ static void take_targeted(sess_t *s) {
 
 static void start_streams(sess_t *s) {
     if (s->t_list) start_targeted(s);
-    if (!A.firehose) return;                     /* targeted only */
+    if (!A.firehose || s->dyn) return;           /* targeted only (hinted relays always are) */
     long long since = start_live(s);
     if (!s->have_live && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 && s->bf.reconcile_state == BF_NONE) {
         /* first contact: the history before the live window */
@@ -609,6 +736,7 @@ static bool handshake_feed(sess_t *s) {
     s->rlen -= hl;
     s->state = S_OPEN;
     s->backoff_ms = 0;
+    s->fails = 0;
     s->vc = vc_open((int) (s - sess));
     if (!s->vc) return false;
     ng_atomic_store(&s->refused, false);
@@ -620,6 +748,20 @@ static bool handshake_feed(sess_t *s) {
 }
 
 /* ------------------------------------------------------ socket events --- */
+/* Loopback, private, link-local, CGNAT, unspecified, multicast (v4, v6,
+ * v4-mapped), or an address we could not read. */
+static bool addr_local(const unsigned char *a, int il) {
+    static const unsigned char v4m[12] = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+    if (il == 16 && !memcmp(a, v4m, 12)) { a += 12; il = 4; }
+    if (il == 16) {
+        static const unsigned char z[15] = { 0 };
+        return !memcmp(a, z, 15) || (a[0] & 0xfe) == 0xfc || (a[0] == 0xfe && (a[1] & 0xc0) == 0x80) || a[0] == 0xff;
+    }
+    if (il != 4) return true;
+    return a[0] == 0 || a[0] == 10 || a[0] == 127 || (a[0] == 169 && a[1] == 254) || (a[0] == 172 && (a[1] & 0xf0) == 16) ||
+           (a[0] == 192 && a[1] == 168) || (a[0] == 100 && (a[1] & 0xc0) == 64) || a[0] >= 224;
+}
+
 static sess_t *S(struct us_socket_t *so) { return &sess[*(int *) us_socket_ext(0, so)]; }
 
 static void schedule_reconnect(sess_t *s, const char *why) {
@@ -647,6 +789,15 @@ static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *
     (void) is_client; (void) ip; (void) ipl;
     sess_t *s = S(so);
     s->s = so; s->state = S_HANDSHAKE;
+    if (s->dyn && !A.hinted_private) {           /* a hinted name must not lead to a local service */
+        char ra[16]; int rl = (int) sizeof ra;
+        us_socket_remote_address(0, so, ra, &rl);
+        if (addr_local((const unsigned char *) ra, rl)) {
+            fprintf(stderr, "acquire: hinted relay %s resolves to a local / private address: refused\n", s->url);
+            s->fails = HINT_MAX_FAILURES;
+            return us_socket_close(0, so, 0, NULL);
+        }
+    }
     if (s->tls && !(s->tl = aq_tls_new(s->host, s->ip_lit))) return us_socket_close(0, so, 0, NULL);
     uint8_t rnd[32]; char seed[64];
     snprintf(seed, sizeof(seed), "%lld/%p/%d", mono_ms(), (void *) s, (int) wall_s());
@@ -780,7 +931,8 @@ static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reas
     bool was_open = s->state == S_OPEN;
     sess_reset(s);
     if (was_open) { ng_atomic_fetch_add(&st_disconnects, 1); fprintf(stderr, "acquire: disconnected from %s\n", s->url); }
-    if (!ng_atomic_load(&stopping)) schedule_reconnect(s, was_open ? "disconnected" : "connect/handshake failed");
+    else s->fails++;
+    if (!ng_atomic_load(&stopping) && !s->retired) schedule_reconnect(s, was_open ? "disconnected" : "connect/handshake failed");
     return so;
 }
 
@@ -790,6 +942,7 @@ static struct us_socket_t *on_connect_error(struct us_socket_t *so, int code) {
     (void) code;
     sess_t *s = S(so);
     sess_reset(s);
+    s->fails++;
     if (!ng_atomic_load(&stopping)) schedule_reconnect(s, "connect failed");
     return so;
 }
@@ -808,7 +961,9 @@ static void resume_reads(sess_t *s) {
 }
 
 static void tick_sess(sess_t *s, long long now) {
+    if (s->retired) return;
     if (s->tl_dead && s->s) { us_socket_close(0, s->s, 0, NULL); return; }   /* a TLS send failed (out_flush) */
+    if (s->state == S_IDLE && s->dyn && s->fails >= HINT_MAX_FAILURES) { retire(s, "unreachable"); return; }
     if (s->state == S_IDLE) {
         if (now >= s->next_connect_ms) sess_connect(s);
         return;
@@ -834,7 +989,7 @@ static void tick_sess(sess_t *s, long long now) {
     }
     if (targeted_on) take_targeted(s);
     if (now >= s->resub_at_ms) {
-        if (!s->live_open && A.firehose) start_live(s);
+        if (!s->live_open && A.firehose && !s->dyn) start_live(s);
         start_backfill_page(s);                  /* no-op unless a window waits */
         for (int k = 0; k < s->t_nsubs; k++)
             if (!(s->t_open & (1u << k))) send_targeted(s, k, targeted_since(s));
@@ -903,6 +1058,7 @@ static void on_tick(struct us_timer_t *t) {
             pthread_mutex_lock(&int_mu); int_pending = false; pthread_mutex_unlock(&int_mu);
         }
     }
+    if (A.hinted_relays > 0) take_hints(now);
     for (int i = 0; i < n_sess; i++) tick_sess(&sess[i], now);
 }
 
@@ -1024,12 +1180,7 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
         n_sess++;
     }
     if (!st->commit_batch()) return false;
-    bool any_tls = false;
-    for (int i = 0; i < n_sess; i++) any_tls |= sess[i].tls;
-    if (any_tls) {
-        if (!aq_tls_init(A.tls_ca_file, A.tls_insecure != 0)) return false;
-        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection\n", aq_tls_conn_bytes());
-    }
+    n_static = n_sess;
     /* targeted REQs: what the sub budget leaves after live (1) and backfill (1) */
     if (!A.firehose) A.backfill_jobs = 0;
     t_max_subs = A.max_subs_per_relay - (A.firehose ? 1 + (A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 ? 1 : 0) : 0);
@@ -1041,6 +1192,16 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
     }
     if (targeted_on && t_max_subs <= 0)
         fprintf(stderr, "acquire: acquire_max_subs_per_relay leaves no REQ for targeted subscriptions\n");
+    if (A.hinted_relays > 0 && !targeted_on) {
+        fprintf(stderr, "acquire: acquire_hinted_relays needs acquire_interest (targeted subscriptions): off\n");
+        A.hinted_relays = 0;
+    }
+    bool any_tls = A.hinted_relays > 0;
+    for (int i = 0; i < n_sess; i++) any_tls |= sess[i].tls;
+    if (any_tls) {
+        if (!aq_tls_init(A.tls_ca_file, A.tls_insecure != 0)) return false;
+        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection\n", aq_tls_conn_bytes());
+    }
     fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s\n", n_sess, filter_body,
             targeted_on ? ", targeted by author interest" : "");
     return true;
@@ -1078,6 +1239,8 @@ void acquire_stop(void) {
     us_loop_free(loop); loop = NULL;
     pthread_mutex_lock(&int_mu);
     int_closed = true;                           /* an int_run still queued frees its own lists */
+    for (int k = 0; k < n_hints; k++) free(hints[k].list);
+    n_hints = 0;
     for (int i = 0; i < n_sess; i++) {
         free(sess[i].rbuf); free(sess[i].msg); free(sess[i].obuf);
         sess[i].rbuf = sess[i].msg = NULL; sess[i].obuf = NULL;

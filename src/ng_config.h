@@ -121,6 +121,8 @@ typedef struct {
     int targeted_lookback_secs; /* acquire_targeted_lookback_secs: first since of a new author set */
     char tls_ca_file[256];      /* acquire_tls_ca_file: PEM CA bundle for wss:// ("" = the system bundle) */
     int tls_insecure;           /* acquire_tls_insecure: 1 = do not verify upstream certificates (tests only) */
+    int hinted_relays;          /* acquire_hinted_relays: extra wss:// upstreams from the NIP-65 lists of the authors of interest (0 = off) */
+    int hinted_private;         /* acquire_hinted_private: 1 = hinted relays may resolve to loopback / private addresses (tests, LANs) */
     int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1, default) or only targeted (0) */
 } ng_acquire_t;
 

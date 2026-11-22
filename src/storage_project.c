@@ -350,9 +350,16 @@ ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_
  * most max_authors, ordered by pubkey (stable lists, stable fingerprints).
  * Each goes to the sessions whose relay the author writes to by NIP-65,
  * kind-3 hint or observation; an author with no known relay among them
- * goes to every session (it may be anywhere we can reach). lists[i] is a
- * malloc'd comma-separated run of quoted hex pubkeys (or NULL), counts[i]
- * its length. */
+ * goes to sessions [0, n_all) (the configured upstreams: it may be
+ * anywhere we can reach; hinted sessions after them only get the authors
+ * that name them). lists[i] is a malloc'd comma-separated run of quoted
+ * hex pubkeys (or NULL), counts[i] its length. */
+#define INTEREST_CTE \
+    "WITH r(pk) AS (SELECT DISTINCT unhex(trim(value)) FROM json_each('[\"' || replace(?1, ',', '\",\"') || '\"]')" \
+    "               WHERE length(trim(value)) = 64)," \
+    " i(pk) AS (SELECT pk FROM (SELECT pk FROM r WHERE pk IS NOT NULL UNION SELECT followed FROM follow_edge" \
+    "                          WHERE follower IN (SELECT pk FROM r)) ORDER BY pk LIMIT ?2)"
+
 typedef struct { char *b; size_t n, cap; int count; } sbuf_t;
 static bool sb_add(sbuf_t *s, const char *hex) {
     if (s->n + 68 > s->cap) {
@@ -367,15 +374,12 @@ static bool sb_add(sbuf_t *s, const char *hex) {
     return true;
 }
 
-ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel,
+ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                           char **lists, int *counts) {
-    static const char sql[] =
-        "WITH r(pk) AS (SELECT DISTINCT unhex(trim(value)) FROM json_each('[\"' || replace(?1, ',', '\",\"') || '\"]')"
-        "               WHERE length(trim(value)) = 64),"
-        " i(pk) AS (SELECT pk FROM r WHERE pk IS NOT NULL UNION SELECT followed FROM follow_edge WHERE follower IN (SELECT pk FROM r))"
+    static const char sql[] = INTEREST_CTE
         " SELECT lower(hex(i.pk)),"
         "  (SELECT group_concat(DISTINCT ar.relay_id) FROM author_relay ar WHERE ar.pubkey = i.pk AND ar.direction IN (2, 3))"
-        " FROM i ORDER BY i.pk LIMIT ?2";
+        " FROM i ORDER BY i.pk";
     sbuf_t sb[NG_ACQ_MAX_RELAYS];
     if (n_rel < 0 || n_rel > NG_ACQ_MAX_RELAYS) return NG_E_INVALID;
     memset(sb, 0, sizeof(sb));
@@ -400,10 +404,50 @@ ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t 
                 if (relay_ids[i] == id) { ok = ok && sb_add(&sb[i], hex); placed = true; }
             if (*p == ',') p++; else break;
         }
-        if (!placed) for (int i = 0; i < n_rel; i++) ok = ok && sb_add(&sb[i], hex);
+        if (!placed) for (int i = 0; i < n_all && i < n_rel; i++) ok = ok && sb_add(&sb[i], hex);
     }
     sqlite3_finalize(st);
     if (!ok) { for (int i = 0; i < n_rel; i++) free(sb[i].b); return NG_E_NOMEM; }
     for (int i = 0; i < n_rel; i++) { lists[i] = sb[i].b; counts[i] = sb[i].count; }
     return NG_OK;
+}
+
+/* Hinted upstreams (acquire_hinted_relays): the relays the authors of
+ * interest name as their write relays in NIP-65 lists (evidence 1; kind-3
+ * hints are legacy and shared, observations need a connection first),
+ * ranked by how many of those authors name them. wss:// only (verified
+ * TLS: nothing is sent in clear to a hinted address), not already a
+ * session, fewer than max_failures consecutive failures. Returns the
+ * number written to ids/urls/authors (at most max), -1 on error. */
+int ngdb_hinted(const char *roots_csv, int max_authors, int max_failures, const int64_t *exclude, int n_ex,
+                int max, int64_t *ids, char (*urls)[256], int *authors) {
+    static const char sql[] = INTEREST_CTE
+        " SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n"
+        " FROM i JOIN author_relay ar ON ar.pubkey = i.pk AND ar.direction IN (2, 3) AND ar.evidence_kind = 1"
+        " JOIN relay_source rs ON rs.relay_id = ar.relay_id"
+        " WHERE rs.canonical_url LIKE 'wss://%' AND rs.failures < ?3"
+        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id";
+    sqlite3_stmt *st = NULL;
+    if (max <= 0) return 0;
+    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+        fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, roots_csv, -1, SQLITE_STATIC);
+    sqlite3_bind_int(st, 2, max_authors);
+    sqlite3_bind_int(st, 3, max_failures);
+    int n = 0, rc;
+    while (n < max && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        int64_t id = sqlite3_column_int64(st, 0);
+        const char *url = (const char *) sqlite3_column_text(st, 1);
+        bool skip = !url || strlen(url) >= sizeof urls[0];
+        for (int k = 0; k < n_ex && !skip; k++) skip = exclude[k] == id;
+        if (skip) continue;
+        ids[n] = id;
+        memcpy(urls[n], url, strlen(url) + 1);
+        authors[n] = sqlite3_column_int(st, 2);
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
 }

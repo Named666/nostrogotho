@@ -249,6 +249,8 @@ static const cfg_key_t keys[] = {
     { "acquire_targeted_lookback_secs", K_INT, 0, 365 * 86400,          F(acquire.targeted_lookback_secs) },
     { "acquire_tls_ca_file", K_STR,    0, sizeof(((ng_acquire_t *) 0)->tls_ca_file), F(acquire.tls_ca_file) },
     { "acquire_tls_insecure", K_INT,   0, 1,                             F(acquire.tls_insecure) },
+    { "acquire_hinted_relays", K_INT,  0, NG_ACQ_MAX_RELAYS,             F(acquire.hinted_relays) },
+    { "acquire_hinted_private", K_INT, 0, 1,                             F(acquire.hinted_private) },
     { "acquire_firehose",   K_INT,     0, 1,                             F(acquire.firehose) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
 };

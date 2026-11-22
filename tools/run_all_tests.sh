@@ -28,6 +28,7 @@ run acquire_bad env RELAY_BIN=$B $PY tests/test_acquire_bad.py
 run projections env RELAY_BIN=$B $PY tests/test_projections.py
 run acquire_targeted env RELAY_BIN=$B $PY tests/test_acquire_targeted.py
 run acquire_tls env RELAY_BIN=$B $PY tests/test_acquire_tls.py
+run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py
 run memidx_crash env RELAY_BIN=$B $PY tests/test_memidx_crash.py
 SB=build/ngws_bench_server${2:-}; pkill -f "$SB 9001" 2>/dev/null
 $SB 9001 2 echo >/tmp/echo.log 2>&1 & E=$!; sleep 0.5

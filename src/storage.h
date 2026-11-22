@@ -328,10 +328,15 @@ typedef struct storage_context {
      * 'social' checkpoint; the count applied (max: more may wait), -1 on
      * error (rolled back to before the step). interest: per relay, the
      * authors of interest (roots + their follows) whose relay evidence
-     * names it, or every relay when none does; lists[i] malloc'd. */
+     * names it, or relays [0, n_all) when none does; lists[i] malloc'd.
+     * hinted: relays (not in exclude) where most authors of interest say
+     * they write (NIP-65), wss:// only, fewer than max_failures
+     * consecutive failures; up to max, most authors first. */
     int (*project_step)(int max, int64_t *applied_seq);
-    ng_status_t (*interest)(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel,
+    ng_status_t (*interest)(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                             char **lists, int *counts);
+    int (*hinted)(const char *roots_csv, int max_authors, int max_failures, const int64_t *exclude, int n_ex,
+                  int max, int64_t *ids, char (*urls)[256], int *authors);
 } storage_context_t;
 
 /* ============================================================================

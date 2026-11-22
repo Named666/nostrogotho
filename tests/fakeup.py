@@ -102,3 +102,23 @@ class Upstream:
     def stop(self):
         try: self.ls.close()
         except OSError: pass
+
+
+def test_ca(d):
+    """openssl: a test CA (EC) and a server certificate for DNS:localhost
+    under directory d -> (server ssl.SSLContext, CA PEM path), or None
+    without openssl."""
+    import os, shutil, ssl, subprocess
+    if not shutil.which("openssl"): return None
+    def sh(*a): subprocess.run(a, cwd=d, check=True, capture_output=True)
+    sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "ca.key",
+       "-out", "ca.pem", "-days", "2", "-subj", "/CN=test ca", "-addext", "basicConstraints=critical,CA:TRUE",
+       "-addext", "keyUsage=critical,keyCertSign,cRLSign")
+    sh("openssl", "req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "srv.key",
+       "-out", "srv.csr", "-subj", "/CN=localhost")
+    open(os.path.join(d, "ext.cnf"), "w").write("subjectAltName=DNS:localhost\nextendedKeyUsage=serverAuth\n")
+    sh("openssl", "x509", "-req", "-in", "srv.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+       "-out", "srv.pem", "-days", "2", "-extfile", "ext.cnf")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(os.path.join(d, "srv.pem"), os.path.join(d, "srv.key"))
+    return ctx, os.path.join(d, "ca.pem")
