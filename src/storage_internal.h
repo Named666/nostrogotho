@@ -112,6 +112,7 @@ void ngdb_fts_reset(void);
  * next event seq; a just-inserted seq (rollback bookkeeping); apply the
  * deletes of a committed autocommit statement to the index. */
 bool ngdb_tag_memory(void);
+void ngdb_gen_touch(int kind);   /* change generations: mark an inserted event's kind (writer) */
 uint64_t ngdb_seq_take(void);
 void ngdb_mem_inserted(uint64_t seq);
 void ngdb_mem_settle(void);

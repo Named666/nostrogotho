@@ -148,9 +148,10 @@ bool storage_set_tag_index_mode(bool memory, size_t memory_mb, int snapshot_secs
     return true;
 }
 /* ---- change generations (the response cache, relay_core / qcache.c) ----
- * Every insert into / delete from `event` on the writer connection (TEMP
- * triggers calling ng_touch(kind): admission, replacement, NIP-09, NIP-40
- * expiry, NIP-62, bans - whatever path) marks its kind's bucket; once the
+ * Every insert into `event` (ngdb_gen_touch from the one insert path) and
+ * every delete from it on the writer connection (a TEMP trigger calling
+ * ng_touch(kind): replacement, NIP-09, NIP-40 expiry, NIP-62, bans -
+ * whatever path) marks its kind's bucket; once the
  * transaction is committed (WAL hook: after the commit, data visible to
  * new readers) each marked bucket gets the next value of one global
  * counter. A reader that reads the generation of its kinds BEFORE running
@@ -177,11 +178,19 @@ uint64_t storage_change_gen(const int *kinds, size_t n) {
     return g;
 }
 
-static void sql_touch(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
-    (void) argc;
-    unsigned b = (unsigned) sqlite3_value_int(argv[0]) % GEN_BUCKETS;
+static void gen_mark(int kind) {
+    unsigned b = (unsigned) kind % GEN_BUCKETS;
     gen_touched[b >> 6] |= 1ull << (b & 63);
     gen_any = true;
+}
+
+/* The one insert path (storage_write.c) marks in C: an AFTER INSERT
+ * trigger cost ~2 us per stored event on the writer. */
+void ngdb_gen_touch(int kind) { if (db_gen_on) gen_mark(kind); }
+
+static void sql_touch(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
+    (void) argc;
+    gen_mark(sqlite3_value_int(argv[0]));
     sqlite3_result_null(ctx);
 }
 
@@ -211,7 +220,6 @@ static int gen_wal_hook(void *arg, sqlite3 *db, const char *name, int frames) {
 }
 
 static const char gen_trigger_sql[] =
-    "CREATE TEMP TRIGGER IF NOT EXISTS ng_gen_ins AFTER INSERT ON main.event BEGIN SELECT ng_touch(new.kind); END;"
     "CREATE TEMP TRIGGER IF NOT EXISTS ng_gen_del AFTER DELETE ON main.event BEGIN SELECT ng_touch(old.kind); END;";
 
 /* Whether this database runs the in-memory index (set by init). */

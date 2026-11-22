@@ -232,6 +232,7 @@ storage_put_t ngdb_insert_event(const event_t *ev) {
         return STORAGE_PUT_FAILED;
     }
     if (changes == 0) return STORAGE_PUT_DUPLICATE;   /* ON CONFLICT(id) DO NOTHING */
+    ngdb_gen_touch(ev->kind);
     /* The event row exists: index its tags. A
      * failed tag index fails the insert; the writer rolls the batch back. */
     sqlite3_int64 seq = mem ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
