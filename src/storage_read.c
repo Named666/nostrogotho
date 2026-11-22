@@ -279,6 +279,52 @@ static ng_status_t mem_filter(const filter_t *f, size_t drive, sq_mode_t mode, i
     return st;
 }
 
+/* ------------------------------------------- engagement ranking ---- */
+/* A filter whose search carries "rank:<name>" (NIP-50 extension; see
+ * storage_rank.c): its rows come in the order of that policy's top-K view,
+ * each candidate rechecked against the whole filter by seq (it still
+ * exists, matches kinds / authors / tags / since / until), the search
+ * terms checked on the row (the FTS join per candidate would re-run the
+ * MATCH), and the limit applied after the ranking (NIP-50). */
+static ng_status_t rank_filter(const filter_t *f, int policy, int limit,
+                               send_records_callback_t sender, const char *sub, bool *more) {
+    int64_t *seqs = (int64_t *) malloc((size_t) ngdb_rank_k() * sizeof(int64_t));
+    if (!seqs) return NG_E_NOMEM;
+    int n = ngdb_rank_view(policy, seqs);
+    if (n < 0) { free(seqs); return NG_E_IO; }
+    filter_t fb = *f;
+    fb.search = NULL;
+    sq_query_t q = {0};
+    sq_set_seq_param(true);
+    ng_status_t st = sq_build_mode(&q, &fb, SQ_MODE_ROWS, 1);
+    sq_set_seq_param(false);
+    if (st != NG_OK) { sq_free(&q); free(seqs); return st; }
+    sqlite3_stmt *stmt = prepare_query(&q);
+    if (!stmt) { free(seqs); return NG_E_IO; }
+    bool terms = ng_search_has_terms(f->search);
+    int sent = 0;
+    for (int i = 0; i < n && st == NG_OK; i++) {
+        sqlite3_bind_int64(stmt, 1, (sqlite3_int64) seqs[i]);
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW) {
+            if (!terms || ng_search_match(f->search, sqlite3_column_int(stmt, 3),
+                                          (const char *) sqlite3_column_text(stmt, 5),
+                                          (size_t) sqlite3_column_bytes(stmt, 5))) {
+                if (sent >= limit) { *more = true; sqlite3_reset(stmt); break; }
+                render_row(stmt, sender, sub);
+                sent++;
+            }
+        } else if (rc != SQLITE_DONE) {
+            fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+            st = NG_E_IO;
+        }
+        sqlite3_reset(stmt);
+    }
+    sqlite3_finalize(stmt);
+    free(seqs);
+    return st;
+}
+
 /* ------------------------------------------- authors x kinds top-k --- */
 /* A home feed (hundreds of authors, a few kinds, limit 500) matches every
  * stored event of those authors: SQLite reads them all through
@@ -496,6 +542,14 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
         int limit = !filter->limit_set ? ng_limits.default_limit
                   : filter->limit < ng_limits.max_limit ? filter->limit : ng_limits.max_limit;
 
+        char rname[32];
+        int policy = !do_count && filter->search && ng_search_ext(filter->search, "rank", rname, sizeof rname)
+                   ? ngdb_rank_policy(rname) : -1;
+        if (policy >= 0) {
+            ng_status_t rs = rank_filter(filter, policy, limit, sender, sub, &more);
+            if (rs != NG_OK) return rs;
+            continue;
+        }
         size_t drive = mem_drive(filter);
         if (drive < filter->tags_count) {
             int n = 0;

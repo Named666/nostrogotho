@@ -304,6 +304,23 @@ bool ng_search_has_terms(const char *search) {
     return any;
 }
 
+bool ng_search_ext(const char *search, const char *key, char *out, size_t cap) {
+    const char *p = search ? search : "";
+    size_t kl = key ? strlen(key) : 0;
+    while (*p) {
+        while (*p && space_byte((unsigned char) *p)) p++;
+        const char *w = p;
+        while (*p && !space_byte((unsigned char) *p)) p++;
+        size_t n = (size_t) (p - w);
+        if (n == 0 || !extension_word(w, n) || n <= kl + 1 || memcmp(w, key, kl) != 0 || w[kl] != ':') continue;
+        if (n - kl - 1 >= cap) return false;
+        memcpy(out, w + kl + 1, n - kl - 1);
+        out[n - kl - 1] = '\0';
+        return true;
+    }
+    return false;
+}
+
 typedef struct { char *buf; size_t len, cap; bool oom; } fts_out_t;
 
 static bool fts_append(const char *t, size_t n, void *arg) {

@@ -52,6 +52,8 @@ static const char pj_schema_sql[] =
     "    PRIMARY KEY (target, rel, source)"
     ") WITHOUT ROWID;"
     "CREATE INDEX IF NOT EXISTS event_ref_src ON event_ref(source);"
+    /* engagement windows (storage_rank.c): reactions and reposts by time */
+    "CREATE INDEX IF NOT EXISTS event_ref_eng ON event_ref(created_at) WHERE rel >= 3;"
     "CREATE INDEX IF NOT EXISTS author_relay_ev ON author_relay(evidence_event_id) WHERE evidence_event_id IS NOT NULL;"
     "CREATE INDEX IF NOT EXISTS author_relay_relay ON author_relay(relay_id, direction);";
 

@@ -236,6 +236,10 @@ bool ng_search_has_terms(const char *search);
 /* The FTS5 MATCH expression for search: the terms as quoted strings, ANDed.
  * malloc'd; NULL on OOM or when there are no terms. */
 char *ng_search_fts_query(const char *search);
+/* The value of the first `key:value` extension word of search (NIP-50,
+ * e.g. key "rank"), copied NUL-terminated into out[cap]. false when absent
+ * or longer than cap - 1. */
+bool ng_search_ext(const char *search, const char *key, char *out, size_t cap);
 /* Live match of one event (see above; kind checked too). */
 bool ng_search_match(const char *search, int kind, const char *content, size_t content_len);
 

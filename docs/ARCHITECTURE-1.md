@@ -704,7 +704,18 @@ private / loopback addresses are refused (SSRF guard). Off by default.
 
 ### Phase D — Fast feeds and cache lifecycle
 
-- [ ] Add a deterministic named engagement policy and local top-K view.
+- [x] Add a deterministic named engagement policy and local top-K view.
+      `src/storage_rank.c`: policy "reactors" v1 = distinct non-author
+      pubkeys with a positive kind-7 ("+", "", a short list of positive
+      emoji; "-" and other emoji do not count) or a kind-6/16 repost inside
+      the window, target = last e tag (from event_ref); ties created_at DESC,
+      id ASC. Names reactors-1h / -24h / -7d, asked for with the NIP-50
+      extension word `rank:<name>` in a plain REQ (limit after ranking;
+      unknown names and relays without projections ignore it). View = top
+      1000 seqs per name, refreshed at most every 60 s by one reader
+      (single-flight, partial index event_ref_eng), every candidate
+      rechecked against the whole filter by seq (deleted / expired /
+      replaced events drop out). tests/test_rank.py.
 - [ ] Add viewer-safe TTL response caching and single-flight coalescing.
 - [ ] Add bounded on-demand backfill on cache misses with coverage reporting.
 - [ ] Benchmark warm/cold query latency, ingestion lag, reconnect repair,

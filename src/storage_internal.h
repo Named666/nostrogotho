@@ -65,6 +65,14 @@ ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t 
 int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64_t *exclude, int n_ex,
                 int max, int64_t *ids, char (*urls)[256], int *authors);
 
+/* Engagement top-K views (storage_rank.c): the policy index of a
+ * "rank:<name>" value (-1: unknown or projections off); the view's seqs,
+ * best first, into out[ngdb_rank_k()] (count, -1 on error). */
+int ngdb_rank_policy(const char *name);
+int ngdb_rank_view(int policy, int64_t *out);
+int ngdb_rank_k(void);
+void ngdb_rank_reset(void);
+
 void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, size_t cap);
 
 /* The statement, reset and with bindings cleared; NULL on prepare error. */
