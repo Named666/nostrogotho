@@ -74,7 +74,7 @@ static bool apply_config(const char *service_url, int min_pow, int lower_limit, 
     ng_status_t acq = ng_acquire_check(&cfg.acquire, &n_up);
     if (acq != NG_OK) {
         fprintf(stderr, "invalid acquire settings: %s (acquire = 1 needs 1..acquire_max_connections ws(s):// URLs "
-                        "in acquire_relays, and acquire_reconnect_min_ms <= acquire_reconnect_max_ms)\n",
+                        "in acquire_relays (or bootstrap_relays if that is empty), and acquire_reconnect_min_ms <= acquire_reconnect_max_ms)\n",
                 ng_status_str(acq));
         return false;
     }

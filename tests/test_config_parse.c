@@ -115,8 +115,10 @@ static void test_limits_and_info(void) {
 static void test_acquire(void) {
     ng_config_t c; ng_config_defaults(&c);
     int n = -1; char u[64];
-    CHECK(c.acquire.enabled == 0 && ng_acquire_check(&c.acquire, &n) == NG_OK && n == 0);   /* default off */
-    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(c.acquire.enabled == 0 && c.acquire.repair_secs == 0);
+    CHECK(!strcmp(c.acquire.bootstrap, NG_BOOTSTRAP_RELAYS));
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT); /* off: seed is bootstrap */
+    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT);
     CHECK(ng_config_set(&c, "acquire_relays", " ws://a:7000 ,wss://b.example/x ") == NG_OK);
     CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 2);
     CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "ws://a:7000"));
@@ -130,7 +132,10 @@ static void test_acquire(void) {
     CHECK(ng_config_set(&c, "acquire_relays", "ws://a,") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
     CHECK(ng_config_set(&c, "acquire_relays", "ws://") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
     CHECK(ng_config_set(&c, "acquire_relays", "https://a") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
-    CHECK(ng_config_set(&c, "acquire_relays", "ws://a b") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://a b") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID); /* second token has no scheme */
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://a ws://b") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == 2);
+    CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "ws://a"));
+    CHECK(ng_acquire_relay(&c.acquire, 1, u, sizeof u) && !strcmp(u, "ws://b"));
     CHECK(ng_config_set(&c, "acquire_relays", "ws://a") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_OK);
     CHECK(ng_config_set(&c, "acquire_reconnect_min_ms", "9000") == NG_OK &&
           ng_config_set(&c, "acquire_reconnect_max_ms", "8000") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_RANGE);
@@ -169,10 +174,81 @@ static void test_acquire(void) {
     CHECK(ng_config_set(&c, "projections", "1") == NG_OK && c.projections == 1);
 }
 
+static void test_bootstrap(void) {
+    ng_config_t c; ng_config_defaults(&c);
+    int n = -1; char u[64];
+    static const char *expect[] = {
+        "wss://offchain.pub",
+        "wss://nostr.bitcoiner.social",
+        "wss://relay.ditto.pub",
+        "wss://nostr.data.haus",
+        "wss://freelay.sovbit.host",
+        "wss://relay.angor.io",
+        "wss://relay.nos.social",
+    };
+    CHECK(sizeof expect / sizeof expect[0] == NG_BOOTSTRAP_RELAY_COUNT);
+    CHECK(!strcmp(c.acquire.bootstrap, NG_BOOTSTRAP_RELAYS));
+    CHECK(c.acquire.enabled == 0 && c.acquire.repair_secs == 0);
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT);
+    for (int i = 0; i < NG_BOOTSTRAP_RELAY_COUNT; i++)
+        CHECK(ng_acquire_relay(&c.acquire, i, u, sizeof u) && !strcmp(u, expect[i]));
+    CHECK(!ng_acquire_relay(&c.acquire, NG_BOOTSTRAP_RELAY_COUNT, u, sizeof u));
+
+    /* comma or whitespace separators, spaces around commas trimmed */
+    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example wss://b.example") == NG_OK);
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 2);
+    CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "wss://a.example"));
+    CHECK(ng_acquire_relay(&c.acquire, 1, u, sizeof u) && !strcmp(u, "wss://b.example"));
+    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example, wss://b.example ,wss://c.example") == NG_OK);
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 3);
+    CHECK(ng_acquire_relay(&c.acquire, 2, u, sizeof u) && !strcmp(u, "wss://c.example"));
+
+    /* acquire_relays replaces the seed; it is not merged with bootstrap */
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://127.0.0.1:1") == NG_OK);
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 1);
+    CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "ws://127.0.0.1:1"));
+    CHECK(!ng_acquire_relay(&c.acquire, 1, u, sizeof u));
+
+    /* acquire = 1 with the default bootstrap is valid; empty both is not */
+    ng_config_defaults(&c);
+    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT);
+    CHECK(ng_config_set(&c, "bootstrap_relays", "") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+
+    /* empty tokens, bad scheme, over-long URL, more than NG_ACQ_MAX_RELAYS */
+    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example,,wss://b.example") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example,") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "bootstrap_relays", "https://a.example") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    {
+        char longu[NG_ACQ_MAX_URL + 16];
+        memset(longu, 'x', sizeof longu);
+        memcpy(longu, "wss://", 6);
+        longu[NG_ACQ_MAX_URL + 1] = 0;          /* 256-byte URL */
+        CHECK(ng_config_set(&c, "bootstrap_relays", longu) == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+        longu[NG_ACQ_MAX_URL] = 0;              /* 255-byte URL, host present */
+        CHECK(ng_config_set(&c, "bootstrap_relays", longu) == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == 1);
+    }
+    {
+        char many[NG_ACQ_MAX_RELAYS * 16], *w = many;
+        for (int i = 0; i <= NG_ACQ_MAX_RELAYS; i++) {
+            if (i) *w++ = ' ';
+            w += snprintf(w, 12, "ws://r%d", i);
+        }
+        *w = 0;
+        CHECK(ng_config_set(&c, "acquire", "0") == NG_OK);
+        CHECK(ng_config_set(&c, "bootstrap_relays", many) == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_RANGE); /* cap even when off */
+    }
+    /* a typo in unused bootstrap still fails (both lists are checked) */
+    CHECK(ng_config_set(&c, "bootstrap_relays", "http://x") == NG_OK);
+    CHECK(ng_config_set(&c, "acquire_relays", "ws://127.0.0.1:1") == NG_OK);
+    CHECK(ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+}
+
 int main(void) {
     test_parse_line();
     test_parse_size();
     test_acquire();
+    test_bootstrap();
     test_keys();
     test_load();
     test_limits_and_info();

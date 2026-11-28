@@ -55,6 +55,30 @@ earlier sessions: the sets are at most ~240 events, one round; multi-round
 behaviour with large sets is covered by tests/interop_strfry.py (local strfry)
 and tests/test_nip77.py, not by live relays.
 
+## Compatible list (`bootstrap_relays`)
+
+These seven were verified working with our NIP-77 initiator (read-only; do
+not re-probe them just to refresh this list). They are the default of the
+`bootstrap_relays` config key (comma- or space-separated `wss://` URLs).
+The list is the acquire / NIP-77 repair seed when `acquire_relays` is empty;
+`sync_enabled` and `acquire_repair_secs` stay off by default, so the default
+list opens no connections on its own. An explicit `acquire_relays` list
+replaces it (not merged).
+
+| URL | evidence |
+|---|---|
+| `wss://offchain.pub` | strfry 1.1.3, sessions A/B/C correct (223–226 events) |
+| `wss://nostr.bitcoiner.social` | strfry 1.1.3, A/B/C correct (59–62) |
+| `wss://relay.ditto.pub` | ditto-relay 2.5.2, A/B/C correct (236–239) |
+| `wss://nostr.data.haus` | strfry 1.1.3, A/B correct (7 events; C skipped, small set) |
+| `wss://freelay.sovbit.host` | strfry, A/B correct (6 events) |
+| `wss://relay.angor.io` | strfry 1.1.3, A/B correct (2 events) |
+| `wss://relay.nos.social` | strfry 1.0.3; one NEG-OPEN got `NEG-MSG 6100000200` in 0.25 s (feature on; 77 hidden by a custom nips list). Not a full A/B/C session. |
+
+Not included: purplepag.es (lists 77, no NEG-OPEN implementation), nostr21.com
+(WebSocket upgrade failed), relay.mostr.pub (redirects to ditto with an
+`https://` URI), damus / nos.lol / primal / nostr.mom (feature off or WS 503),
+or 0.9.6 relays (obsolete 5-element dialect).
 
 ## Why the big strfry relays do not list 77 (2026-11-28, America/Chicago)
 

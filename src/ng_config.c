@@ -93,6 +93,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
     cfg->acquire.firehose = 1;
     cfg->acquire.fetch_misses = 1;
+    snprintf(cfg->acquire.bootstrap, sizeof cfg->acquire.bootstrap, "%s", NG_BOOTSTRAP_RELAYS);
     cfg->acquire.repair_secs = 0;
     cfg->acquire.repair_window_secs = 86400;
     cfg->acquire.repair_max_items = 100000;
@@ -113,31 +114,75 @@ static bool list_item(const char *list, int i, const char **b, size_t *n) {
     }
 }
 
+/* i-th token of a comma- or whitespace-separated URL list, trimmed.
+ * A comma with only spaces around it, or a trailing comma, is an empty
+ * entry (*n == 0, return true) so the caller can reject it. Runs of
+ * whitespace alone are separators, not empty entries. */
+static bool url_list_item(const char *list, int i, const char **b, size_t *n) {
+    const char *p = list ? list : "";
+    int k = 0;
+    for (;;) {
+        while (isspace((unsigned char) *p)) p++;
+        if (*p == ',') {                        /* leading / consecutive comma: empty */
+            if (k == i) { *b = p; *n = 0; return true; }
+            k++; p++;
+            continue;
+        }
+        if (!*p) return false;
+        const char *s = p;
+        while (*p && *p != ',' && !isspace((unsigned char) *p)) p++;
+        size_t len = (size_t) (p - s);
+        if (k == i) { *b = s; *n = len; return true; }
+        k++;
+        while (isspace((unsigned char) *p)) p++;
+        if (*p == ',') {
+            p++;
+            const char *t = p;
+            while (isspace((unsigned char) *t)) t++;
+            if (!*t) {                          /* trailing comma: empty after last token */
+                if (k == i) { *b = p; *n = 0; return true; }
+                return false;
+            }
+        }
+    }
+}
+
+/* acquire_relays if it has a non-blank entry, otherwise bootstrap_relays. */
+static const char *acquire_seed(const ng_acquire_t *a) {
+    const char *p = a->relays;
+    while (isspace((unsigned char) *p)) p++;
+    return *p ? a->relays : a->bootstrap;
+}
+
+static ng_status_t check_url_list(const char *list, int *n_out) {
+    int n = 0;
+    for (;;) {
+        const char *b; size_t len;
+        if (!url_list_item(list, n, &b, &len)) break;
+        if (len == 0) return NG_E_INVALID;
+        if (n >= NG_ACQ_MAX_RELAYS || len > NG_ACQ_MAX_URL) return n >= NG_ACQ_MAX_RELAYS ? NG_E_RANGE : NG_E_INVALID;
+        size_t sch = !strncmp(b, "ws://", 5) ? 5 : !strncmp(b, "wss://", 6) ? 6 : 0;
+        if (!sch || len <= sch) return NG_E_INVALID;
+        n++;
+    }
+    if (n_out) *n_out = n;
+    return NG_OK;
+}
+
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap) {
     const char *b; size_t n;
-    if (!list_item(a->relays, i, &b, &n) || n >= cap) return false;
+    if (!url_list_item(acquire_seed(a), i, &b, &n) || n == 0 || n >= cap) return false;
     memcpy(out, b, n); out[n] = '\0';
     return true;
 }
 
 ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays) {
-    int n = 0;
-    const char *p = a->relays;
-    while (isspace((unsigned char) *p)) p++;
-    if (*p) {                                   /* every entry must be a URL */
-        for (;; n++) {
-            const char *b; size_t len;
-            if (!list_item(a->relays, n, &b, &len)) {
-                const char *c = a->relays;      /* past the last entry, or an empty one? */
-                for (int k = 0; k < n && c; k++) { c = strchr(c, ','); if (c) c++; }
-                if (c) return NG_E_INVALID;
-                break;
-            }
-            size_t sch = !strncmp(b, "ws://", 5) ? 5 : !strncmp(b, "wss://", 6) ? 6 : 0;
-            if (!sch || len <= sch) return NG_E_INVALID;
-            for (size_t k = 0; k < len; k++) if (isspace((unsigned char) b[k])) return NG_E_INVALID;
-        }
-    }
+    int n_boot = 0, n_acq = 0;
+    ng_status_t st = check_url_list(a->bootstrap, &n_boot);
+    if (st != NG_OK) return st;
+    st = check_url_list(a->relays, &n_acq);
+    if (st != NG_OK) return st;
+    int n = n_acq ? n_acq : n_boot;
     if (n_relays) *n_relays = n;
     for (int i = 0;; i++) {                     /* acquire_interest: 64-hex pubkeys */
         const char *b; size_t len;
@@ -253,6 +298,7 @@ static const cfg_key_t keys[] = {
     { "ban_file",           K_STR,     0, sizeof(((ng_policy_t *) 0)->ban_file), F(policy.ban_file) },
     { "trusted_proxies",    K_STR,     0, sizeof(((ng_policy_t *) 0)->trusted_proxies), F(policy.trusted_proxies) },
     { "acquire",            K_INT,     0, 1,                           F(acquire.enabled) },
+    { "bootstrap_relays",   K_STR,     0, sizeof(((ng_acquire_t *) 0)->bootstrap), F(acquire.bootstrap) },
     { "acquire_relays",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
     { "acquire_relay",      K_APPEND,  0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
     { "acquire_filter",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->filter), F(acquire.filter) },

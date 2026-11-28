@@ -71,7 +71,9 @@ for text, valid, explicit in [
     ("listen_backlog = 0\n", False, True),
     ("acquire = 0\n", True, True),
     ("acquire_relays = ws://127.0.0.1:1\n", True, True),   # listed but off: no connection
-    ("acquire = 1\n", False, True),                        # on without relays
+    ("acquire = 1\nbootstrap_relays =\n", False, True),    # on without any seed
+    ("acquire = 1\nbootstrap_relays = ws://127.0.0.1:1\n", True, True),  # bootstrap only; do not use the public default in tests
+    ("acquire = 1\nbootstrap_relays = wss://a.example wss://b.example\nacquire_max_connections = 2\n", True, True),
     ("acquire = 1\nacquire_relays = http://x\n", False, True),
     ("acquire = 2\n", False, True),
     ("acquire_relays = ws://a, ,ws://b\n", False, True),   # empty entry
@@ -80,4 +82,4 @@ for text, valid, explicit in [
      "acquire_relays = wss://r.example\n", False, True),
 ]:
     check(text, valid, explicit)
-print("PASS: 27 runtime config startup cases")
+print("PASS: 29 runtime config startup cases")

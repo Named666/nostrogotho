@@ -47,3 +47,7 @@ author-interval range-sync semantics possible (spec section 15).
 `sync_max_items` (500000), `sync_idle_secs` (60), `sync_frame_limit` (60000).
 NIP-42 follows the relays the owner named (see chord-progress.txt DECISION):
 `nip42 = 1` default (lazy challenge), `2` on connect, `0` off.
+`bootstrap_relays` defaults to the seven NIP-77-compatible relays in
+docs/NIP77-LIVE.md and is the acquire / repair seed when `acquire_relays`
+is empty; `sync_enabled = 0` and `acquire_repair_secs = 0` stay off, so
+the default list is not contacted until the operator turns one of those on.

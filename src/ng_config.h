@@ -105,10 +105,21 @@ typedef struct {
  * events from a small operator-configured relay set and admits them through
  * the normal pipeline. Off by default; with acquire = 0 nothing below is used
  * and the relay behaves exactly as without these keys. */
-#define NG_ACQ_MAX_RELAYS 64    /* acquire_max_connections upper bound */
+#define NG_ACQ_MAX_RELAYS 64    /* acquire_max_connections / list cap */
+#define NG_ACQ_MAX_URL 255      /* one ws(s):// entry in a relay list */
+/* Default of bootstrap_relays: NIP-77-compatible relays verified in
+ * docs/NIP77-LIVE.md (read-only). Consumed as the acquire / repair seed
+ * only when acquire = 1 or acquire_repair_secs > 0 and acquire_relays is
+ * empty; those knobs stay off by default. */
+#define NG_BOOTSTRAP_RELAYS \
+    "wss://offchain.pub,wss://nostr.bitcoiner.social,wss://relay.ditto.pub," \
+    "wss://nostr.data.haus,wss://freelay.sovbit.host,wss://relay.angor.io," \
+    "wss://relay.nos.social"
+#define NG_BOOTSTRAP_RELAY_COUNT 7
 typedef struct {
     int enabled;                /* acquire: 0 = off (default), 1 = on */
-    char relays[NG_ACQ_MAX_RELAYS * 64]; /* acquire_relays (replace) / acquire_relay (append one): comma-separated URLs */
+    char relays[NG_ACQ_MAX_RELAYS * 64]; /* acquire_relays (replace) / acquire_relay (append one): comma- or space-separated URLs */
+    char bootstrap[NG_ACQ_MAX_RELAYS * 64]; /* bootstrap_relays: default seed when relays is empty */
     char filter[480];           /* acquire_filter: NIP-01 filter JSON sent upstream ("" = all kinds) */
     int max_connections;        /* acquire_max_connections: upstream sockets (and relays) */
     int max_subs_per_relay;     /* acquire_max_subs_per_relay: open upstream REQs per relay */
@@ -138,13 +149,17 @@ typedef struct {
 } ng_acquire_t;
 
 /* Cross-key check of the acquire block (pure): NG_OK when off, or when on
- * with 1..max_connections relay URLs, each ws:// or wss:// with a host and
- * no spaces, and reconnect_min_ms <= reconnect_max_ms. NG_E_INVALID or
- * NG_E_RANGE otherwise. *n_relays (may be NULL) gets the URL count. */
+ * with 1..max_connections seed URLs, each ws:// or wss:// with a host,
+ * at most NG_ACQ_MAX_URL bytes, and reconnect_min_ms <= reconnect_max_ms.
+ * The seed is acquire_relays if it has any entry, otherwise bootstrap_relays.
+ * Both lists are validated (empty is fine). More than NG_ACQ_MAX_RELAYS
+ * entries is NG_E_RANGE even when off. *n_relays (may be NULL) gets the
+ * effective seed count. */
 ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays);
 
-/* Copy the i-th URL of a->relays (0-based, trimmed) into out. false when
- * there is no such entry or it does not fit. */
+/* Copy the i-th URL of the effective seed (acquire_relays if set, else
+ * bootstrap_relays; 0-based, trimmed) into out. false when there is no
+ * such entry or it does not fit. */
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
 
 #define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
