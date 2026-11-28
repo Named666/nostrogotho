@@ -28,7 +28,7 @@ author-interval range-sync semantics possible (spec section 15).
 | T02 | test_core invalid id/sig, test_acquire_bad | - |
 | T03 | test_durability (SIGKILL), tools/fsync_check | power loss not tested |
 | T04 | dedupe tests, test_acquire, test_provenance (history and live from three upstreams, local-first then upstream copies: one row, one EVENT, three event_source rows) | - |
-| T05 | test_nips EOSE/limits, test_fetch | concurrent history/commit race test |
+| T05 | test_nips EOSE/limits, test_fetch, test_handoff (24 subscribers opened during a 3000-event commit stream: no gap at EOSE, per-filter limits; boundary overlap is at-least-once and reported) | - |
 | T06 | test_core CLOSE/reuse | upstream ref release |
 | T07 | - | gap |
 | T08 | test_acquire_bad, acquire backoff | deadline/queue budget assertions |
