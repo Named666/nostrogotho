@@ -41,6 +41,7 @@ run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py
 run rebind env RELAY_BIN=$B $PY tests/test_rebind.py
 run fetch env RELAY_BIN=$B $PY tests/test_fetch.py
 run metrics env RELAY_BIN=$B $PY tests/test_metrics.py
+run export env RELAY_BIN=$B $PY tests/test_export.py
 run sub_release env RELAY_BIN=$B $PY tests/test_sub_release.py
 run interest_share env RELAY_BIN=$B $PY tests/test_interest_share.py
 run backup env RELAY_BIN=$B $PY tests/test_backup.py

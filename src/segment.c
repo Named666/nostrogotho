@@ -318,6 +318,7 @@ static bool imp_started;
 static ng_atomic_bool imp_stop;
 static ng_atomic_ullong imp_ok, imp_dup, imp_rej, imp_sent;
 static char imp_dir[4096], imp_expect[65];
+static bool imp_jsonl;              /* --import: imp_dir is a JSONL file ("-" = stdin) */
 static imp_conn_t *imp_c;
 
 #define IMP_INFLIGHT 512
@@ -359,6 +360,30 @@ static bool imp_feed(const char *json, size_t len, void *arg) {
     return true;
 }
 
+/* One event object per line (strfry export / --export format), blank
+ * lines skipped. Ids, signatures and policy are checked by the normal
+ * admission path, so a bad line is just counted as rejected. */
+static ng_status_t jsonl_feed(const char *path, const char **why) {
+    FILE *f = strcmp(path, "-") == 0 ? stdin : fopen(path, "rb");
+    if (!f) { *why = "cannot open"; return NG_E_IO; }
+    char *line = NULL;
+    size_t cap = 0;
+    ssize_t n;
+    ng_status_t st = NG_OK;
+    while ((n = getline(&line, &cap, f)) > 0) {
+        while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' ' || line[n - 1] == '\t')) n--;
+        size_t s0 = 0;
+        while ((ssize_t) s0 < n && (line[s0] == ' ' || line[s0] == '\t')) s0++;
+        if ((ssize_t) s0 == n) continue;
+        if (line[s0] != '{') { ng_atomic_fetch_add(&imp_rej, 1); continue; }
+        if (!imp_feed(line + s0, (size_t) n - s0, NULL)) { *why = "stopped"; st = NG_E_AGAIN; break; }
+    }
+    if (st == NG_OK && ferror(f)) { *why = "read error"; st = NG_E_IO; }
+    free(line);
+    if (f != stdin) fclose(f);
+    return st;
+}
+
 static void *imp_run(void *arg) {
     (void) arg;
 #ifdef __linux__
@@ -366,26 +391,37 @@ static void *imp_run(void *arg) {
 #endif
     segment_info_t info;
     const char *why = NULL;
-    ng_status_t st = segment_verify(imp_dir, imp_expect, &info, imp_feed, NULL, &why);
+    ng_status_t st;
+    if (imp_jsonl) st = jsonl_feed(imp_dir, &why);
+    else st = segment_verify(imp_dir, imp_expect, &info, imp_feed, NULL, &why);
     while (ng_atomic_load(&imp_c->inflight) > 0 && !ng_atomic_load(&imp_stop)) {
         struct timespec ts = { 0, 2000000 };
         nanosleep(&ts, NULL);
     }
-    fprintf(stderr, "segment: %s %s: sent=%llu imported=%llu duplicate=%llu rejected=%llu%s%s\n",
-            st == NG_OK ? "imported" : "import stopped", imp_dir,
+    fprintf(stderr, "%s: %s %s: sent=%llu imported=%llu duplicate=%llu rejected=%llu%s%s\n",
+            imp_jsonl ? "import" : "segment", st == NG_OK ? "imported" : "import stopped", imp_dir,
             (unsigned long long) ng_atomic_load(&imp_sent), (unsigned long long) ng_atomic_load(&imp_ok),
             (unsigned long long) ng_atomic_load(&imp_dup), (unsigned long long) ng_atomic_load(&imp_rej),
             why ? ": " : "", why ? why : "");
     return NULL;
 }
 
+static bool imp_begin(const char *dir, const char *expect, bool jsonl);
 static char req_dir[4096], req_expect[65];
 void segment_import_request(const char *dir, const char *expect) {
     snprintf(req_dir, sizeof req_dir, "%s", dir ? dir : "");
     snprintf(req_expect, sizeof req_expect, "%s", expect ? expect : "");
 }
-bool segment_import_requested(void) { return req_dir[0] != '\0'; }
-bool segment_import_begin(void) { return segment_import_start(req_dir, req_expect); }
+static char req_jsonl[4096];
+void jsonl_import_request(const char *path) { snprintf(req_jsonl, sizeof req_jsonl, "%s", path ? path : ""); }
+bool segment_import_requested(void) { return req_dir[0] != '\0' || req_jsonl[0] != '\0'; }
+bool segment_import_begin(void) {
+    if (req_jsonl[0]) {
+        fprintf(stderr, "import: %s: ingesting through the normal admission path\n", req_jsonl);
+        return imp_begin(req_jsonl, "", true);
+    }
+    return segment_import_start(req_dir, req_expect);
+}
 
 bool segment_import_start(const char *dir, const char *expect) {
     segment_info_t info;
@@ -397,15 +433,20 @@ bool segment_import_start(const char *dir, const char *expect) {
     }
     fprintf(stderr, "segment: %s verified: manifest %s, shard %u/%d, %zu events in %zu pieces, q0=%lld\n",
             dir, info.manifest_sha256, info.shard, info.bits, info.events, info.pieces, info.q0);
+    return imp_begin(dir, info.manifest_sha256, false);   /* the verified manifest, not a later swap */
+}
+
+static bool imp_begin(const char *dir, const char *expect, bool jsonl) {
     snprintf(imp_dir, sizeof imp_dir, "%s", dir);
-    snprintf(imp_expect, sizeof imp_expect, "%s", info.manifest_sha256);   /* the verified one, not a later swap */
+    snprintf(imp_expect, sizeof imp_expect, "%s", expect);
+    imp_jsonl = jsonl;
     imp_conn_t *c = (imp_conn_t *) calloc(1, sizeof *c);
     if (!c) return false;
     c->c.base.id = ((uint64_t) 1 << 62) - 1;
     c->c.base.ops = &ic_ops;
     c->c.base.shard = 0;
     ng_atomic_init(&c->c.base.refs, 1);
-    snprintf(c->c.base.peer, sizeof(c->c.base.peer), "segment");
+    snprintf(c->c.base.peer, sizeof(c->c.base.peer), jsonl ? "import" : "segment");
     if (!ngb_queue_open_direct(&c->c)) { free(c); return false; }
     imp_c = c;
     ng_atomic_store(&imp_stop, false);

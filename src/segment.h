@@ -62,6 +62,10 @@ bool segment_import_start(const char *dir, const char *expect);
  * its workers and writer run (segment_import_begin). */
 void segment_import_request(const char *dir, const char *expect);
 bool segment_import_requested(void);
+/* --import file.jsonl ("-" = stdin): one event per line (strfry export /
+ * --export format), ingested while serving through the normal admission
+ * path (ids, signatures, policy, replaceable/deletion rules). */
+void jsonl_import_request(const char *path);
 bool segment_import_begin(void);
 /* Wait for the import to finish (or stop it at shutdown) and log a line:
  * "segment: imported=.. duplicate=.. rejected=..". */

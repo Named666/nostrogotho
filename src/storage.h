@@ -1,6 +1,7 @@
 #ifndef STORAGE_H_
 #define STORAGE_H_
 
+#include <stdio.h>
 #include "nostrogotho.h"
 #include "ng_status.h"
 #include <stdbool.h>
@@ -424,6 +425,10 @@ void storage_context_init_sqlite3(storage_context_t *ctx);
  * database (remove its -wal / -shm), start. NG_E_INVALID when out exists,
  * NG_E_IO on a database error (*why names it). */
 ng_status_t storage_sqlite_backup(const char *db, const char *out, long long *events, const char **why);
+/* Export every stored event as one NIP-01 event JSON object per line
+ * (JSONL, oldest first; the format of strfry export / import), from one
+ * read snapshot (also while a relay serves the database). */
+ng_status_t storage_sqlite_export(const char *db, FILE *out, long long *events, const char **why);
 /* Read-only check: PRAGMA integrity_check (ok) and the event count. */
 ng_status_t storage_sqlite_check(const char *db, long long *events, const char **why);
 

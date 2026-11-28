@@ -177,6 +177,7 @@ int main(int argc, const char **argv) {
     int min_pow = -1, lower_limit = -1, upper_limit = -1;     /* -1: from the config */
     const char *seg_export = NULL, *seg_verify = NULL, *seg_import = NULL, *seg_shard = NULL, *seg_expect = NULL;
     const char *backup_out = NULL;
+    bool export_jsonl = false;
     bool check_db = false;
 
     if ((getenv("MIN_POW_DIFFICULTY") && (!parse_int(getenv("MIN_POW_DIFFICULTY"), &min_pow) || min_pow < 0)) ||
@@ -216,6 +217,10 @@ int main(int argc, const char **argv) {
             seg_import = argv[++i];
         } else if (strcmp(argv[i], "--backup") == 0 && i + 1 < argc) {
             backup_out = argv[++i];
+        } else if (strcmp(argv[i], "--import") == 0 && i + 1 < argc) {
+            jsonl_import_request(argv[++i]);
+        } else if (strcmp(argv[i], "--export") == 0) {
+            export_jsonl = true;
         } else if (strcmp(argv[i], "--check-db") == 0) {
             check_db = true;
         } else if (strcmp(argv[i], "--shard") == 0 && i + 1 < argc) {
@@ -239,6 +244,10 @@ int main(int argc, const char **argv) {
             printf("  --backup file                  Online consistent copy of the database (also while a relay\n"
                    "                                 serves it), integrity-checked, then exit\n");
             printf("  --check-db                     integrity_check + event count of the database, then exit\n");
+            printf("  --export                       Every stored event as JSONL on stdout (strfry import format;\n"
+                   "                                 one read snapshot, also while a relay serves it), then exit\n");
+            printf("  --import file                  Ingest a JSONL event file (\"-\" = stdin; strfry export format)\n"
+                   "                                 while serving, through the normal admission path\n");
             printf("  --help       Show this help message\n");
             return 0;
         } else {
@@ -247,6 +256,15 @@ int main(int argc, const char **argv) {
         }
     }
 
+    if (export_jsonl) {
+        const char *db = db_path ? db_path : "./nostrogotho.sqlite", *why = "";
+        long long n = 0;
+        ng_status_t st = storage_sqlite_export(db, stdout, &n, &why);
+        if (fflush(stdout) != 0 && st == NG_OK) { st = NG_E_IO; why = "write error"; }
+        if (st != NG_OK) { fprintf(stderr, "export failed: %s\n", why); return 1; }
+        fprintf(stderr, "export: %lld events\n", n);
+        return 0;
+    }
     if (backup_out || check_db) {
         const char *db = db_path ? db_path : "./nostrogotho.sqlite", *why = "";
         long long n = 0;

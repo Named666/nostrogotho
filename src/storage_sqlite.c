@@ -965,6 +965,57 @@ static ng_status_t check_conn(sqlite3 *db, long long *events, const char **why) 
     return rc;
 }
 
+/* JSON string body with NIP-01's escapes (\" \\ \n \r \t \b \f; other
+ * control characters as \u00XX); everything else byte for byte. */
+static void put_json_str(FILE *o, const unsigned char *s, int n) {
+    for (int i = 0; i < n; i++) {
+        unsigned char c = s[i];
+        switch (c) {
+        case '"': fputs("\\\"", o); break;
+        case '\\': fputs("\\\\", o); break;
+        case '\n': fputs("\\n", o); break;
+        case '\r': fputs("\\r", o); break;
+        case '\t': fputs("\\t", o); break;
+        case '\b': fputs("\\b", o); break;
+        case '\f': fputs("\\f", o); break;
+        default:
+            if (c < 0x20) fprintf(o, "\\u%04x", c);
+            else fputc(c, o);
+        }
+    }
+}
+
+ng_status_t storage_sqlite_export(const char *path, FILE *out, long long *events, const char **why) {
+    static char msg[256];
+    sqlite3 *db = NULL;
+    *events = 0; *why = "cannot open the database";
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK) { sqlite3_close_v2(db); return NG_E_IO; }
+    sqlite3_busy_timeout(db, 5000);
+    register_fns(db);
+    sqlite3_stmt *st = NULL;
+    ng_status_t rc = NG_E_IO;
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT lower(hex(id)), lower(hex(pubkey)), created_at, kind, tags, content, lower(hex(sig))"
+                               " FROM event ORDER BY created_at, id", -1, &st, NULL) == SQLITE_OK) {
+        int s;
+        while ((s = sqlite3_step(st)) == SQLITE_ROW) {
+            const char *tags = (const char *) sqlite3_column_text(st, 4);
+            fprintf(out, "{\"id\":\"%s\",\"pubkey\":\"%s\",\"created_at\":%lld,\"kind\":%d,\"tags\":%s,\"content\":\"",
+                    (const char *) sqlite3_column_text(st, 0), (const char *) sqlite3_column_text(st, 1),
+                    (long long) sqlite3_column_int64(st, 2), sqlite3_column_int(st, 3), tags && *tags ? tags : "[]");
+            put_json_str(out, sqlite3_column_text(st, 5), sqlite3_column_bytes(st, 5));
+            fprintf(out, "\",\"sig\":\"%s\"}\n", (const char *) sqlite3_column_text(st, 6));
+            (*events)++;
+        }
+        if (s == SQLITE_DONE && !ferror(out)) rc = NG_OK;
+    }
+    if (rc != NG_OK) { snprintf(msg, sizeof msg, "export: %s", ferror(out) ? "write error" : sqlite3_errmsg(db)); *why = msg; }
+    sqlite3_finalize(st);
+    sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    sqlite3_close_v2(db);
+    return rc;
+}
+
 ng_status_t storage_sqlite_check(const char *path, long long *events, const char **why) {
     sqlite3 *db = NULL;
     *events = 0; *why = "cannot open the database";
