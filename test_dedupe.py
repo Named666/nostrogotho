@@ -117,7 +117,10 @@ async def t_replaceable(sk, kind):
     for e in (new1, old, new2, new1):                 # one pipelined burst -> one batch
         await p.send(json.dumps(["EVENT", e]))
     res = await oks(p, 4)
-    check(f"kind {kind} race: 4 OK true", len(res) == 4 and all(m[2] for m in res), str([(m[1][:6], m[3][:12]) for m in res]))
+    # superseded versions are refused "replaced:" (NIP-01); the winner and exact resends are OK true
+    check(f"kind {kind} race: 4 OKs, winner true, losers 'replaced:'",
+          len(res) == 4 and any(m[1] == winner["id"] and m[2] for m in res)
+          and all(m[2] or m[3].startswith("replaced:") for m in res), str([(m[1][:6], m[2], m[3][:12]) for m in res]))
     left = rows("SELECT lower(hex(id)) FROM event WHERE pubkey=unhex(?) AND kind=?", pk, kind)
     check(f"kind {kind} race: one row, newest + lowest id wins", left == [(winner["id"],)], str(left))
     got = await collect(subs[0], 1.0, lambda m: m[0] == "EVENT")
@@ -125,7 +128,7 @@ async def t_replaceable(sk, kind):
     check(f"kind {kind} race: loser 'old' never broadcast", old["id"] not in ids and winner["id"] in ids and len(ids) == len(set(ids)), str(len(ids)))
     await p.send(json.dumps(["EVENT", old]))
     r = await oks(p, 1)
-    check(f"kind {kind}: older version later -> OK true duplicate:", r and r[0][2] and r[0][3].startswith("duplicate:"), str(r))
+    check(f"kind {kind}: older version later -> OK false replaced:", r and not r[0][2] and r[0][3].startswith("replaced:"), str(r))
     for w in subs + [p]: await w.close()
 
 async def t_addressable(sk):
@@ -139,7 +142,10 @@ async def t_addressable(sk):
     p = await conn()
     for e in (a2, b1, a1, n1, e1): await p.send(json.dumps(["EVENT", e]))
     res = await oks(p, 5)
-    check("addressable: 5 OK true", len(res) == 5 and all(m[2] for m in res), str([m[3] for m in res]))
+    # a1 arrives after a2: superseded -> OK false "replaced:"; everything else is stored
+    check("addressable: 5 OKs, only the superseded a1 is 'replaced:'",
+          len(res) == 5 and sorted(m[1] for m in res if not m[2]) == [a1["id"]]
+          and all(m[3].startswith("replaced:") for m in res if not m[2]), str([(m[2], m[3]) for m in res]))
     left = sorted(r[0] for r in rows("SELECT lower(hex(id)) FROM event WHERE pubkey=unhex(?) AND kind=30000", pk))
     check("addressable: newest per d-tag (a2, b1, empty-d)", left == sorted([a2["id"], b1["id"], e1["id"]]), str(len(left)))
     await p.close()

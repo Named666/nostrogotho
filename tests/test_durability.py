@@ -34,8 +34,14 @@ check("events acknowledged before the kill", len(acked) > 1000, len(acked))
 r.log.close(); r.start()
 w = WS(r.port); ids = sorted(acked); found = 0
 for i in range(0, len(ids), 200):
-    evs, end = w.req(f"q{i}", {"ids": ids[i:i + 200], "limit": 500}); w.send(["CLOSE", f"q{i}"])
-    found += len(evs)
+    # generous timeout: under TSan a cold read-back after restart once took
+    # > 5 s and the whole 200-id chunk was miscounted as lost (gate L; the
+    # database held every acknowledged event)
+    for attempt in range(3):
+        evs, end = w.req(f"q{i}.{attempt}", {"ids": ids[i:i + 200], "limit": 500}, timeout=30)
+        w.send(["CLOSE", f"q{i}.{attempt}"])
+        if end and end[0] == "EOSE": break
+    found += len({e["id"] for e in evs} & set(ids[i:i + 200]))
 check("every acknowledged event survived SIGKILL", found == len(ids), f"{found}/{len(ids)}")
 evs, end = w.req("t", {"#t": ["dur"], "limit": 1}, verb="COUNT")
 check("tag index consistent with the events", end and end[0] == "COUNT" and end[2]["count"] >= len(ids), end)
