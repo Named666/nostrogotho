@@ -127,7 +127,7 @@ static void pgo_flags(Cmd *cmd)
     SRC_FOLDER"ngb_writer.c", SRC_FOLDER"relay_wire.c", SRC_FOLDER"dedupe.c", \
     SRC_FOLDER"json_lite.c", SRC_FOLDER"crypto.c", SRC_FOLDER"storage_sqlite.c", \
     SRC_FOLDER"storage_write.c", SRC_FOLDER"memidx.c", SRC_FOLDER"storage_query.c", SRC_FOLDER"storage_read.c", \
-    SRC_FOLDER"storage_acquire.c", SRC_FOLDER"acquire.c", SRC_FOLDER"acquire_tls.c", SRC_FOLDER"storage_project.c", SRC_FOLDER"storage_rank.c", SRC_FOLDER"projector.c", SRC_FOLDER"qcache.c", SRC_FOLDER"ring.c", SRC_FOLDER"segment.c", \
+    SRC_FOLDER"storage_acquire.c", SRC_FOLDER"acquire.c", SRC_FOLDER"acquire_tls.c", SRC_FOLDER"storage_project.c", SRC_FOLDER"storage_rank.c", SRC_FOLDER"projector.c", SRC_FOLDER"qcache.c", SRC_FOLDER"ring.c", SRC_FOLDER"segment.c", SRC_FOLDER"negentropy.c", \
     SRC_FOLDER"storage_vfs.c", SRC_FOLDER"ratelimit.c", \
     SRC_FOLDER"nostrogotho.c", SRC_FOLDER"json_util.c", \
     SRC_FOLDER"schnorr_batch.c" /* includes the vendored secp256k1.c TU (as a system header) */
@@ -237,6 +237,17 @@ int main(void)
     nob_cc_output(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngload%s", suffix));
     nob_cc_inputs(&cmd, "tools/ngload.c");
     nob_cmd_append(&cmd, "-lpthread", "-lm");
+    if (!cmd_run(&cmd)) return 1;
+
+    /* negentropy line-protocol harness (tests/test_negentropy.py, the
+     * hoytech/negentropy reference harness protocol) */
+    common_flags(&cmd);
+    nob_cc_output(&cmd, nob_temp_sprintf(BUILD_FOLDER"neg_harness%s", suffix));
+    nob_cc_inputs(&cmd, "tools/neg_harness.c", SRC_FOLDER"negentropy.c", SRC_FOLDER"crypto.c",
+                  SRC_FOLDER"json_lite.c", SRC_FOLDER"schnorr_batch.c",
+                  THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c",
+                  THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c");
+    nob_cmd_append(&cmd, "-lpthread");
     if (!cmd_run(&cmd)) return 1;
     return 0;
 }

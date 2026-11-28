@@ -26,6 +26,24 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
 - Update: replace src/ and inc/, regenerate bearssl_sources.h
   (`find thirdparty/bearssl/src -name '*.c' | sort`), update the hash above.
 
+## Negentropy (ported, not vendored)
+- src/negentropy.c / .h are a C99 port of https://github.com/hoytech/negentropy
+  (C++ reference, commit fe0bb8a), Copyright (c) 2023 Doug Hoyte, MIT license:
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions: The above copyright
+  notice and this permission notice shall be included in all copies or
+  substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS",
+  WITHOUT WARRANTY OF ANY KIND.
+- tools/neg_harness.c speaks the reference test harness line protocol;
+  tests/test_negentropy.py checks byte-identical transcripts against the JS
+  and C++ reference harnesses (NEG_REF_DIR, NEG_CPP) and, without them,
+  against tests/data/negentropy_ref_transcripts.json recorded from them.
+
 thirdparty/nips is still a gitlink to the NIPs spec fork (not needed to build).
 
 ## uSockets
