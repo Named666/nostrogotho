@@ -1,7 +1,7 @@
 """A tiny in-process upstream relay for acquisition tests: answers REQ from
 a fixed event list by authors / kinds / since / until / limit, then EOSE;
 records every client message. Unmasked server frames, thread per socket."""
-import base64, hashlib, json, socket, struct, threading
+import base64, hashlib, json, socket, struct, threading, time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -43,6 +43,7 @@ class Upstream:
         self.events = list(events); self.msgs = []; self.conns = 0; self.tls = tls
         self.live = []; self.tls_errors = []
         self.mute = set()          # sub ids this upstream never answers (a hung source)
+        self.delay = {}            # sub id -> seconds to wait before answering (a slow source)
         if tls:
             self.ls = socket.socket(socket.AF_INET6); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self.ls.bind(("::1", 0))
@@ -89,6 +90,7 @@ class Upstream:
                 if op != 1: continue
                 m = json.loads(p); self.msgs.append(m)
                 if m[0] != "REQ" or m[1] in self.mute: continue
+                if m[1] in self.delay: time.sleep(self.delay[m[1]])
                 out = []
                 for f in m[2:]:
                     hits = sorted((e for e in self.events if match(f, e)), key=lambda e: -e["created_at"])

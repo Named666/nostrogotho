@@ -15,7 +15,7 @@ author-interval range-sync semantics possible (spec section 15).
 | M1 Hardening | bounded queues/budgets (08c7170, 13d81b8), rate limits + bans (f7846d6), FULL sync default (06a0d72), live counters (cbdd6e1), checked OOM paths (735c1cd, 5eee98b) | `--backup`/`--check-db`, `db_max_mb` disk-full answer + tests (bdde119, T13); atomic per-step schema migration + interrupted-migration test (T14) | - |
 | M2 Relay pool | acquire: config (2ee8d6a), schema (619ccb0), ingestion (686ac72), hostile upstreams (0ad439f), targeted subs (b0f6521), BearSSL wss:// (8fc289b), NIP-65 hinted relays (f17894b) + backoff (5fccbe6) | source schema migration tests (v1 -> v2 keeps relays/provenance/cursors, newer version refused; tests/test_migration.py), T04 three-upstream single-row/single-dispatch test (tests/test_provenance.py) | - |
 | M3 Negentropy | - | NIP-77: C99 port (src/negentropy.c, byte-identical to the JS and C++ references), relay NEG-OPEN/MSG/CLOSE/ERR (src/nips/nip77.c), bounded policy-visible snapshot (relay_core_scan + ngdb_scan_records), limits, tests (tests/test_nip77.py, tests/test_negentropy.py), bytes-vs-replay bench (tools/bench/nip77_bytes.py) | - (acquirer repair client: acquire_repair_secs, tests/test_acquire_repair.py; strfry interop: tests/interop_strfry.py) |
-| M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | - | historical/live handoff test against a scripted mock relay (T05), CLOSE/reuse releasing upstream refs (T06) |
+| M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | T05 test_handoff, T06 test_sub_release (fakeup: slow-answer mode) | - |
 | M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | - | exact interest reuse across 100 identical subs (T07), DNS-rebinding block (T10) |
 | M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | - | FTS/projection consistency after expiry/eviction/rebuild (T12) |
 | M7 Operator release | nostrogotho.conf presets, README/NIPS/SCALING docs | - | full workload comparison vs strfry / nostr-rs-relay / khatru, deployment docs |
@@ -29,7 +29,7 @@ author-interval range-sync semantics possible (spec section 15).
 | T03 | test_durability (SIGKILL), tools/fsync_check | power loss not tested |
 | T04 | dedupe tests, test_acquire, test_provenance (history and live from three upstreams, local-first then upstream copies: one row, one EVENT, three event_source rows) | - |
 | T05 | test_nips EOSE/limits, test_fetch, test_handoff (24 subscribers opened during a 3000-event commit stream: no gap at EOSE, per-filter limits; boundary overlap is at-least-once and reported) | - |
-| T06 | test_core CLOSE/reuse | upstream ref release |
+| T06 | test_core CLOSE/reuse, test_sub_release (CLOSE, reused sub id, disconnect; slow upstream fetch answered after CLOSE/replace/disconnect goes to nobody stale; fetch REQ closed after EOSE and after the 15 s timeout) | - |
 | T07 | - | gap |
 | T08 | test_acquire_bad, acquire backoff | deadline/queue budget assertions |
 | T09 | test_nips (NIP-17/42/29), test_qcache viewer isolation, test_nip77 private exclusion | acquisition of restricted kinds (default reject) audit |

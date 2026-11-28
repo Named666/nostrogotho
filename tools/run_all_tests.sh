@@ -36,6 +36,7 @@ run acquire_targeted env RELAY_BIN=$B $PY tests/test_acquire_targeted.py
 run acquire_tls env RELAY_BIN=$B $PY tests/test_acquire_tls.py
 run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py
 run fetch env RELAY_BIN=$B $PY tests/test_fetch.py
+run sub_release env RELAY_BIN=$B $PY tests/test_sub_release.py
 run backup env RELAY_BIN=$B $PY tests/test_backup.py
 run migration env RELAY_BIN=$B $PY tests/test_migration.py
 run acquire_repair env RELAY_BIN=$B $PY tests/test_acquire_repair.py
