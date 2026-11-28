@@ -53,6 +53,7 @@ static bool apply_config(const char *service_url, int min_pow, int lower_limit, 
     if (lower_limit >= 0) info->created_at_lower_limit = lower_limit;
     if (upper_limit >= 0) info->created_at_upper_limit = upper_limit;
     storage_set_sync_full(cfg.db_sync == NG_DB_SYNC_FULL);
+    storage_set_max_mb(cfg.db_max_mb);
     storage_set_search(cfg.limits.search != 0);
     storage_set_projections(cfg.projections || cfg.acquire.enabled);
     qcache_configure((size_t) cfg.limits.query_cache_mb << 20, cfg.limits.query_cache_ttl);
@@ -175,6 +176,8 @@ int main(int argc, const char **argv) {
     int port = 7447;
     int min_pow = -1, lower_limit = -1, upper_limit = -1;     /* -1: from the config */
     const char *seg_export = NULL, *seg_verify = NULL, *seg_import = NULL, *seg_shard = NULL, *seg_expect = NULL;
+    const char *backup_out = NULL;
+    bool check_db = false;
 
     if ((getenv("MIN_POW_DIFFICULTY") && (!parse_int(getenv("MIN_POW_DIFFICULTY"), &min_pow) || min_pow < 0)) ||
         (getenv("CREATED_AT_LOWER_LIMIT") && (!parse_int(getenv("CREATED_AT_LOWER_LIMIT"), &lower_limit) || lower_limit < 0)) ||
@@ -211,6 +214,10 @@ int main(int argc, const char **argv) {
             seg_verify = argv[++i];
         } else if (strcmp(argv[i], "--segment-import") == 0 && i + 1 < argc) {
             seg_import = argv[++i];
+        } else if (strcmp(argv[i], "--backup") == 0 && i + 1 < argc) {
+            backup_out = argv[++i];
+        } else if (strcmp(argv[i], "--check-db") == 0) {
+            check_db = true;
         } else if (strcmp(argv[i], "--shard") == 0 && i + 1 < argc) {
             seg_shard = argv[++i];
         } else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) {
@@ -229,6 +236,9 @@ int main(int argc, const char **argv) {
                    "                                 hash-verified NIP-666 segment, then exit\n");
             printf("  --segment-verify dir [--expect sha256]  Verify a segment (pieces, ids, signatures), then exit\n");
             printf("  --segment-import dir [--expect sha256]  Verify, then ingest a segment while serving\n");
+            printf("  --backup file                  Online consistent copy of the database (also while a relay\n"
+                   "                                 serves it), integrity-checked, then exit\n");
+            printf("  --check-db                     integrity_check + event count of the database, then exit\n");
             printf("  --help       Show this help message\n");
             return 0;
         } else {
@@ -237,6 +247,15 @@ int main(int argc, const char **argv) {
         }
     }
 
+    if (backup_out || check_db) {
+        const char *db = db_path ? db_path : "./nostrogotho.sqlite", *why = "";
+        long long n = 0;
+        ng_status_t st = backup_out ? storage_sqlite_backup(db, backup_out, &n, &why) : storage_sqlite_check(db, &n, &why);
+        if (st != NG_OK) { fprintf(stderr, "%s failed: %s\n", backup_out ? "backup" : "check", why); return 1; }
+        if (backup_out) printf("backup %s: ok, %lld events (integrity_check ok)\n", backup_out, n);
+        else printf("check %s: ok, %lld events\n", db, n);
+        return 0;
+    }
     if (seg_export) {           /* offline, read-only snapshot of the store */
         unsigned b = 0, s = 0;
         char tail;

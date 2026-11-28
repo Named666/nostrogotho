@@ -180,7 +180,18 @@ void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, s
     else sqlite3_bind_null(stmt, idx);
 }
 
+static storage_put_t insert_event(const event_t *ev);
+
+/* A failure on a full disk or past db_max_mb (SQLITE_FULL) is told apart
+ * so the publisher reads "error: storage full" (OK false); nothing is
+ * stored, the transaction rolls back and reads keep working. */
 storage_put_t ngdb_insert_event(const event_t *ev) {
+    storage_put_t r = insert_event(ev);
+    if (r == STORAGE_PUT_FAILED && ngdb_conn && (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL) return STORAGE_PUT_FULL;
+    return r;
+}
+
+static storage_put_t insert_event(const event_t *ev) {
     if (!ngdb_conn || !ev) return STORAGE_PUT_FAILED;
     uint8_t idb[32], pkb[32], sigb[64];     /* bound STATIC below; reset before return */
 

@@ -39,7 +39,8 @@ typedef enum {
     STORAGE_PUT_DUPLICATE,   /* id already stored (UNIQUE index is authoritative) */
     STORAGE_PUT_TOMBSTONED,  /* a NIP-09 tombstone from the same author blocks it */
     STORAGE_PUT_VANISHED,    /* NIP-62: the author vanished at or after created_at */
-    STORAGE_PUT_FAILED       /* database error (details on stderr) */
+    STORAGE_PUT_FAILED,      /* database error (details on stderr) */
+    STORAGE_PUT_FULL         /* disk full or past db_max_mb (SQLITE_FULL) */
 } storage_put_t;
 
 /* Outcome of replaceable_admit. */
@@ -366,6 +367,9 @@ typedef struct storage_context {
 /* Writer durability: true = PRAGMA synchronous=FULL (default), false =
  * NORMAL. Startup only: call before init() and before any thread runs. */
 void storage_set_sync_full(bool full);
+/* db_max_mb: cap the database file (PRAGMA max_page_count on the writer);
+ * 0 = unlimited. Past it, inserts answer STORAGE_PUT_FULL. Before init. */
+void storage_set_max_mb(int mb);
 /* NIP-50 full-text index (default on). Off: init drops the index and its
  * triggers (re-enabling rebuilds it from the stored events). */
 void storage_set_search(bool on);
@@ -396,6 +400,16 @@ bool storage_set_tag_index(const char *letters, int max_per_event);
 bool storage_set_tag_index_mode(bool memory, size_t memory_mb, int snapshot_secs);
 
 void storage_context_init_sqlite3(storage_context_t *ctx);
+
+/* Online backup (any time, also while a relay serves the database): one
+ * consistent read snapshot of db written to out (VACUUM INTO; out must not
+ * exist), then out is checked (PRAGMA integrity_check) and its events
+ * counted. Restore = stop the relay, put the backup in place of the
+ * database (remove its -wal / -shm), start. NG_E_INVALID when out exists,
+ * NG_E_IO on a database error (*why names it). */
+ng_status_t storage_sqlite_backup(const char *db, const char *out, long long *events, const char **why);
+/* Read-only check: PRAGMA integrity_check (ok) and the event count. */
+ng_status_t storage_sqlite_check(const char *db, long long *events, const char **why);
 
 /* Canonical form of an upstream relay URL (relay_source.canonical_url):
  * ws:// or wss:// (any case), lowercase host, default port (80 / 443) and

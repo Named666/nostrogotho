@@ -158,6 +158,7 @@ void ng_limits_apply(const ng_limits_t *l);
 
 typedef struct {
     ng_db_sync_t db_sync;       /* db_sync: full (default) | normal */
+    int db_max_mb;              /* db_max_mb: database size cap in MiB (0 = unlimited); past it EVENT -> OK false "error: storage full" */
     int io_threads;             /* io_threads: 0 = auto */
     int workers;                /* workers: 0 = auto */
     int listen_backlog;         /* listen_backlog: 0 = auto (somaxconn) */

@@ -119,6 +119,21 @@ static char db_dsn[1024];
 static const char *db_sync = "FULL";
 
 void storage_set_sync_full(bool full) { db_sync = full ? "FULL" : "NORMAL"; }
+static int db_max_mb;
+void storage_set_max_mb(int mb) { db_max_mb = mb > 0 ? mb : 0; }
+
+/* PRAGMA max_page_count for db_max_mb on a read-write connection. */
+static void apply_max_pages(sqlite3 *db) {
+    if (!db_max_mb) return;
+    sqlite3_stmt *st = NULL;
+    long long page = 4096;
+    if (sqlite3_prepare_v2(db, "PRAGMA page_size", -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+        page = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    char sql[80];
+    snprintf(sql, sizeof sql, "PRAGMA max_page_count = %lld;", ((long long) db_max_mb << 20) / (page > 0 ? page : 4096));
+    sqlite3_exec(db, sql, NULL, NULL, NULL);
+}
 static bool db_search = true;
 void storage_set_search(bool on) { db_search = on; }
 bool ngdb_proj_on = false;
@@ -697,6 +712,7 @@ static bool storage_init_sqlite3(const char *dsn) {
         "CREATE TABLE IF NOT EXISTS vanished ("
         "    pubkey BLOB PRIMARY KEY CHECK (length(pubkey) = 32), until INTEGER NOT NULL"
         ") WITHOUT ROWID;";
+    apply_max_pages(ngdb_conn);
     /* A database from before the search index: index its events once. */
     bool had_events = has_table("event"), had_fts = has_table("event_fts");
     if (has_table("pubkindidx"))
@@ -779,6 +795,7 @@ static bool storage_thread_open_sqlite3(bool readonly) {
     }
     register_fns(ngdb_conn);
     if (!readonly && !mem_conn_setup(ngdb_conn)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    if (!readonly) apply_max_pages(ngdb_conn);
     sqlite3_exec(ngdb_conn,
                  "PRAGMA busy_timeout = 5000;"
                  "PRAGMA cache_size = -65536;"
@@ -912,4 +929,58 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->project_step = ngdb_project_step;
     ctx->interest = ngdb_interest;
     ctx->hinted = ngdb_hinted;
+}
+
+/* ---- backup / check (offline tools, main.c --backup / --check-db) ---- */
+static ng_status_t check_conn(sqlite3 *db, long long *events, const char **why) {
+    static char msg[256];
+    sqlite3_stmt *st = NULL;
+    ng_status_t rc = NG_E_IO;
+    if (sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        const char *r = (const char *) sqlite3_column_text(st, 0);
+        if (r && strcmp(r, "ok") == 0) rc = NG_OK;
+        else { snprintf(msg, sizeof msg, "integrity_check: %s", r ? r : "?"); *why = msg; }
+    } else { snprintf(msg, sizeof msg, "%s", sqlite3_errmsg(db)); *why = msg; }
+    sqlite3_finalize(st); st = NULL;
+    if (rc == NG_OK) {
+        if (sqlite3_prepare_v2(db, "SELECT count(*) FROM event", -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW)
+            *events = sqlite3_column_int64(st, 0);
+        else { snprintf(msg, sizeof msg, "%s", sqlite3_errmsg(db)); *why = msg; rc = NG_E_IO; }
+        sqlite3_finalize(st);
+    }
+    return rc;
+}
+
+ng_status_t storage_sqlite_check(const char *path, long long *events, const char **why) {
+    sqlite3 *db = NULL;
+    *events = 0; *why = "cannot open the database";
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK) { sqlite3_close_v2(db); return NG_E_IO; }
+    sqlite3_busy_timeout(db, 5000);
+    register_fns(db);
+    ng_status_t rc = check_conn(db, events, why);
+    sqlite3_close_v2(db);
+    return rc;
+}
+
+ng_status_t storage_sqlite_backup(const char *path, const char *out, long long *events, const char **why) {
+    static char msg[256];
+    *events = 0;
+    FILE *f = fopen(out, "rb");
+    if (f) { fclose(f); *why = "the output file exists"; return NG_E_INVALID; }
+    sqlite3 *db = NULL;
+    *why = "cannot open the database";
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL) != SQLITE_OK) { sqlite3_close_v2(db); return NG_E_IO; }
+    sqlite3_busy_timeout(db, 5000);
+    register_fns(db);
+    sqlite3_stmt *st = NULL;
+    ng_status_t rc = NG_E_IO;
+    if (sqlite3_prepare_v2(db, "VACUUM INTO ?", -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, out, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_DONE) rc = NG_OK;
+    }
+    if (rc != NG_OK) { snprintf(msg, sizeof msg, "VACUUM INTO: %s", sqlite3_errmsg(db)); *why = msg; }
+    sqlite3_finalize(st);
+    sqlite3_close_v2(db);
+    if (rc != NG_OK) return rc;
+    return storage_sqlite_check(out, events, why);
 }

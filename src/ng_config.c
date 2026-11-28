@@ -181,6 +181,7 @@ typedef struct {
 #define F(field) offsetof(ng_config_t, field)
 static const cfg_key_t keys[] = {
     { "db_sync",            K_SYNC,    0, 0,                           F(db_sync) },
+    { "db_max_mb",          K_INT,     0, 1 << 30,                     F(db_max_mb) },
     { "io_threads",         K_THREADS, 1, NG_MAX_IO_LOOPS,             F(io_threads) },
     { "workers",            K_THREADS, 1, NG_MAX_WORKERS,              F(workers) },
     { "listen_backlog",     K_BACKLOG, 1, (size_t) 1 << 20,            F(listen_backlog) },
