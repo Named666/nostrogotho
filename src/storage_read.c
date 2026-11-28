@@ -610,6 +610,35 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
     return NG_OK;
 }
 
+/* One read snapshot for a whole REQ (all its filters see the same database
+ * state) and the highest seq in it, for the exactly-once history/live
+ * handoff. Nested use is refused (false: the caller runs unsnapshotted). */
+static NG_THREAD_LOCAL bool rsnap_open;
+bool ngdb_read_begin(int64_t *seq) {
+    *seq = 0;
+    if (!ngdb_conn || rsnap_open || !sqlite3_get_autocommit(ngdb_conn)) return false;
+    if (sqlite3_exec(ngdb_conn, "BEGIN", NULL, NULL, NULL) != SQLITE_OK) return false;
+    sqlite3_stmt *st = NULL;
+    int rc = sqlite3_prepare_v2(ngdb_conn, "SELECT max(seq) FROM event", -1, &st, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_step(st);                   /* the snapshot starts here */
+        if (rc == SQLITE_ROW) *seq = (int64_t) sqlite3_column_int64(st, 0);
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
+        sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL);
+        return false;
+    }
+    rsnap_open = true;
+    return true;
+}
+
+void ngdb_read_end(void) {
+    if (!rsnap_open) return;
+    rsnap_open = false;
+    sqlite3_exec(ngdb_conn, "COMMIT", NULL, NULL, NULL);
+}
+
 /* NIP-77 snapshot: every stored event matching one filter (no search),
  * newest first, passed to sender with json "" (not rendered). At most
  * cap rows (or the filter's own smaller limit); *over = more matched.

@@ -284,13 +284,13 @@ void qcache_cold_done(size_t reply_bytes) {
     cold_hash = 0;
 }
 
-void qcache_fill(qc_entry_t *e, relay_body_t **bodies, size_t n, bool more, int count, const uint8_t *hll) {
+void qcache_fill(qc_entry_t *e, relay_body_t **bodies, size_t n, bool more, int count, const uint8_t *hll, int64_t seq) {
     size_t bytes = sizeof(*e) + e->klen + n * sizeof(relay_body_t *);
     for (size_t i = 0; i < n; i++) bytes += sizeof(relay_body_t) + bodies[i]->len + 1;
     qc_entry_t *freeq[64];
     size_t nf = 0;
     pthread_mutex_lock(&mu);
-    e->bodies = bodies; e->n = n; e->more = more; e->count = count;
+    e->bodies = bodies; e->n = n; e->more = more; e->count = count; e->seq = seq;
     if (hll) { memcpy(e->hll, hll, 256); e->have_hll = true; }
     e->bytes = bytes;
     e->born_ms = now_ms();

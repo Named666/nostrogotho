@@ -43,6 +43,7 @@ typedef struct {
     bool should_broadcast;      /* true if event should be sent to subscribers */
     char response_msg[256];     /* Human-readable reason (OK or rejection message) */
     bool duplicate;             /* already known / superseded: OK true, never broadcast */
+    int64_t seq;                /* stored row's seq (set by relay_core_commit_event; 0 = none) */
 } nip01_process_result_t;
 
 /* Listener function type - called when event of registered kind arrives

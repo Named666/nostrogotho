@@ -924,6 +924,9 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->send_records = ngdb_send_records;
     ctx->count_hll = ngdb_count_hll;
     ctx->scan_records = ngdb_scan_records;
+    ctx->read_begin = ngdb_read_begin;
+    ctx->read_end = ngdb_read_end;
+    ctx->put_seq = ngdb_put_seq;
     ctx->purge_expired = ngdb_purge_expired;
     ctx->thread_open = storage_thread_open_sqlite3;
     ctx->thread_close = storage_thread_close_sqlite3;

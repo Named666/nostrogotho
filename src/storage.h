@@ -304,6 +304,17 @@ typedef struct storage_context {
     ng_status_t (*scan_records)(const filter_t *filter, size_t cap,
                                 send_records_callback_t sender, bool *over);
 
+    /* Exactly-once history/live handoff (relay_core). read_begin (reader
+     * threads): open one read snapshot for a whole REQ and report the
+     * highest event seq visible in it (*seq; 0 = empty); every query until
+     * read_end sees exactly that snapshot. put_seq (writer): swap the seq of
+     * the last event row the insert path wrote (v is stored, the previous
+     * value returned): relay_core reads it after each dispatch to stamp the
+     * broadcast. NULL in backends without them (handoff stays at-least-once). */
+    bool (*read_begin)(int64_t *seq);
+    void (*read_end)(void);
+    int64_t (*put_seq)(int64_t v);
+
     /* Multi-threaded backends: per-thread connection management and write
      * batching (BEGIN IMMEDIATE ... COMMIT). Only the single writer thread
      * calls the write functions / begin_batch / commit_batch. */

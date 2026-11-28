@@ -109,6 +109,7 @@ typedef struct relay_bcast {
     event_t ev;
     relay_body_t *body;
     relay_tags_t tags;
+    int64_t seq;      /* storage seq of the stored row; 0 = not stored / unknown (never suppressed) */
 } relay_bcast_t;
 /* Consumes ev's heap fields in every case; NULL on allocation failure. */
 relay_bcast_t *relay_bcast_new(event_t *ev);

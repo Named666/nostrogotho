@@ -26,6 +26,8 @@
  * false on a database error or OOM: the caller undoes the insert so a batch
  * never commits an event the index does not know. */
 typedef struct { char name; size_t off, len; } tag_row_t;
+static NG_THREAD_LOCAL int64_t put_seq_last;     /* seq of the last event row inserted (writer) */
+int64_t ngdb_put_seq(int64_t v) { int64_t o = put_seq_last; put_seq_last = v; return o; }
 static NG_THREAD_LOCAL tag_row_t *tr_rows;
 static NG_THREAD_LOCAL size_t tr_cap;
 static NG_THREAD_LOCAL char *tr_buf;
@@ -247,6 +249,7 @@ static storage_put_t insert_event(const event_t *ev) {
     /* The event row exists: index its tags. A
      * failed tag index fails the insert; the writer rolls the batch back. */
     sqlite3_int64 seq = mem ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
+    put_seq_last = (int64_t) seq;
     if (ngdb_search_enabled() && !fts_pending && ev->content && ev->content[0] && ng_search_kind(ev->kind))
         fts_pending = seq;
     if (mem) {

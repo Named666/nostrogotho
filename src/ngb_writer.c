@@ -201,7 +201,10 @@ static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n
         if (batch[i]->meta) { free(batch[i]); continue; }
         relay_conn_t *rc = batch[i]->conn;
         relay_core_send_ok(rc, &batch[i]->bc->ev, &results[i]);
-        if (results[i].accepted && results[i].should_broadcast && !results[i].duplicate) fan[k++] = batch[i]->bc;
+        if (results[i].accepted && results[i].should_broadcast && !results[i].duplicate) {
+            batch[i]->bc->seq = results[i].seq;      /* before any shard sees it */
+            fan[k++] = batch[i]->bc;
+        }
         else relay_bcast_free(batch[i]->bc);
         ngb_unref_later(rc);
         free(batch[i]);

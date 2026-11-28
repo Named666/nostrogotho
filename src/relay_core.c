@@ -66,6 +66,7 @@ typedef struct subscription {
     size_t filters_count;
     sub_entry_t *entries; size_t entries_count;   /* index entries */
     uint64_t gen;                                 /* last broadcast delivered */
+    int64_t hist_seq;                             /* handoff: live events with seq <= this are in its history (0 = none) */
     struct subscription *shard_prev, *shard_next; /* shard-wide list */
     struct subscription *conn_next;               /* per-connection list */
 } subscription_t;
@@ -100,6 +101,12 @@ typedef struct {
     sub_entry_t *wild;
     uint64_t gen;
     size_t n_subs;
+    /* Exactly-once history/live handoff (see handoff_*): broadcasts reach
+     * this shard in storage seq order, done_seq = the highest seq
+     * processed; pend = subs whose stored history already holds events
+     * their pending broadcasts will repeat. */
+    int64_t done_seq, pend_max;
+    subscription_t **pend; size_t n_pend, cap_pend;
 } shard_index_t;
 
 static subscription_t *shard_subs[RELAY_MAX_SHARDS];
@@ -380,12 +387,53 @@ static bool tags_have(const relay_tags_t *t, const char *name, const char *value
 }
 
 
+/* ---- exactly-once history/live handoff ---------------------------------
+ * A REQ is registered live first and then answered from ONE read snapshot
+ * whose highest event seq is M (storage read_begin). An event with seq <= M
+ * is in that history; if its broadcast has not reached this shard yet it
+ * would be sent again as a live event. The shard thread runs the REQ
+ * without interleaving broadcasts, so broadcasts with seq <= done_seq were
+ * all processed before the sub existed, and only M > done_seq leaves
+ * anything to suppress: the sub records hist_seq = M and deliver() drops
+ * its live events with seq <= M. The first broadcast past the largest
+ * pending hist_seq ends every window. With no pending sub the per-event
+ * cost is one compare per broadcast. Events without a seq (ephemeral,
+ * relay-generated: seq 0) are never suppressed. */
+static void handoff_clear(shard_index_t *ix) {
+    for (size_t i = 0; i < ix->n_pend; i++) ix->pend[i]->hist_seq = 0;
+    ix->n_pend = 0; ix->pend_max = 0;
+}
+
+static void handoff_arm(int shard, subscription_t *s, int64_t snap) {
+    shard_index_t *ix = shard_idx[shard];
+    if (!ix || snap <= 0 || snap <= ix->done_seq) return;
+    if (ix->n_pend == ix->cap_pend) {
+        size_t nc = ix->cap_pend ? ix->cap_pend * 2 : 16;
+        subscription_t **v = (subscription_t **) realloc(ix->pend, nc * sizeof(*v));
+        if (!v) return;                          /* no window: at-least-once for this sub */
+        ix->pend = v; ix->cap_pend = nc;
+    }
+    s->hist_seq = snap;
+    ix->pend[ix->n_pend++] = s;
+    if (snap > ix->pend_max) ix->pend_max = snap;
+}
+
+static void handoff_forget(int shard, subscription_t *s) {
+    shard_index_t *ix = shard_idx[shard];
+    if (!ix || !s->hist_seq) return;
+    for (size_t i = 0; i < ix->n_pend; i++)
+        if (ix->pend[i] == s) { ix->pend[i] = ix->pend[--ix->n_pend]; break; }
+    s->hist_seq = 0;
+    if (!ix->n_pend) ix->pend_max = 0;
+}
+
 static void subscription_free(subscription_t *s) {
     for (size_t i = 0; i < s->filters_count; i++) filter_release(&s->filters[i]);
     free(s->filters); free(s->id); free(s->id_json); free(s->entries); free(s);
 }
 
 static void shard_unlink(int shard, subscription_t *s) {
+    handoff_forget(shard, s);
     index_del(shard, s);
     if (s->shard_prev) s->shard_prev->shard_next = s->shard_next;
     else shard_subs[shard] = s->shard_next;
@@ -508,6 +556,7 @@ void relay_bcast_free(relay_bcast_t *b) {
 
 static void deliver(shard_index_t *ix, subscription_t *s, const relay_bcast_t *b) {
     s->gen = ix->gen;                           /* at most once per subscription */
+    if (ix->n_pend && s->hist_seq && b->seq && b->seq <= s->hist_seq) return;   /* already in its history */
     if (!plugins_can_deliver(&b->ev, s->connection)) return;
     relay_conn_send_event(s->connection, s->id_json, s->id_json_len, b->body);
 }
@@ -542,6 +591,10 @@ static void probe(shard_index_t *ix, uint64_t key, int field, const char *val, s
 /* Match one event against the subscriptions of `shard` (owner thread only). */
 void relay_core_broadcast_shard(int shard, const relay_bcast_t *b) {
     shard_index_t *ix = shard_idx[shard];
+    if (ix && b->seq) {
+        if (b->seq > ix->done_seq) ix->done_seq = b->seq;
+        if (ix->n_pend && b->seq > ix->pend_max) handoff_clear(ix);
+    }
     if (!ix || !ix->n_subs) return;
     ix->gen++;
     const event_t *ev = &b->ev;
@@ -611,8 +664,12 @@ static void query_sender(const char *json, const event_t *event) {
 /* Stored-event phase of a REQ/COUNT. false when the query was refused or
  * failed: CLOSED (with the NIP-01 reason) was sent instead of EOSE/COUNT
  * and the caller must drop the subscription. */
+/* highest event seq the stored phase of the last REQ covered (0 = unknown) */
+static NG_THREAD_LOCAL int64_t query_snap_seq;
+
 static bool query_events(relay_conn_t *connection, const char *sub,
                          filter_t *filters, size_t count, bool do_count) {
+    query_snap_seq = 0;
     int total_count = 0;
     bool more = false;
     query_connection = connection;
@@ -665,6 +722,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
             relay_conn_send_event(connection, sub_json, sub_len, qe->bodies[i]);
         }
         more = qe->more;
+        query_snap_seq = qe->seq;
         total_count = qe->count;
         if (qe->have_hll) { memcpy(hll, qe->hll, 256); have_hll = true; }
         qcache_release(qe);
@@ -677,7 +735,11 @@ static bool query_events(relay_conn_t *connection, const char *sub,
             st = storage_ctx->count_hll(&filters[0], hll_offset, &total_count, hll);
             have_hll = st == NG_OK;
         } else {
+            /* a REQ reads one snapshot (all filters) and learns its highest seq */
+            int64_t snap = 0;
+            bool rd = !do_count && storage_ctx->read_begin && storage_ctx->read_end && storage_ctx->read_begin(&snap);
             st = storage_ctx->send_records(query_sender, sub, filters, count, do_count, &total_count, &more);
+            if (rd) { storage_ctx->read_end(); query_snap_seq = snap; }
         }
         if (miss_on) {
             miss_on = false;
@@ -692,7 +754,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
                 relay_body_t **v = cap_v;
                 size_t n = cap_n;
                 cap_v = NULL; cap_n = cap_cap = 0; cap_on = false;
-                qcache_fill(qe, v, n, more, total_count, have_hll ? hll : NULL);
+                qcache_fill(qe, v, n, more, total_count, have_hll ? hll : NULL, query_snap_seq);
             } else {
                 capture_drop();
                 qcache_abandon(qe);
@@ -910,10 +972,14 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
     shard_subs[shard] = s;
     if (!query_events(connection, sub, filters, filter_count, false))
         remove_subscriptions(connection, sub);          /* CLOSED was sent */
+    else handoff_arm(shard, s, query_snap_seq);
 }
 
 nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t *event) {
-    return nip01_dispatch_event(conn, event, storage_ctx, service_url);
+    if (storage_ctx && storage_ctx->put_seq) storage_ctx->put_seq(0);
+    nip01_process_result_t r = nip01_dispatch_event(conn, event, storage_ctx, service_url);
+    r.seq = storage_ctx && storage_ctx->put_seq ? storage_ctx->put_seq(0) : 0;   /* the row this event was stored as */
+    return r;
 }
 
 /* ---- relay-generated events (writer thread) ---------------------------- */
@@ -931,7 +997,9 @@ bool relay_core_emit(event_t *ev) {
         ok = storage_ctx->replaceable_admit(ev, addr ? (d ? d : "") : NULL) == STORAGE_ADMIT_NEWEST;
         free(d);
     }
-    if (ok) ok = storage_ctx->insert_event(ev) == STORAGE_PUT_INSERTED;
+    int64_t keep = storage_ctx && storage_ctx->put_seq ? storage_ctx->put_seq(0) : 0;
+    if (ok) ok = storage_ctx->insert_event(ev) == STORAGE_PUT_INSERTED;      /* its broadcast keeps seq 0 */
+    if (storage_ctx && storage_ctx->put_seq) storage_ctx->put_seq(keep);
     if (ok) dedupe_forget(ev->id);
     relay_bcast_t *b = relay_bcast_new(ev);           /* consumes ev */
     if (!ok || !b) { relay_bcast_free(b); return false; }
@@ -1055,7 +1123,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     }
     if (result.accepted && result.should_broadcast && !result.duplicate) {
         relay_bcast_t *b = relay_bcast_new(&event);       /* takes ownership */
-        if (b) { relay_core_broadcast_shard(0, b); relay_bcast_free(b); }
+        if (b) { b->seq = result.seq; relay_core_broadcast_shard(0, b); relay_bcast_free(b); }
         return;
     }
     event_release(&event);
@@ -1174,7 +1242,7 @@ void relay_core_shutdown(void) {
             shard_subs[i] = s->shard_next;
             subscription_free(s);
         }
-        if (shard_idx[i]) free(shard_idx[i]->buckets);
+        if (shard_idx[i]) { free(shard_idx[i]->buckets); free(shard_idx[i]->pend); }
         free(shard_idx[i]); shard_idx[i] = NULL;
     }
 }

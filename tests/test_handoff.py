@@ -7,8 +7,8 @@ subscribers open at staggered moments:
   "all": no limit (max_limit 500 applies to the history)
   "lim": [{A, limit 5}, {B, limit 7}] -> per author, history <= its limit
          and history + live is one contiguous newest-first run (no gap at
-         the EOSE boundary). An event committed while the history is read
-         may arrive in both the history and live (at least once; reported)."""
+         the EOSE boundary). No event arrives in both
+         the history and live (exactly once)."""
 import os, random, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary
@@ -17,7 +17,7 @@ random.seed(5)
 A, B = Key(), Key()
 N = int(os.environ.get("HANDOFF_N", "3000"))
 base = int(time.time()) - N - 100
-evs = [(A if i % 2 == 0 else B).ev(f"handoff {i}", 1, [], base + i) for i in range(N)]
+evs = [(A if i % 2 == 0 else B).ev(f"handoff {i}", 1, [["t", "even" if i % 4 < 2 else "odd"]], base + i) for i in range(N)]
 r = Relay(os.environ.get("HANDOFF_CONF", ""))
 done = threading.Event()
 accepted = []
@@ -41,8 +41,9 @@ def subscriber(delay):
     time.sleep(delay)
     if done.is_set(): return
     w = WS(r.port)
-    w.send(["REQ", "all", {"authors": [A.pk, B.pk]}], ["REQ", "lim", {"authors": [A.pk], "limit": 5}, {"authors": [B.pk], "limit": 7}])
-    got = {"all": ([], []), "lim": ([], [])}; eosed = set(); quiet = None
+    w.send(["REQ", "all", {"authors": [A.pk, B.pk]}], ["REQ", "lim", {"authors": [A.pk], "limit": 5}, {"authors": [B.pk], "limit": 7}],
+           ["REQ", "tg", {"#t": ["even"]}])
+    got = {"all": ([], []), "lim": ([], []), "tg": ([], [])}; eosed = set(); quiet = None
     while True:
         m = w.recv(0.5)
         if m is None:
@@ -73,7 +74,7 @@ def run_ok(tag, delay, hk, lk, lim, mine):
     hi, li = [e["id"] for e in hk], [e["id"] for e in lk]
     if len(hk) > lim: bad.append((tag, "over its limit", len(hk), lim))
     if len(hi) != len(set(hi)) or len(li) != len(set(li)): bad.append((tag, "duplicate within history or live", delay))
-    overlap += len(set(hi) & set(li))              # at-least-once at the boundary (NIP-01 clients dedupe by id)
+    overlap += len(set(hi) & set(li))              # exactly-once: no event in both the history and the live part
     got = set(hi) | set(li)
     want = {e["id"] for e in mine[-len(got):]} if got else set()
     if got != want: bad.append((tag, "gap at the EOSE boundary", delay, len(hk), len(lk), len(want - got)))
@@ -81,14 +82,15 @@ def run_ok(tag, delay, hk, lk, lim, mine):
 
 for delay, got, eosed in results:
     if "err" in got: bad.append(("err", got["err"])); continue
-    if eosed != {"all", "lim"}: bad.append(("no eose", eosed)); continue
+    if eosed != {"all", "lim", "tg"}: bad.append(("no eose", eosed)); continue
     mine_all = sorted((by[i] for i in allids), key=lambda e: e["created_at"])
     run_ok("all", delay, got["all"][0], got["all"][1], MAXLIM, mine_all)
+    run_ok("tag", delay, got["tg"][0], got["tg"][1], MAXLIM, [e for e in mine_all if e["tags"][0][1] == "even"])
     for k, lim in ((A, 5), (B, 7)):
         run_ok("lim/" + k.pk[:4], delay, [e for e in got["lim"][0] if e["pubkey"] == k.pk],
                [e for e in got["lim"][1] if e["pubkey"] == k.pk], lim, [e for e in mine_all if e["pubkey"] == k.pk])
 check("history + live: no gap at EOSE, per-filter limits, each event at most once per side", not bad, bad[:5])
-print(f"(boundary overlap: {overlap} events delivered in both history and live over {len(results)} subscribers)")
+check("exactly-once: no event delivered in both history and live", overlap == 0, f"{overlap} duplicates over {len(results)} subscribers")
 mid = [x for x in results if x[1]["all"][0] and x[1]["all"][1]]
 check("some subscribers straddled the commit stream (history and live)", len(mid) >= 5, len(mid))
 r.stop()

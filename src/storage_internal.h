@@ -45,6 +45,9 @@ void ngdb_row_event(sqlite3_stmt *stmt, event_t *ev);
  * bound SQLITE_STATIC: buf must outlive the step and reset. Malformed or
  * too-long hex binds NULL, as unhex() returning NULL did. */
 /* Acquisition metadata (storage_acquire.c; writer thread only). */
+bool ngdb_read_begin(int64_t *seq);
+void ngdb_read_end(void);
+int64_t ngdb_put_seq(int64_t v);
 ng_status_t ngdb_relay_source_ensure(const char *url, int64_t now, int64_t *relay_id);
 ng_status_t ngdb_source_observe(const char *event_id, int64_t relay_id, int64_t now);
 ng_status_t ngdb_cursor_get(int64_t relay_id, const char *stream_id, storage_cursor_t *out);

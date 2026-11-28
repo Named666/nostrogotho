@@ -43,6 +43,7 @@ typedef struct qc_entry {
     relay_body_t **bodies;
     size_t n;
     bool more;
+    int64_t seq;               /* highest event seq in the snapshot the entry was computed from */
     int count;
     bool have_hll;
     uint8_t hll[256];
@@ -75,7 +76,7 @@ qc_result_t qcache_get(const char *key, size_t klen, uint64_t gen, qc_entry_t **
 /* Leader: publish the result (takes ownership of bodies[0..n), malloc'd
  * array) and drop the leader's reference. */
 void qcache_fill(qc_entry_t *e, relay_body_t **bodies, size_t n, bool more, int count,
-                 const uint8_t *hll);
+                 const uint8_t *hll, int64_t seq);
 void qcache_abandon(qc_entry_t *e);
 void qcache_cold_done(size_t reply_bytes);
 void qcache_release(qc_entry_t *e);
