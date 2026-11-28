@@ -718,7 +718,11 @@ static bool storage_init_sqlite3(const char *dsn) {
     if (has_table("pubkindidx"))
         fprintf(stderr, "storage: rebuilding the author index as (pubkey, kind, created_at)...\n");
 
-    if (!exec_or_close(schema_sql)) return false;
+    /* Migrations are atomic per step and idempotent: an interrupted start
+     * (kill, crash, power loss) rolls the step back and the next start
+     * redoes it. The acquisition, projection and tag-table steps use their
+     * own transactions. */
+    if (!exec_or_close("BEGIN IMMEDIATE;") || !exec_or_close(schema_sql) || !exec_or_close("COMMIT;")) return false;
     if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     if (!ngdb_proj_schema(ngdb_proj_on)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag
@@ -726,6 +730,9 @@ static bool storage_init_sqlite3(const char *dsn) {
      * memidx. tag_index = sqlite: the tag table. */
     sq_set_tag_letters(db_tag_memory ? "" : db_tag_letters);
     if (!db_tag_memory && !tag_index_sync()) return false;
+    /* the search table and its first fill commit together: a start
+     * interrupted mid-build leaves no half-filled index behind */
+    if (!exec_or_close("BEGIN IMMEDIATE;")) return false;
     if (!exec_or_close(db_search ? search_sql :
                        "DROP TRIGGER IF EXISTS event_fts_insert; DROP TRIGGER IF EXISTS event_fts_delete;"
                        "DROP TABLE IF EXISTS event_fts;")) return false;
@@ -733,7 +740,10 @@ static bool storage_init_sqlite3(const char *dsn) {
         fprintf(stderr, "storage: building the NIP-50 search index for the stored events...\n");
         if (!exec_or_close("INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event"
                            " WHERE content != '' AND " NG_SEARCH_KIND_SQL("kind"))) return false;
+        const char *abort_at = getenv("NG_TEST_MIGRATE_ABORT");     /* tests: die before the COMMIT */
+        if (abort_at && strcmp(abort_at, "fts") == 0) { fprintf(stderr, "storage: NG_TEST_MIGRATE_ABORT\n"); abort(); }
     }
+    if (!exec_or_close("COMMIT;")) return false;
     if (db_tag_memory && !mem_index_init()) {
         if (ngdb_conn) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; }
         return false;
