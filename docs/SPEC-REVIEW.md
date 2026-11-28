@@ -1,8 +1,8 @@
 # Spec-completion review: Chord-DSHT vs docs/IMPLEMENTATION-SPEC.md
 
-Reviewed at c022893 (+ this document), 2026-11-28. Local branch, not pushed.
+Reviewed at 251ff47 (gate K), 2026-11-28 (updated after the handoff fix and live NIP-77 testing). Local branch, not pushed.
 Per-item detail: docs/SPEC-MAPPING.md. Gate and bench logs:
-/workspace/bench/gate-results/chord-progress.txt, chord-gateH/I/J.txt,
+/workspace/bench/gate-results/chord-progress.txt, chord-gateH/I/J/K.txt,
 /workspace/bench/chordC/bench.txt.
 
 ## Status per milestone
@@ -13,7 +13,7 @@ Per-item detail: docs/SPEC-MAPPING.md. Gate and bench logs:
 | M1 Hardening | done | bounded queues, rate limits/bans, FULL sync default, live counters, `--backup`/`--check-db`, `db_max_mb` (`OK false "error: storage full"`), atomic per-step schema migration (T13 test_backup, T14 test_migration) |
 | M2 Relay pool | done | acquisition, BearSSL wss://, NIP-65 hinted relays, backoff, source-schema migration (test_migration), T04 test_provenance |
 | M3 Negentropy / NIP-77 | done (opt-in) | C99 negentropy v1 port byte-identical to JS and C++ references, NEG-OPEN/MSG/CLOSE/ERR, bounded policy-visible snapshot, limits, strfry interop both ways, acquirer repair client (off by default); T11 |
-| M4 Acquisition | done | cache-first fetch, cursors, resubscribe; T05 test_handoff, T06 test_sub_release |
+| M4 Acquisition | done | cache-first fetch, cursors, resubscribe; T05 test_handoff (exactly-once, 0 duplicates, no gap), T06 test_sub_release |
 | M5 Discovery/sharing | done | NIP-65 projections, hinted routing, qcache single flight; T07 test_interest_share, T10 test_rebind |
 | M6 Search/trust | done | FTS5, rank policy; T12 test_consistency |
 | M7 Operator release | partial | docs/DEPLOYMENT.md written and its commands verified; full comparison vs strfry / nostr-rs-relay / khatru not run |
@@ -43,47 +43,61 @@ FTS5. Bench pinning: relay on CPUs 0-3, load generator on CPUs 4-7
 (`taskset`). `clang` is not on the interactive PATH; the gate's clang stage
 reports 0 warnings (it uses zig cc, clang-based, from the python venv).
 
-## Bench I (zero regression vs 1b877d5)
+## Bench (zero regression vs 1b877d5)
 
 Defaults: nip42=1, sync off, repair off. 5 alternating pub runs (64 conns,
-pipeline 16) and 4 lh runs (real-load REQs) per build; medians:
+pipeline 16) and 4 lh runs (real-load REQs) per build, quiet box (bench K,
+after the handoff fix); medians:
 
-| build | pub msgs/s (range) | writer us/ev | lh wall ms | lh srv cpu ms |
-|---|---|---|---|---|
-| base 1b877d5 | 38742 (35029-43383) | 23.3 | 9.49 | 6.60 |
-| head 2fef88e | 35447 (34321-40374) | 25.4 | 8.65 | 5.93 |
-| cur c022893 | 38869 (32563-39026) | 23.5 | 8.95 | 6.33 |
-| head, qcache off | 36527 (35186-37985) | 24.9 | 8.89 | 6.25 |
+| build | pub msgs/s (range) | pub p99 us | writer us/ev | lh wall ms | lh srv cpu ms |
+|---|---|---|---|---|---|
+| base 1b877d5 | 40785 (32530-45976) | 48234 | 22.4 | 8.52 | 5.95 |
+| cur c022893 | 39688 (35226-42733) | 47710 | 23.0 | 8.61 | 5.78 |
+| head 5e2d052 (exactly-once handoff) | 41132 (39963-42595) | 45089 | 22.2 | 8.66 | 6.10 |
+| head, qcache off | 40009 (36883-41219) | 44040 | 23.1 | 8.79 | 5.95 |
 
-Reads: lh is 6-9% faster than base in every build. Publish: cur equals base;
-2fef88e is 8.5% lower in the median but the ranges overlap and cur (same hot
-path, plus migration code that does not run in steady state) is not lower,
-so this reads as run-order noise on a shared box; no p99 regression
-(44-77 ms across all builds). It is not proof of equality: see open question 5.
+Within noise everywhere. (Bench I, run while the box was busier, showed
+2fef88e 8.5% low on publish with c022893 not low; bench K shows no such gap,
+so that was run-order noise.) A tiny-REQ microbenchmark (author, limit 1,
+1500 sequential REQs x5, TCP_NODELAY) gives 66-70 us per REQ for both
+c022893 and the handoff build, so the per-REQ read snapshot (BEGIN +
+max(seq) + COMMIT) costs nothing measurable. (1b877d5 answers the same in
+395-418 us: the query cache and tag index work since then.)
 
 ## Findings
 
-**At-least-once history/live handoff (T05).** test_handoff opens 24
-subscribers while one publisher commits 3000 events. Result: no gap at the
-EOSE boundary and per-filter limits hold, but an event committed while a
-subscription's history is being read can be delivered both in the history
-and again as a live event (0-28 such repeats per 24 subscribers per run;
-never twice within one side). NIP-01 clients de-duplicate by id, so this is
-at-least-once delivery, not loss. Exactly-once would need the live
-registration and the history snapshot to share one ordering point (for
-example register the subscription, remember the writer's commit sequence at
-EOSE, and drop live events at or below it). Not changed: it touches the hot
-dispatch path, which the zero-regression rule protects. Test asserts
-"no gap" and prints the overlap.
+**History/live handoff: fixed, now exactly-once (T05).** test_handoff (24
+subscribers opened during a 3000-event commit stream; no-limit, two-filter
+limits, and a tag filter) found at-least-once delivery before: an event
+committed while a REQ's history was read could arrive in the history and
+again live (54, 2, 0 duplicates in three runs of the old build). Fix: a REQ
+is registered live first and answered from ONE read snapshot (all filters
+consistent) whose highest event seq M is recorded; stored events carry their
+seq into the broadcast; a subscription drops live events with seq <= M (they
+are in its history) until the first broadcast past M, and only when its
+shard has not already processed seq M. Cached replies carry their snapshot
+seq. With no pending subscription the extra cost is one compare per
+broadcast. Now: 0 duplicates and no gap in 14 consecutive runs (default,
+tag_index = sqlite, query cache off). Limits of the guarantee: relay-generated
+(NIP-29/43) and ephemeral events have no seq and are never suppressed (they
+are never in history); a subscription's REQ replaced by the same id starts a
+new window. Needs the SQLite backend (read_begin/put_seq); other backends keep
+at-least-once.
+
+**Live NIP-77 (docs/NIP77-LIVE.md).** Of the relays advertising 77 in NIP-11,
+six completed all sessions correctly (strfry 1.1.x and ditto-relay), one
+advertises 77 without implementing it, two could not be tested. NIP-11 is not
+a reliable signal: strfry-based damus / nos.lol / primal do not list 77.
 
 ## What is left
 
-1. Full cross-relay workload comparison (strfry, nostr-rs-relay, khatru) and
+1. Live NIP-77 with large sets / multi-round (live relays were tested with <= ~240 events, one round); the local strfry interop covers multi-round.
+2. Full cross-relay workload comparison (strfry, nostr-rs-relay, khatru) and
    10M-event / connection-scale runs (M7).
-2. Thin spots noted under section 13 above (T08, T09 audit, real ENOSPC).
-3. Phase E (NIP-666) remains deferred by decision.
-4. Container recipe is untested (no docker on the box).
-5. Cache budget / eviction (spec 13 T13 first clause) is not implemented.
+3. Thin spots noted under section 13 above (T08, T09 audit, real ENOSPC).
+4. Phase E (NIP-666) remains deferred by decision.
+5. Container recipe is untested (no docker on the box).
+6. Cache budget / eviction (spec 13 T13 first clause) is not implemented.
 
 ## Open questions
 
@@ -93,9 +107,9 @@ dispatch path, which the zero-regression rule protects. Test asserts
    it; per-connection cap is 4 sessions, relay-wide 4. Raise?
 3. `sync_max_items` is 500000 per session (larger sets get NEG-ERR
    "blocked:"). Right size for archive profiles?
-4. Fix the at-least-once handoff (finding above) at the cost of touching the
-   dispatch path, or document it?
-5. Re-run the publish bench alone (head vs cur vs base, 10 runs) on a quiet
-   box to close the 2fef88e median gap?
+4. Handoff exactly-once needs the SQLite backend hooks; keep the
+   at-least-once fallback for other backends (none exist today)?
+5. Add NIP-77 detection by probing (NEG-OPEN of an empty window) rather than
+   trusting NIP-11, for the repair client's relay choice?
 6. The "needs decision" items stay open: sqlite tag mode, read_pause,
    db_sync normal, env knobs, VFS, docs merge.
