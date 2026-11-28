@@ -40,8 +40,8 @@ the T09 restricted-kind acquisition audit remain thin.
 8 vCPU Intel Xeon (1 thread/core), 15 GiB RAM, /workspace on virtio disk
 (111 GiB free), Linux 6.12.113, gcc 14.2.0, vendored SQLite 3.54.1 with
 FTS5. Bench pinning: relay on CPUs 0-3, load generator on CPUs 4-7
-(`taskset`). clang is not installed on the box; the gate's clang stage
-therefore reports through the script's own path (0 warnings).
+(`taskset`). `clang` is not on the interactive PATH; the gate's clang stage
+reports 0 warnings (it uses zig cc, clang-based, from the python venv).
 
 ## Bench I (zero regression vs 1b877d5)
 
