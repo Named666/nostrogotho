@@ -1,0 +1,122 @@
+# Deploying nostrogotho (Linux)
+
+Operator notes for one relay process on Linux (Windows: use WSL2). Every
+command here was run on the branch Chord-DSHT; the container recipe at the
+end is not built by the test gate.
+
+## Build and check
+
+```sh
+cc -o nob nob.c && ./nob linux      # build/main (+ ngload, ngws_bench_server, neg_harness)
+tools/run_all_tests.sh              # full suite against build/main
+```
+
+All dependencies are vendored (thirdparty/, see thirdparty/VENDOR.md);
+nothing but libc and pthread is linked from the system.
+
+## Run
+
+```sh
+./build/main --config /etc/nostrogotho.conf -database /var/lib/nostrogotho/relay.sqlite -port 7447
+```
+
+Start from `nostrogotho.conf` in the repository: every key is listed there,
+commented out at its default. For a public relay set at least:
+
+| key | why |
+|---|---|
+| `relay_url = wss://relay.example.com` | the public URL; NIP-42 AUTH and NIP-62 vanish compare against it (the relay warns at startup when unset) |
+| `trusted_proxies = 127.0.0.1,::1` | take the client address from the proxy's X-Forwarded-For (rate limits, bans, logs) |
+| `db_max_mb` | optional cap on the database; when reached, publishes get `OK false "error: storage full"` and reads keep working |
+| `rate_*`, `banned_*`, `min_pow_difficulty` | abuse controls (off / permissive by default) |
+
+Defaults that matter: `db_sync = full` (a publish is OK'd only after its
+commit is durable), `nip42 = 1` (lazy AUTH: challenged when a request needs
+it, as strfry / khatru do), `sync_enabled = 0` (NIP-77 off), `acquire = 0`
+(no upstream connections), `projections = 0`.
+
+## TLS and reverse proxy
+
+The relay speaks plain `ws://`; terminate TLS in a reverse proxy and pass
+the WebSocket upgrade through. The matching nginx site (proxy timeouts,
+`proxy_buffering off`, forwarded headers) is in `nostrogotho.conf` under
+`trusted_proxies`. Make sure clients cannot reach the relay port directly
+from an address listed in `trusted_proxies`. Large deployments: see
+SCALING.md (file descriptor and proxy-tuple limits).
+
+## Health and readiness
+
+`GET /` with `Accept: application/nostr+json` returns the NIP-11 document
+once the relay accepts connections; use it as the readiness probe:
+
+```sh
+curl -fsS -H 'Accept: application/nostr+json' http://127.0.0.1:7447/ >/dev/null
+```
+
+`stats_log_secs = N` prints counters (queues, sheds, cache, acquisition,
+NIP-77) to stderr every N seconds.
+
+## Shutdown and restart
+
+SIGTERM or SIGINT stops intake and closes sessions; events already OK'd are
+committed (db_sync = full), so a restart loses nothing that was
+acknowledged (tests/test_durability.py also covers SIGKILL). Example
+systemd unit:
+
+```ini
+[Service]
+ExecStart=/opt/nostrogotho/build/main --config /etc/nostrogotho.conf -database /var/lib/nostrogotho/relay.sqlite -port 7447
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+LimitNOFILE=1048576
+User=nostrogotho
+WorkingDirectory=/var/lib/nostrogotho
+```
+
+## Backup and restore
+
+```sh
+./build/main -database relay.sqlite --backup /backups/relay-$(date +%F).sqlite   # online, while serving
+./build/main -database /backups/relay-2026-11-28.sqlite --check-db               # integrity + event count
+```
+
+`--backup` takes a consistent copy (SQLite VACUUM INTO) while the relay
+keeps serving, integrity-checks it and refuses to overwrite an existing
+file. To restore, stop the relay, replace the database file with the
+backup (remove stale `-wal`/`-shm` files next to the old one) and start.
+
+## Upgrades
+
+Schema changes are applied at startup, each step in one transaction: an
+interrupted upgrade leaves the previous layout and the next start redoes
+it (tests/test_migration.py). A database written by a newer build is
+refused at startup and left unchanged. Take a `--backup` before upgrading.
+
+## Profiles (configuration presets)
+
+| profile | keys |
+|---|---|
+| personal | `members_only = 1` or `rate_*` tight, `nip42 = 1` |
+| public | defaults + `relay_url`, `trusted_proxies`, `rate_*`, `min_pow_difficulty` as needed |
+| proxy / cache | `acquire = 1`, `acquire_relays = ...`, `acquire_fetch_misses = 1` |
+| archive / sync peer | `sync_enabled = 1` (NIP-77), optionally `acquire_repair_secs` |
+| search | `search = 1` (default), `query_cache_mb` |
+
+## Container (recipe, not built by the gate)
+
+```dockerfile
+FROM debian:bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+COPY . .
+RUN cc -o nob nob.c && ./nob linux
+
+FROM debian:bookworm-slim
+COPY --from=build /src/build/main /usr/local/bin/nostrogotho
+COPY nostrogotho.conf /etc/nostrogotho.conf
+VOLUME /data
+EXPOSE 7447
+STOPSIGNAL SIGTERM
+CMD ["nostrogotho", "--config", "/etc/nostrogotho.conf", "-database", "/data/relay.sqlite", "-port", "7447"]
+```
