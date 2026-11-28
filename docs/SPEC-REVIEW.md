@@ -1,6 +1,6 @@
 # Spec-completion review: Chord-DSHT vs docs/IMPLEMENTATION-SPEC.md
 
-Reviewed at 251ff47 (gate K), 2026-11-28 (updated after the handoff fix and live NIP-77 testing). Local branch, not pushed.
+Reviewed at 611a157 + the hinted-backoff test fix, 2026-11-28. Gate K ran at 126ced8 (docs after that do not change the binary). Local branch, not pushed.
 Per-item detail: docs/SPEC-MAPPING.md. Gate and bench logs:
 /workspace/bench/gate-results/chord-progress.txt, chord-gateH/I/J/K.txt,
 /workspace/bench/chordC/bench.txt.
@@ -88,6 +88,24 @@ at-least-once.
 six completed all sessions correctly (strfry 1.1.x and ditto-relay), one
 advertises 77 without implementing it, two could not be tested. NIP-11 is not
 a reliable signal: strfry-based damus / nos.lol / primal do not list 77.
+
+
+## Gate K (126ced8, 2026-11-28, America/Chicago)
+
+gcc: warnings 0, suite_rc=0, ctest_rc=0.
+clang (zig cc): 0. cppcheck: 0.
+ASan/UBSan: suite_rc=0, ctests_san 15 pass, reports 0.
+TSan: reports 0, suite_rc=1 on one assertion: test_acquire_hinted
+"backs off before being proposed again (2^failures min)" saw failures=3
+and 315s remaining, with a bound of 450-480s (8 min minus 30s). The
+backoff itself was right (retry_at = 2^3 minutes); later waits in the
+same test consumed ~165s under TSan, so a remaining-time window of 30s
+was too tight. No other TSan or functional failure (handoff 5/5, the
+rest of the TSan suite passed). fsync_check: OK.
+The assertion now measures the interval from when retirement was
+observed (and still requires it to be in the future). Rechecked 16/16
+on build/main and on gate K's TSan binary. The full TSan suite was not
+re-run.
 
 ## What is left
 
