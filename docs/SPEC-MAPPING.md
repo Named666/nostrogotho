@@ -18,7 +18,7 @@ author-interval range-sync semantics possible (spec section 15).
 | M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | T05 test_handoff, T06 test_sub_release (fakeup: slow-answer mode) | - |
 | M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | T07 test_interest_share, T10 test_rebind | - |
 | M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | T12 test_consistency | eviction n/a until a cache budget exists |
-| M7 Operator release | nostrogotho.conf presets, README/NIPS/SCALING docs | docs/DEPLOYMENT.md (build, run, proxy, readiness, shutdown, backup/restore, upgrades, profiles, container recipe) | full workload comparison vs strfry / nostr-rs-relay / khatru |
+| M7 Operator release | nostrogotho.conf presets, README/NIPS/SCALING docs | docs/DEPLOYMENT.md (build, run, proxy, readiness, shutdown, backup/restore, upgrades, profiles); `Dockerfile` (podman-verified); cross-relay workload comparison + relay-tester conformance vs strfry / khatru / nostr-rs-relay and gap matrix (docs/COMPETITIVE-GAPS.md); P0 compat fixes (49067ee), `/metrics` (38cf2e2), JSONL `--export`/`--import` (531668c) | - (open P1s listed in docs/COMPETITIVE-GAPS.md: write-policy plugin, config reload, push mirroring, permessage-deflate) |
 
 ## Acceptance tests (section 13)
 

@@ -109,20 +109,33 @@ refused at startup and left unchanged. Take a `--backup` before upgrading.
 | archive / sync peer | `sync_enabled = 1` (NIP-77), optionally `acquire = 1` and `acquire_repair_secs` (repair uses the same seed) |
 | search | `search = 1` (default), `query_cache_mb` |
 
-## Container (recipe, not built by the gate)
+## Container
 
-```dockerfile
-FROM debian:bookworm-slim AS build
-RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/*
-WORKDIR /src
-COPY . .
-RUN cc -o nob nob.c && ./nob linux
+The repository root has a two-stage `Dockerfile` (Debian bookworm-slim,
+gcc build stage; runtime image ~91 MB, non-root uid 10001, `/data`
+volume, port 7447, `STOPSIGNAL SIGTERM`). Verified with podman 5.4
+(2026-11-28): build, NIP-11, publish + REQ, clean SIGTERM stop (exit 0,
+<0.5 s), data kept across restart, `--export` / `--check-db` via exec.
 
-FROM debian:bookworm-slim
-COPY --from=build /src/build/main /usr/local/bin/nostrogotho
-COPY nostrogotho.conf /etc/nostrogotho.conf
-VOLUME /data
-EXPOSE 7447
-STOPSIGNAL SIGTERM
-CMD ["nostrogotho", "--config", "/etc/nostrogotho.conf", "-database", "/data/relay.sqlite", "-port", "7447"]
+```sh
+podman build -t nostrogotho .           # or docker build
+podman run -d --name relay -p 7447:7447 -v ngdata:/data nostrogotho
+podman exec relay nostrogotho --db /data/relay.sqlite --export > dump.jsonl
+podman exec relay nostrogotho --db /data/relay.sqlite --backup /data/copy.sqlite
 ```
+
+The image is built with `-march=x86-64-v2` so it runs on any recent
+x86-64 host; for a host-tuned binary pass
+`--build-arg NG_OPT="-O3 -march=native -flto=auto"`. Mount your own
+config over `/etc/nostrogotho.conf` (set `relay_url`). Not built by the
+gate.
+
+## Export / import (JSONL)
+
+`--export` writes every stored event as one JSON object per line, oldest
+first, from one read snapshot (safe while a relay serves the database);
+the format is strfry's `export`/`import` format (verified both ways with
+50k events). `--import file` (`-` = stdin) ingests such a file while
+serving, through the normal admission path (signatures, policy,
+replaceable and deletion rules), and logs
+`import: imported FILE: sent=.. imported=.. duplicate=.. rejected=..`.
