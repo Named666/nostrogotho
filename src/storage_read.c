@@ -1,5 +1,6 @@
 /* storage_read - SQLite read path (see storage_internal.h). Runs on worker
  * threads, each with its own read-only WAL connection. */
+#include "platform/ng_platform.h"
 #include "ng_config.h"
 #include "storage_internal.h"
 
@@ -86,11 +87,17 @@ event_t *ngdb_get_event_by_id(const char *id) {
 /* Stream one compiled query's rows to sender as ["EVENT", sub, {...}]. */
 /* The statement is bound with LIMIT limit+1: a row past the limit only
  * proves there are more (NIP-67) and is not sent. */
+/* ngdb_scan_records (NIP-77): rows go to the sender unrendered ("" json),
+ * and the per-filter limit is the scan cap instead of max_limit. */
+static NG_THREAD_LOCAL bool scan_mode;
+static NG_THREAD_LOCAL int scan_limit;
+
 static void render_row(sqlite3_stmt *stmt, send_records_callback_t sender, const char *sub) {
     if (!sender) return;                                  /* COUNT / HLL passes render nothing */
     event_t event;
     memset(&event, 0, sizeof event);
     ngdb_row_event(stmt, &event);
+    if (scan_mode) { sender("", &event); return; }
     json_builder_t *builder = json_builder_scratch(JSON_SCRATCH_QUERY);
     json_builder_append_string(builder, "EVENT");
     json_builder_append_string(builder, sub);
@@ -541,6 +548,7 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
         }
         int limit = !filter->limit_set ? ng_limits.default_limit
                   : filter->limit < ng_limits.max_limit ? filter->limit : ng_limits.max_limit;
+        if (scan_mode) limit = scan_limit;
 
         char rname[32];
         int policy = !do_count && filter->search && ng_search_ext(filter->search, "rank", rname, sizeof rname)
@@ -600,6 +608,22 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
     if (do_count && out_count) *out_count = total_count;
     if (out_more) *out_more = more;
     return NG_OK;
+}
+
+/* NIP-77 snapshot: every stored event matching one filter (no search),
+ * newest first, passed to sender with json "" (not rendered). At most
+ * cap rows (or the filter's own smaller limit); *over = more matched.
+ * One statement: its read snapshot ends when the scan returns. */
+ng_status_t ngdb_scan_records(const filter_t *filter, size_t cap, send_records_callback_t sender, bool *over) {
+    if (!filter || !sender || !over || cap == 0 || cap > (size_t) INT32_MAX - 1 || filter->search) return NG_E_INVALID;
+    *over = false;
+    scan_mode = true;
+    scan_limit = filter->limit_set && filter->limit >= 0 && (size_t) filter->limit < cap ? filter->limit : (int) cap;
+    bool more = false;
+    ng_status_t st = ngdb_send_records(sender, "", filter, 1, false, NULL, &more);
+    scan_mode = false;
+    *over = more && !(filter->limit_set && filter->limit >= 0 && (size_t) filter->limit < cap);
+    return st;
 }
 
 /* NIP-45 HyperLogLog over the pubkeys of the events one filter counts:

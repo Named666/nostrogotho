@@ -2,7 +2,8 @@
 # Full functional suite against build/${1:-main}:
 # test_core, test_ws, dedupe (both modes), config, nip13, overload (slow
 # reader / budgets), NIPs in both tag_index modes, durability, memidx crash
-# equivalence, RFC 6455 strict conformance and the randomized
+# equivalence, negentropy (C port vs the reference) and NIP-77 sync,
+# RFC 6455 strict conformance and the randomized
 # fragmentation/split fuzz (ngws echo server).
 cd "$(dirname "$0")/.."
 B=$PWD/build/${1:-main}; PY=${PY:-/workspace/ngvenv/bin/python}; rc=0
@@ -35,6 +36,8 @@ run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py
 run fetch env RELAY_BIN=$B $PY tests/test_fetch.py
 run segment env RELAY_BIN=$B $PY tests/test_segment.py
 run memidx_crash env RELAY_BIN=$B $PY tests/test_memidx_crash.py
+run negentropy env NEG_C=$PWD/build/neg_harness${2:-} $PY tests/test_negentropy.py
+run nip77 env RELAY_BIN=$B NEG_C=$PWD/build/neg_harness${2:-} $PY tests/test_nip77.py
 SB=build/ngws_bench_server${2:-}; pkill -f "$SB 9001" 2>/dev/null
 $SB 9001 2 echo >/tmp/echo.log 2>&1 & E=$!; sleep 0.5
 run rfc6455 env STRICT=1 $PY tests/rfc6455_conformance.py 127.0.0.1 9001

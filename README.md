@@ -100,6 +100,7 @@ The relay implements 13 NIPs. Status as of the 2026-09-03 audit:
 | 42 | Client Authentication | ✅ Complete | Yes |
 | 45 | Event Counts | ✅ Complete | Yes |
 | 62 | Request to Vanish | ✅ Complete | Yes |
+| 77 | Negentropy Syncing | ✅ Complete (opt-in, `sync_enabled = 1`) | Yes |
 
 **Target `supported_nips`:** `[1, 9, 11, 13, 16, 17, 26, 33, 40, 42, 45, 62]`
 
@@ -146,6 +147,7 @@ time ranges, and content search; stored events are delivered before EOSE.
 | 42 | Supported | Issues cryptographically random challenges and verifies signed client authentication events. |
 | 45 | Supported | Handles `COUNT` queries. |
 | 62 | Supported | Processes Request to Vanish events targeting this relay or `ALL_RELAYS`. |
+| 77 | Supported (opt-in) | Negentropy set reconciliation (C99 port of hoytech/negentropy, protocol 0x61) over a bounded, policy-visible snapshot of one filter; `sync_*` limits in nostrogotho.conf. |
 | AC | Supported | Handled WebRTC signaling for peer-to-peer communication. |
 
 ## Protocol Modules
@@ -168,7 +170,7 @@ large-scale social network. They are future work, not current support claims.
 | --- | --- | --- |
 | High | NIP-02, NIP-10, NIP-25, NIP-51, NIP-65 | Add social graph, thread, reaction, list, and relay-list indexing for feed construction and profile features. |
 | High | NIP-50 | Replace the SQLite `LIKE` search with a bounded full-text index, ranking, query limits, and abuse controls. |
-| High | NIP-45, NIP-77 | Add bounded approximate counts and Negentropy synchronization for efficient client refresh and relay migration. |
+| High | NIP-77 client | Use Negentropy in the acquirer for periodic repair of late or backdated events (the relay side is done). |
 | High | Relay operations | Add per-IP and per-pubkey rate limits, connection quotas, backpressure limits, event retention policies, metrics, structured logs, backups, and database migrations. |
 | Medium | NIP-29, NIP-72, NIP-86 | Add group/community events plus a relay-management API with authenticated administration and audit logging. |
 | Medium | NIP-05, NIP-19, NIP-21, NIP-27 | Add identifier, entity, URI, and reference-aware indexing to improve discovery and link resolution. |

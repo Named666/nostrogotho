@@ -766,6 +766,39 @@ static bool query_events(relay_conn_t *connection, const char *sub,
 
 static void release_filters(filter_t *filters, size_t n);
 
+static NG_THREAD_LOCAL relay_conn_t *scan_conn;
+static NG_THREAD_LOCAL relay_scan_fn scan_cb;
+static NG_THREAD_LOCAL void *scan_arg;
+
+static void scan_sender(const char *json, const event_t *event) {
+    (void) json;
+    if (event && plugins_can_deliver(event, scan_conn)) scan_cb(event, scan_arg);
+}
+
+const char *relay_core_scan(relay_conn_t *connection, const char *filter_json, size_t cap,
+                            relay_scan_fn cb, void *arg) {
+    static NG_THREAD_LOCAL char reason[256];
+    if (!storage_ctx || !storage_ctx->scan_records) return "error: sync is not available";
+    if (!ip_allow(connection, RL_REQ_IP)) return "rate-limited: too many requests from your IP, slow down";
+    filter_t filter;
+    memset(&filter, 0, sizeof filter);
+    const char *why = NULL;
+    if (!json_parse_filter_why(filter_json, &filter, &why)) return why ? why : "invalid: bad filter";   /* released by the parser */
+    if (filter.search) { filter_release(&filter); return "blocked: search filters cannot be synced"; }
+    if (admission && !admission(connection, RELAY_ADMIT_REQ, &why)) { filter_release(&filter); return why; }
+    reason[0] = '\0';
+    if (!plugins_accept_query(connection, &filter, 1, false, reason, sizeof reason)) { filter_release(&filter); return reason; }
+    scan_conn = connection; scan_cb = cb; scan_arg = arg;
+    bool over = false;
+    ng_status_t st = storage_ctx->scan_records(&filter, cap, scan_sender, &over);
+    scan_conn = NULL; scan_cb = NULL; scan_arg = NULL;
+    filter_release(&filter);
+    if (st == NG_E_TOOBIG) return "blocked: filter too complex (see NIP-11 limitation)";
+    if (st != NG_OK) return "error: query failed";
+    if (over) return "blocked: too many records";
+    return NULL;
+}
+
 /* Parse a REQ/COUNT's filters. Accepted layouts:
  *   ["REQ"/"COUNT", id, {filter1}, {filter2}, ...]   (standard)
  *   ["REQ"/"COUNT", id, [{filter1}, {filter2}]]      (wrapped array)

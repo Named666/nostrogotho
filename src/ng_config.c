@@ -9,7 +9,8 @@
 
 ng_limits_t ng_limits = {
     (size_t) 5 << 20, (size_t) 512 << 10, (size_t) 256 << 10, 5000,
-    100, 20, 100, 500, 500, 5000, 10000, 1, "epaqtdhk", 2000, "memory", 0, 300, 16, 30
+    100, 20, 100, 500, 500, 5000, 10000, 1, "epaqtdhk", 2000, "memory", 0, 300, 16, 30,
+    0, 4, 500000, 60, 60000
 };
 
 void ng_limits_defaults(ng_limits_t *l) {
@@ -32,6 +33,11 @@ void ng_limits_defaults(ng_limits_t *l) {
     l->tag_index_snapshot_secs = 300;
     l->query_cache_mb = 16;
     l->query_cache_ttl = 30;
+    l->sync_enabled = 0;
+    l->sync_max_sessions = 4;
+    l->sync_max_items = 500000;
+    l->sync_idle_secs = 60;
+    l->sync_frame_limit = 60000;
 }
 
 void ng_limits_apply(const ng_limits_t *l) {
@@ -227,6 +233,11 @@ static const cfg_key_t keys[] = {
     { "tag_index_snapshot_secs", K_INT, 0, 604800,                     F(limits.tag_index_snapshot_secs) },
     { "query_cache_mb",     K_INT,     0, 65536,                       F(limits.query_cache_mb) },
     { "query_cache_ttl",    K_INT,     1, 86400,                       F(limits.query_cache_ttl) },
+    { "sync_enabled",       K_INT,     0, 1,                           F(limits.sync_enabled) },
+    { "sync_max_sessions",  K_INT,     1, 64,                          F(limits.sync_max_sessions) },
+    { "sync_max_items",     K_INT,     1, 50000000,                    F(limits.sync_max_items) },
+    { "sync_idle_secs",     K_INT,     1, 86400,                       F(limits.sync_idle_secs) },
+    { "sync_frame_limit",   K_INT,     0, 1 << 30,                     F(limits.sync_frame_limit) },
     { "rate_events_per_min_ip",     K_INT, 0, 10000000, F(policy.event_ip_per_min) },
     { "rate_events_burst_ip",       K_INT, 1, 1000000,  F(policy.event_ip_burst) },
     { "rate_events_per_min_pubkey", K_INT, 0, 10000000, F(policy.event_pubkey_per_min) },

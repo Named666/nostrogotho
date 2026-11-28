@@ -49,6 +49,11 @@ typedef struct {
     int tag_index_snapshot_secs;/* tag_index_snapshot_secs: memory index snapshot interval, 0 = shutdown only */
     int query_cache_mb;         /* query_cache_mb: response cache (anonymous REQ/COUNT replies), 0 = off */
     int query_cache_ttl;        /* query_cache_ttl: seconds an unchanged reply may be reused */
+    int sync_enabled;           /* sync_enabled: 1 = NIP-77 negentropy sync offered (default 0) */
+    int sync_max_sessions;      /* sync_max_sessions: concurrent NIP-77 sessions, relay-wide */
+    int sync_max_items;         /* sync_max_items: events one NIP-77 session may reconcile */
+    int sync_idle_secs;         /* sync_idle_secs: an idle session may be reclaimed after this */
+    int sync_frame_limit;       /* sync_frame_limit: bytes of one NEG-MSG reply (0 = unlimited) */
 } ng_limits_t;
 
 /* Relay identity and policy (NIP-11 document, NIP-42 relay tag, NIP-62).

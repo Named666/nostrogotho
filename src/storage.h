@@ -296,6 +296,13 @@ typedef struct storage_context {
     ng_status_t (*count_hll)(const filter_t *filter, int offset,
                              int *out_count, uint8_t hll[256]);
 
+    /* NIP-77 snapshot of one filter (reader threads): sender(json "",
+     * event) per matching stored event, at most cap (or the filter's
+     * smaller limit); *over = more matched than cap. Search filters are
+     * NG_E_INVALID. NULL in backends without it. */
+    ng_status_t (*scan_records)(const filter_t *filter, size_t cap,
+                                send_records_callback_t sender, bool *over);
+
     /* Multi-threaded backends: per-thread connection management and write
      * batching (BEGIN IMMEDIATE ... COMMIT). Only the single writer thread
      * calls the write functions / begin_batch / commit_batch. */

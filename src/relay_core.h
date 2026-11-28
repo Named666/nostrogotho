@@ -54,6 +54,16 @@ void relay_core_run_timers(void);
 
 storage_context_t *relay_core_storage(void);
 
+/* NIP-77 snapshot (the connection's shard thread): parse one filter, apply
+ * the REQ rate limit, admission and plugin query policy, then call cb for
+ * each stored event matching it that the plugins would deliver to this
+ * connection (private kinds, groups, expired events are excluded), at most
+ * cap. NULL on success, else the NIP-01 reason ("blocked: too many..."
+ * past cap). The read snapshot ends before this returns. */
+typedef void (*relay_scan_fn)(const event_t *ev, void *arg);
+const char *relay_core_scan(relay_conn_t *conn, const char *filter_json, size_t cap,
+                            relay_scan_fn cb, void *arg);
+
 /* Asynchronous publish hook. When set, a prechecked EVENT is handed to it
  * (heap event_t, ownership transferred; conn already retained by the core
  * via relay_conn_retain — the hook's consumer must release it). When NULL
