@@ -1,0 +1,49 @@
+# IMPLEMENTATION-SPEC.md -> Chord-DSHT: what exists, what was built, gaps
+
+Status of the owner's specification (docs/IMPLEMENTATION-SPEC.md, rev
+2026-11-21) against branch Chord-DSHT. "Exists" cites the commits that
+already deliver an item; "Gap" is open work. Phase E (NIP-666 ring 71c7be6,
+segments f8a8317) is deferred and kept: new work keeps author-keyed
+placement (full 32-byte pubkey, `successor(pubkey)`), origin context and
+author-interval range-sync semantics possible (spec section 15).
+
+## Milestones (section 14)
+
+| Milestone | Exists | Built now | Gap |
+|---|---|---|---|
+| M0 Baseline | pinned vendored deps (thirdparty/VENDOR.md, 9b7de8d), strict/clang/cppcheck/ASan/UBSan/TSan gate (bb999f9, tools/strict_check.sh, bench/fullgate.sh), fsync proof (1f961ac), ngload + realistic workload (b05b045), baseline 1b877d5 bench (run3) | - | written baseline report in the repo format of section 13 (pinned CPU/RAM/disk per run) |
+| M1 Hardening | bounded queues/budgets (08c7170, 13d81b8), rate limits + bans (f7846d6), FULL sync default (06a0d72), live counters (cbdd6e1), checked OOM paths (735c1cd, 5eee98b) | - | backup/restore tool + test (T13), disk-full test (T13), schema migration test (T14) |
+| M2 Relay pool | acquire: config (2ee8d6a), schema (619ccb0), ingestion (686ac72), hostile upstreams (0ad439f), targeted subs (b0f6521), BearSSL wss:// (8fc289b), NIP-65 hinted relays (f17894b) + backoff (5fccbe6) | - | source migration (move a source's cursor/provenance), formal T04 three-upstream single-row test |
+| M3 Negentropy | - | NIP-77: C99 port (src/negentropy.c, byte-identical to the JS and C++ references), relay NEG-OPEN/MSG/CLOSE/ERR (src/nips/nip77.c), bounded policy-visible snapshot (relay_core_scan + ngdb_scan_records), limits, tests (tests/test_nip77.py, tests/test_negentropy.py), bytes-vs-replay bench (tools/bench/nip77_bytes.py) | strfry wire interop run (see progress log), acquirer-side NIP-77 repair client |
+| M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | - | historical/live handoff test against a scripted mock relay (T05), CLOSE/reuse releasing upstream refs (T06) |
+| M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | - | exact interest reuse across 100 identical subs (T07), DNS-rebinding block (T10) |
+| M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | - | FTS/projection consistency after expiry/eviction/rebuild (T12) |
+| M7 Operator release | nostrogotho.conf presets, README/NIPS/SCALING docs | - | full workload comparison vs strfry / nostr-rs-relay / khatru, deployment docs |
+
+## Acceptance tests (section 13)
+
+| ID | Covered by | Gap |
+|---|---|---|
+| T01 | test_core, test_nips (both tag modes), auth_off / auth_lazy sections | - |
+| T02 | test_core invalid id/sig, test_acquire_bad | - |
+| T03 | test_durability (SIGKILL), tools/fsync_check | power loss not tested |
+| T04 | dedupe tests, test_acquire | explicit 3-upstream provenance test |
+| T05 | test_nips EOSE/limits, test_fetch | concurrent history/commit race test |
+| T06 | test_core CLOSE/reuse | upstream ref release |
+| T07 | - | gap |
+| T08 | test_acquire_bad, acquire backoff | deadline/queue budget assertions |
+| T09 | test_nips (NIP-17/42/29), test_qcache viewer isolation, test_nip77 private exclusion | acquisition of restricted kinds (default reject) audit |
+| T10 | test_acquire_hinted (URL policy) | DNS rebinding |
+| T11 | test_nip77 (set repair, deleted/replaced not offered), test_negentropy | strfry interop run |
+| T12 | test_rank, test_projections | rebuild/eviction cases |
+| T13 | - | backup/restore, disk full |
+| T14 | - | schema migration |
+| T15 | test_overload, ngload storm | - |
+| T16 | test_durability restart, signals (4ba90b6) | - |
+
+## Configuration keys (section 12)
+
+`sync_enabled` (false) and `sync_max_sessions` (4) as specified; added
+`sync_max_items` (500000), `sync_idle_secs` (60), `sync_frame_limit` (60000).
+NIP-42 follows the relays the owner named (see chord-progress.txt DECISION):
+`nip42 = 1` default (lazy challenge), `2` on connect, `0` off.
