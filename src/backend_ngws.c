@@ -260,7 +260,7 @@ void server_set_config(const ng_config_t *cfg) { opt = *cfg; opt_set = true; }
 /* stats_log_secs: one live line with the counters otherwise printed only at
  * shutdown (overload, response cache, on-demand fetch). Checkpoint thread. */
 static void stats_log(void) {
-    char q[256] = "", f[160] = "";
+    char q[256] = "", f[256] = "";
     if (qcache_enabled()) {
         qcache_stats_t qs; qcache_stats(&qs);
         snprintf(q, sizeof q, " qcache_hits=%llu qcache_coalesced=%llu qcache_misses=%llu qcache_cold=%llu qcache_big=%llu"
@@ -269,8 +269,10 @@ static void stats_log(void) {
     }
     if (acquire_fetch_enabled()) {
         acquire_stats_t a; acquire_stats(&a);
-        snprintf(f, sizeof f, " fetch_asked=%llu fetch_reqs=%llu fetch_events=%llu fetch_timeouts=%llu",
-                 a.fetch_asked, a.fetch_reqs, a.fetch_events, a.fetch_timeouts);
+        snprintf(f, sizeof f, " fetch_asked=%llu fetch_reqs=%llu fetch_events=%llu fetch_timeouts=%llu"
+                 " repair_runs=%llu repair_done=%llu repair_failed=%llu repair_need=%llu",
+                 a.fetch_asked, a.fetch_reqs, a.fetch_events, a.fetch_timeouts,
+                 a.repair_runs, a.repair_done, a.repair_failed, a.repair_need);
     }
     fprintf(stderr, "stats: conns=%llu shed_inline=%llu shed_admission=%llu shed_writer_full=%llu%s%s\n",
             (unsigned long long) ng_atomic_load(&stat_open_conns), (unsigned long long) ng_atomic_load(&stat_shed_loop),

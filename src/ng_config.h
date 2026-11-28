@@ -132,6 +132,9 @@ typedef struct {
     int hinted_private;         /* acquire_hinted_private: 1 = hinted relays may resolve to loopback / private addresses (tests, LANs) */
     int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1, default) or only targeted (0) */
     int fetch_misses;           /* acquire_fetch_misses: ask the upstreams for ids / profiles a REQ missed locally (1, default) */
+    int repair_secs;            /* acquire_repair_secs: NIP-77 repair of the acquire_filter window every N s per upstream (0 = off, default) */
+    int repair_window_secs;     /* acquire_repair_window_secs: the window repaired (since = now - window) */
+    int repair_max_items;       /* acquire_repair_max_items: local events one repair may reconcile */
 } ng_acquire_t;
 
 /* Cross-key check of the acquire block (pure): NG_OK when off, or when on

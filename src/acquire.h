@@ -40,6 +40,7 @@ typedef struct {
     unsigned long long events, accepted, duplicate, rejected, refused;
     unsigned long long connects, disconnects, eose, closed, paused, targeted_reqs, targeted_dropped;
     unsigned long long fetch_asked, fetch_reqs, fetch_events, fetch_timeouts;
+    unsigned long long repair_runs, repair_done, repair_failed, repair_need;
 } acquire_stats_t;
 void acquire_stats(acquire_stats_t *out);
 

@@ -26,6 +26,8 @@
 #include "relay_core.h"
 #include "storage.h"
 #include "ws_proto.h"
+#include "negentropy.h"
+#include "json_util.h"
 
 #define TICK_MS        100
 #define PERSIST_MS     1000
@@ -42,6 +44,9 @@
 #define F_TIMEOUT_MS   15000        /* a fetch REQ without EOSE by then is closed */
 #define F_RECENT       4096         /* recently asked items (dedupe / negative cache) */
 #define F_RECENT_S     600          /* an item asked is not asked again for this long */
+#define SUB_REPAIR     "ngr"        /* NIP-77 repair session (acquire_repair_secs) */
+#define R_TIMEOUT_MS   30000        /* a repair step without an answer by then is abandoned */
+#define R_FRAME_LIMIT  60000
 #define HINT_MAX_FAILURES 3         /* consecutive failures: a hinted session retires; the relay is proposed
                                      * again after its backoff (relay_source.retry_at: 2^failures min, <= 24 h) */
 
@@ -104,6 +109,8 @@ typedef struct {
     char *t_new; int t_new_count; bool t_new_ready;
     /* on-demand fetch: one REQ at a time (acquisition thread) */
     bool f_open; long long f_sent_ms;
+    /* NIP-77 repair (acquisition thread): the local snapshot and initiator */
+    neg_storage_t r_st; neg_t r_ne; bool r_open; long long r_next_ms, r_sent_ms; int r_fails;
     /* any thread */
     ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
 } sess_t;
@@ -135,7 +142,8 @@ static bool stopped_sockets;
 
 static ng_atomic_ullong st_events, st_accepted, st_dup, st_rejected, st_refused, st_connects, st_disconnects, st_eose,
                         st_paused, st_closed, st_t_reqs, st_t_dropped,
-                        st_f_asked, st_f_reqs, st_f_events, st_f_timeouts;
+                        st_f_asked, st_f_reqs, st_f_events, st_f_timeouts,
+                        st_r_runs, st_r_done, st_r_failed, st_r_need;
 
 void acquire_stats(acquire_stats_t *o) {
     o->events = ng_atomic_load(&st_events); o->accepted = ng_atomic_load(&st_accepted);
@@ -146,6 +154,8 @@ void acquire_stats(acquire_stats_t *o) {
     o->targeted_reqs = ng_atomic_load(&st_t_reqs); o->targeted_dropped = ng_atomic_load(&st_t_dropped);
     o->fetch_asked = ng_atomic_load(&st_f_asked); o->fetch_reqs = ng_atomic_load(&st_f_reqs);
     o->fetch_events = ng_atomic_load(&st_f_events); o->fetch_timeouts = ng_atomic_load(&st_f_timeouts);
+    o->repair_runs = ng_atomic_load(&st_r_runs); o->repair_done = ng_atomic_load(&st_r_done);
+    o->repair_failed = ng_atomic_load(&st_r_failed); o->repair_need = ng_atomic_load(&st_r_need);
 }
 
 static void ws_send(sess_t *s, int op, const char *data, size_t len);
@@ -254,6 +264,125 @@ static long long mono_ms(void) {
     return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 static long long wall_s(void) { return (long long) time(NULL); }
+
+/* ---------------------------------------------------- NIP-77 repair ---- */
+/* Every acquire_repair_secs per configured upstream (after its live EOSE):
+ * reconcile the acquire_filter window [now - acquire_repair_window_secs,
+ * now - 60] with the upstream over NIP-77 and queue what it has and we do
+ * not on the on-demand fetch path (bounded: F_MAX_PENDING, asked once per
+ * F_RECENT_S). This catches what live + backfill cannot see: events
+ * published upstream late with a created_at before the live REQ's since
+ * (backdated or delayed). The local set is read on this thread's own
+ * read-only connection in one statement (bounded: acquire_repair_max_items)
+ * before anything is sent, so no read transaction waits on the network.
+ * Events are never uploaded (direction down only). An upstream without
+ * NIP-77 (NEG-ERR, a NOTICE and no answer) backs off exponentially. */
+static bool r_db;                                /* this thread's read connection is open */
+
+static void r_end(sess_t *s, bool ok, long long now) {
+    if (s->r_open && s->state == S_OPEN) {
+        char b[48]; int n = snprintf(b, sizeof b, "[\"NEG-CLOSE\",\"" SUB_REPAIR "\"]");
+        ws_send(s, WS_OP_TEXT, b, (size_t) n);
+    }
+    s->r_open = false;
+    neg_storage_free(&s->r_st);
+    if (ok) { s->r_fails = 0; ng_atomic_fetch_add(&st_r_done, 1); }
+    else { if (s->r_fails < 6) s->r_fails++; ng_atomic_fetch_add(&st_r_failed, 1); }
+    s->r_next_ms = now + (long long) A.repair_secs * 1000 * (1LL << (ok ? 0 : s->r_fails));
+}
+
+static neg_storage_t *r_cur;                     /* the snapshot r_start is filling */
+
+static void r_add(const char *json, const event_t *ev) {
+    (void) json;
+    uint8_t id[32]; size_t n = 0;
+    if (!r_cur || ev->created_at < 0 || !hex_to_bytes(ev->id, 64, id, sizeof id, &n) || n != 32) return;
+    if (!neg_storage_add(r_cur, (uint64_t) ev->created_at, id)) r_cur = NULL;   /* OOM: abandon */
+}
+static void r_send_msg(sess_t *s, bool open, const char *flt, const neg_buf_t *out) {
+    char *hex = bytes_to_hex(out->p, out->len);
+    if (!hex) return;
+    size_t cap = strlen(hex) + (flt ? strlen(flt) : 0) + 64;
+    char *b = (char *) malloc(cap);
+    if (b) {
+        int n = open ? snprintf(b, cap, "[\"NEG-OPEN\",\"" SUB_REPAIR "\",%s,\"%s\"]", flt, hex)
+                     : snprintf(b, cap, "[\"NEG-MSG\",\"" SUB_REPAIR "\",\"%s\"]", hex);
+        if (n > 0 && (size_t) n < cap) ws_send(s, WS_OP_TEXT, b, (size_t) n);
+        free(b);
+    }
+    free(hex);
+}
+
+static void r_start(sess_t *s, long long now) {
+    storage_context_t *st = relay_core_storage();
+    s->r_next_ms = now + (long long) A.repair_secs * 1000;
+    if (!st || !st->scan_records) return;
+    if (!r_db) { if (st->thread_open && !st->thread_open(true)) return; r_db = true; }
+    long long until = wall_s() - 60, since = until - A.repair_window_secs;
+    char flt[640];
+    int fl = snprintf(flt, sizeof flt, "{%s%s\"since\":%lld,\"until\":%lld}", filter_body, filter_body[0] ? "," : "",
+                      since < 0 ? 0 : since, until);
+    if (fl <= 0 || (size_t) fl >= sizeof flt) return;
+    filter_t f;
+    if (!json_parse_filter(flt, &f)) return;
+    neg_storage_init(&s->r_st);
+    r_cur = &s->r_st;
+    bool over = false;
+    ng_status_t rc = st->scan_records(&f, (size_t) A.repair_max_items, r_add, &over);
+    bool oom = r_cur == NULL;
+    r_cur = NULL;
+    filter_release(&f);
+    ng_atomic_fetch_add(&st_r_runs, 1);
+    if (rc != NG_OK || over || oom) {
+        if (over) fprintf(stderr, "acquire: %s repair window holds more than acquire_repair_max_items: skipped\n", s->url);
+        r_end(s, false, now);
+        return;
+    }
+    neg_storage_seal(&s->r_st);
+    const char *err = NULL;
+    neg_buf_t out = {0};
+    if (!neg_init(&s->r_ne, &s->r_st, R_FRAME_LIMIT, &err) || !neg_initiate(&s->r_ne, &out, &err)) {
+        neg_buf_free(&out); r_end(s, false, now); return;
+    }
+    s->r_open = true; s->r_sent_ms = now;
+    r_send_msg(s, true, flt, &out);
+    neg_buf_free(&out);
+}
+
+static void r_on_msg(sess_t *s, jstr_t hexv) {
+    long long now = mono_ms();
+    char *hex = NULL; size_t hl = 0;
+    uint8_t *q = NULL; size_t qn = 0;
+    if (hexv.len >= 2 && hexv.buf[0] == '"') { hex = (char *) hexv.buf + 1; hl = hexv.len - 2; }
+    if (!hex || !hl || (hl & 1) || !(q = (uint8_t *) malloc(hl / 2)) || !hex_to_bytes(hex, hl, q, hl / 2, &qn)) {
+        free(q); r_end(s, false, now); return;
+    }
+    neg_buf_t out = {0};
+    neg_ids_t have = {0}, need = {0};
+    const char *err = NULL;
+    bool ok = neg_reconcile_ids(&s->r_ne, q, qn, &out, &have, &need, &err);
+    free(q);
+    if (ok && need.n) {
+        long long now_s = wall_s();
+        bool any = false;
+        char h[65];
+        pthread_mutex_lock(&f_mu);
+        for (size_t i = 0; i < need.n; i++) {
+            for (int k = 0; k < 32; k++) { static const char x[] = "0123456789abcdef"; h[2 * k] = x[need.v[i][k] >> 4]; h[2 * k + 1] = x[need.v[i][k] & 15]; }
+            h[64] = '\0';
+            any |= f_enqueue('i', h, now_s);
+        }
+        pthread_mutex_unlock(&f_mu);
+        ng_atomic_fetch_add(&st_r_need, (unsigned long long) need.n);
+        (void) any;
+    }
+    neg_ids_free(&have); neg_ids_free(&need);
+    if (!ok) { neg_buf_free(&out); r_end(s, false, now); return; }
+    if (out.len <= 1) { neg_buf_free(&out); r_end(s, true, now); return; }   /* reconciled */
+    s->r_sent_ms = now;
+    r_send_msg(s, false, NULL, &out);
+    neg_buf_free(&out);
+}
 
 /* ------------------------------------------------- writer metadata jobs -- */
 typedef struct { int64_t relay_id; int64_t now; char id[65]; } obs_job_t;
@@ -763,6 +892,10 @@ static void on_text(sess_t *s, const char *m, size_t n) {
     if (jl_tok_eq(el[0], "EVENT") && k >= 3 && el[2].len && el[2].buf[0] == '{') on_upstream_event(s, el[1], el[2].buf, el[2].len);
     else if (jl_tok_eq(el[0], "EOSE") && k >= 2) on_eose(s, el[1]);
     else if (jl_tok_eq(el[0], "CLOSED") && k >= 2) on_closed(s, el[1], k >= 3 ? el[2] : jl_str_n(NULL, 0));
+    else if (s->r_open && k >= 3 && jl_tok_eq(el[1], SUB_REPAIR)) {
+        if (jl_tok_eq(el[0], "NEG-MSG")) r_on_msg(s, el[2]);
+        else if (jl_tok_eq(el[0], "NEG-ERR")) { s->r_open = false; r_end(s, false, mono_ms()); }   /* no NEG-CLOSE after NEG-ERR */
+    }
     /* NOTICE / AUTH / OK / COUNT: nothing to do */
 }
 
@@ -898,6 +1031,7 @@ static void sess_reset(sess_t *s) {
     s->tl_dead = false;
     if (s->state == S_OPEN) ng_atomic_fetch_sub(&n_open, 1);
     s->f_open = false;
+    if (s->r_open || s->r_st.items) { s->r_open = false; neg_storage_free(&s->r_st); }
     s->s = NULL; s->state = S_IDLE;
     s->rlen = s->mlen = s->olen = 0; s->in_msg = false;
     s->paused = s->paused_rate = false;
@@ -1108,6 +1242,11 @@ static void tick_sess(sess_t *s, long long now) {
         return;
     }
     if (targeted_on) take_targeted(s);
+    if (s->r_open && now - s->r_sent_ms >= R_TIMEOUT_MS) r_end(s, false, now);   /* no NIP-77 there, or stalled */
+    if (A.repair_secs > 0 && fetch_on && A.firehose && !s->dyn && s->live_eose && !s->r_open && now >= s->r_next_ms) {
+        if (!s->r_next_ms) s->r_next_ms = now + (long long) A.repair_secs * 1000;   /* first run one period after the live EOSE */
+        else r_start(s, now);
+    }
     if (now >= s->resub_at_ms) {
         if (!s->live_open && A.firehose && !s->dyn) start_live(s);
         start_backfill_page(s);                  /* no-op unless a window waits */
@@ -1193,6 +1332,7 @@ static void *acq_thread(void *arg) {
     pthread_setname_np(pthread_self(), "ng-acquire");
 #endif
     us_loop_run(loop);
+    if (r_db) { storage_context_t *st = relay_core_storage(); if (st && st->thread_close) st->thread_close(); r_db = false; }
     return NULL;
 }
 

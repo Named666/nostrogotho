@@ -93,6 +93,9 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
     cfg->acquire.firehose = 1;
     cfg->acquire.fetch_misses = 1;
+    cfg->acquire.repair_secs = 0;
+    cfg->acquire.repair_window_secs = 86400;
+    cfg->acquire.repair_max_items = 100000;
 }
 
 /* Bounds of the i-th comma-separated entry of list, trimmed; false if none. */
@@ -272,6 +275,9 @@ static const cfg_key_t keys[] = {
     { "acquire_hinted_private", K_INT, 0, 1,                             F(acquire.hinted_private) },
     { "acquire_firehose",   K_INT,     0, 1,                             F(acquire.firehose) },
     { "acquire_fetch_misses", K_INT,   0, 1,                             F(acquire.fetch_misses) },
+    { "acquire_repair_secs", K_INT,    0, 604800,                        F(acquire.repair_secs) },
+    { "acquire_repair_window_secs", K_INT, 60, 1 << 30,                  F(acquire.repair_window_secs) },
+    { "acquire_repair_max_items", K_INT, 1, 10000000,                    F(acquire.repair_max_items) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
 };
 #undef F

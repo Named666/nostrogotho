@@ -34,6 +34,7 @@ run acquire_targeted env RELAY_BIN=$B $PY tests/test_acquire_targeted.py
 run acquire_tls env RELAY_BIN=$B $PY tests/test_acquire_tls.py
 run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py
 run fetch env RELAY_BIN=$B $PY tests/test_fetch.py
+run acquire_repair env RELAY_BIN=$B $PY tests/test_acquire_repair.py
 run segment env RELAY_BIN=$B $PY tests/test_segment.py
 run memidx_crash env RELAY_BIN=$B $PY tests/test_memidx_crash.py
 run negentropy env NEG_C=$PWD/build/neg_harness${2:-} $PY tests/test_negentropy.py
