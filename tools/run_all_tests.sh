@@ -38,6 +38,7 @@ run segment env RELAY_BIN=$B $PY tests/test_segment.py
 run memidx_crash env RELAY_BIN=$B $PY tests/test_memidx_crash.py
 run negentropy env NEG_C=$PWD/build/neg_harness${2:-} $PY tests/test_negentropy.py
 run nip77 env RELAY_BIN=$B NEG_C=$PWD/build/neg_harness${2:-} $PY tests/test_nip77.py
+run strfry_interop env RELAY_BIN=$B NEG_C=$PWD/build/neg_harness${2:-} $PY tests/interop_strfry.py   # SKIP without STRFRY / /tmp/strfry
 SB=build/ngws_bench_server${2:-}; pkill -f "$SB 9001" 2>/dev/null
 $SB 9001 2 echo >/tmp/echo.log 2>&1 & E=$!; sleep 0.5
 run rfc6455 env STRICT=1 $PY tests/rfc6455_conformance.py 127.0.0.1 9001

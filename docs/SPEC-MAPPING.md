@@ -14,7 +14,7 @@ author-interval range-sync semantics possible (spec section 15).
 | M0 Baseline | pinned vendored deps (thirdparty/VENDOR.md, 9b7de8d), strict/clang/cppcheck/ASan/UBSan/TSan gate (bb999f9, tools/strict_check.sh, bench/fullgate.sh), fsync proof (1f961ac), ngload + realistic workload (b05b045), baseline 1b877d5 bench (run3) | - | written baseline report in the repo format of section 13 (pinned CPU/RAM/disk per run) |
 | M1 Hardening | bounded queues/budgets (08c7170, 13d81b8), rate limits + bans (f7846d6), FULL sync default (06a0d72), live counters (cbdd6e1), checked OOM paths (735c1cd, 5eee98b) | - | backup/restore tool + test (T13), disk-full test (T13), schema migration test (T14) |
 | M2 Relay pool | acquire: config (2ee8d6a), schema (619ccb0), ingestion (686ac72), hostile upstreams (0ad439f), targeted subs (b0f6521), BearSSL wss:// (8fc289b), NIP-65 hinted relays (f17894b) + backoff (5fccbe6) | - | source migration (move a source's cursor/provenance), formal T04 three-upstream single-row test |
-| M3 Negentropy | - | NIP-77: C99 port (src/negentropy.c, byte-identical to the JS and C++ references), relay NEG-OPEN/MSG/CLOSE/ERR (src/nips/nip77.c), bounded policy-visible snapshot (relay_core_scan + ngdb_scan_records), limits, tests (tests/test_nip77.py, tests/test_negentropy.py), bytes-vs-replay bench (tools/bench/nip77_bytes.py) | strfry wire interop run (see progress log), acquirer-side NIP-77 repair client |
+| M3 Negentropy | - | NIP-77: C99 port (src/negentropy.c, byte-identical to the JS and C++ references), relay NEG-OPEN/MSG/CLOSE/ERR (src/nips/nip77.c), bounded policy-visible snapshot (relay_core_scan + ngdb_scan_records), limits, tests (tests/test_nip77.py, tests/test_negentropy.py), bytes-vs-replay bench (tools/bench/nip77_bytes.py) | acquirer-side NIP-77 repair client (strfry interop: tests/interop_strfry.py, both directions) |
 | M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | - | historical/live handoff test against a scripted mock relay (T05), CLOSE/reuse releasing upstream refs (T06) |
 | M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | - | exact interest reuse across 100 identical subs (T07), DNS-rebinding block (T10) |
 | M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | - | FTS/projection consistency after expiry/eviction/rebuild (T12) |
@@ -34,7 +34,7 @@ author-interval range-sync semantics possible (spec section 15).
 | T08 | test_acquire_bad, acquire backoff | deadline/queue budget assertions |
 | T09 | test_nips (NIP-17/42/29), test_qcache viewer isolation, test_nip77 private exclusion | acquisition of restricted kinds (default reject) audit |
 | T10 | test_acquire_hinted (URL policy) | DNS rebinding |
-| T11 | test_nip77 (set repair, deleted/replaced not offered), test_negentropy | strfry interop run |
+| T11 | test_nip77 (set repair, deleted/replaced not offered), test_negentropy, interop_strfry (strfry sync both ways) | - |
 | T12 | test_rank, test_projections | rebuild/eviction cases |
 | T13 | - | backup/restore, disk full |
 | T14 | - | schema migration |
