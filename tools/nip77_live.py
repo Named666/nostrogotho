@@ -104,7 +104,7 @@ def check(spec):
         if len(T2) >= 20:
             time.sleep(SPACE)
             half = {e["id"] for e in T2[::2]}
-            res, err = nc.sync(c, "n3", flt, nc.items_of([e for e in T if e["id"] in half]))
+            res, err = nc.sync(c, "n3", flt, nc.items_of([e for e in T if e["id"] in half]), limit=int(os.environ.get("LIVE_FRAME", "0")))
             if res is None: r["error"] = f"session C: {err}"; return r
             have, need, nb, rounds = res
             r["C"] = {"ok": not have and set(need) == ids - half, "need": len(need), "bytes": nb, "rounds": rounds}
