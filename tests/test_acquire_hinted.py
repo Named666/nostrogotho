@@ -79,8 +79,9 @@ c1 = h1.conns
 cat, ws, pub, have = setup("acquire_hinted_relays = 4\nacquire_hinted_private = 1\n")
 check("h1 connected too (budget 3), X's event acquired", wait(lambda: have(nx)) and h1.conns > c1)
 check("h1 is asked only for X (W names h1 as read only)", authors(h1) == {X.pk}, authors(h1))
-check("the unreachable hinted relay retires", wait(lambda: f"hinted relay {dead} retired (unreachable)" in cat.logtext()),
-      cat.logtext()[-400:])
+ok_ret = wait(lambda: f"hinted relay {dead} retired (unreachable)" in cat.logtext())
+t_retire = time.time()
+check("the unreachable hinted relay retires", ok_ret, cat.logtext()[-400:])
 check("the configured upstream still gets the authors no relay of ours names (R)",
       R.pk in authors(u1) and Z.pk in authors(u1), authors(u1))
 check("h3 connected for V", wait(lambda: h3.conns > 0 and V.pk in authors(h3)), authors(h3))
@@ -88,10 +89,17 @@ pub(V.ev("", 10002, [["r", "wss://elsewhere.example", "write"]], now - 50))
 check("V's new NIP-65 list without h3: h3 retires", wait(lambda: f"hinted relay {h3.url} retired (no author" in cat.logtext()),
       cat.logtext()[-400:])
 check("X stays at h1 (observed publishing there, not only named)", f"hinted relay {h1.url} retired" not in cat.logtext())
-fails = q(cat.db, "SELECT failures, retry_at - strftime('%s', 'now') FROM relay_source WHERE canonical_url = ?", dead)
-check("the unreachable relay's failures recorded", fails and fails[0][0] >= 3, fails)
+fails = q(cat.db, "SELECT failures, retry_at FROM relay_source WHERE canonical_url = ?", dead)
+nfail, retry = (fails[0] if fails else (0, 0))
+want = 60 * (2 ** nfail) if nfail else 0
+left = retry - time.time()
+# The interval is 2^failures minutes from when retry_at was set (around t_retire).
+# Measure against t_retire, not now: later checks (and TSan) can eat minutes,
+# which made a 480s backoff read as 315s left and fail a tight remaining-time bound.
+check("the unreachable relay's failures recorded", nfail >= 3, fails)
 check("and it backs off before being proposed again (2^failures min)",
-      fails and 60 * 2 ** fails[0][0] - 30 <= fails[0][1] <= 60 * 2 ** fails[0][0], fails)
+      nfail >= 3 and left > 0 and abs((retry - t_retire) - want) <= 60,
+      (nfail, round(left), round(retry - t_retire), want))
 ws.close(); cat.stop()
 
 # 3. local names are refused without acquire_hinted_private
