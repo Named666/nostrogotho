@@ -54,6 +54,10 @@ void relay_body_release(relay_body_t *b) {
     if (b && ng_atomic_fetch_sub(&b->refs, 1) == 1) free(b);
 }
 
+static void (*body_commit)(void);
+void relay_conn_set_body_commit(void (*fn)(void)) { body_commit = fn; }
+void relay_conn_commit_bodies(void) { if (body_commit) body_commit(); }
+
 void relay_conn_send_event(relay_conn_t *conn, const char *sub_json, size_t sub_len, relay_body_t *body) {
     if (!conn || ng_atomic_load(&conn->closed)) return;
     if (conn->ops->send_event) { conn->ops->send_event(conn, sub_json, sub_len, body); return; }

@@ -726,6 +726,11 @@ static bool query_events(relay_conn_t *connection, const char *sub,
         query_snap_seq = qe->seq;
         total_count = qe->count;
         if (qe->have_hll) { memcpy(hll, qe->hll, 256); have_hll = true; }
+        /* the outbox batches body references: take them before our entry
+         * reference goes (an evicted / stale entry frees its bodies here;
+         * a later deferred retain would revive freed memory and frame
+         * another body's bytes with this one's length) */
+        relay_conn_commit_bodies();
         qcache_release(qe);
         qe = NULL;
     } else {
@@ -1136,11 +1141,11 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     {
         relay_bcast_t *em[EMIT_MAX];
         size_t m = relay_core_take_emits(em, EMIT_MAX);
-        for (size_t i = 0; i < m; i++) { relay_core_broadcast_shard(0, em[i]); relay_bcast_free(em[i]); }
+        for (size_t i = 0; i < m; i++) { relay_core_broadcast_shard(0, em[i]); relay_conn_commit_bodies(); relay_bcast_free(em[i]); }
     }
     if (result.accepted && result.should_broadcast && !result.duplicate) {
         relay_bcast_t *b = relay_bcast_new(&event);       /* takes ownership */
-        if (b) { b->seq = result.seq; relay_core_broadcast_shard(0, b); relay_bcast_free(b); }
+        if (b) { b->seq = result.seq; relay_core_broadcast_shard(0, b); relay_conn_commit_bodies(); relay_bcast_free(b); }
         return;
     }
     event_release(&event);

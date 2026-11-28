@@ -384,7 +384,7 @@ bool server_run(int port) {
         cfg.on_open = on_open; cfg.on_message = on_message; cfg.on_close = on_close; cfg.on_drain = on_drain;
         cfg.on_http = on_http;
         srv = ngws_server_create(&cfg);
-        if (srv) ngb_outbox_set_server(srv);
+        if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
         if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }

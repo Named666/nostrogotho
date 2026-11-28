@@ -49,8 +49,15 @@ void relay_body_release_n(relay_body_t *b, int n);   /* drop n references at onc
 void relay_conn_send(relay_conn_t *conn, const char *json, size_t len);
 void relay_conn_close(relay_conn_t *conn);
 /* Send ["EVENT",<sub_json>,<body>]. sub_json is the already JSON-encoded
- * subscription id (with quotes). Takes no reference on body unless queued. */
+ * subscription id (with quotes). A backend may batch the references it
+ * takes on queued bodies (one atomic per run of sends of the same body):
+ * call relay_conn_commit_bodies() before dropping the caller's own
+ * reference to a body passed here. */
 void relay_conn_send_event(relay_conn_t *conn, const char *sub_json, size_t sub_len, relay_body_t *body);
+/* Take every reference this thread's queued sends still owe (no-op for a
+ * backend that does not batch). */
+void relay_conn_commit_bodies(void);
+void relay_conn_set_body_commit(void (*fn)(void));
 const char *relay_conn_peer(const relay_conn_t *conn);
 
 /* Per-connection plugin storage (O(1), no global lists/locks). Allocate a
