@@ -108,13 +108,13 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
     if (*d_identifier == '\0') {
         /* Replaceable event (e.g. kind 0, 3, 10000-20000). */
         ok = storage->delete_record_by_kind_and_pubkey(kind, pubkey,
-                                                       event->created_at, NULL);
+                                                       event->created_at + 1, NULL);   /* <= created_at */
     } else {
         /* Addressable event (kind 30000-40000) with a "d" identifier. */
         char *elements[2] = {"d", (char *)d_identifier};
         tag_t dtag = {elements, 2, 2};
         ok = storage->delete_record_by_kind_and_pubkey_and_dtag(
-            kind, pubkey, &dtag, event->created_at, NULL);
+            kind, pubkey, &dtag, event->created_at + 1, NULL);   /* NIP-09: up to and including created_at */
     }
     return ok;
 }

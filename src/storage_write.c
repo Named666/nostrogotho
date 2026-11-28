@@ -1,6 +1,7 @@
 /* storage_write - SQLite write path (see storage_internal.h). Runs on the
  * single writer thread, inside its batch transaction. */
 #include "storage_internal.h"
+#include "dedupe.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -302,6 +303,57 @@ static bool tags_d_equals(const char *tags_json, const char *want) {
     return want[0] == '\0';
 }
 
+/* NIP-09 address deletion: does a kind 5 tags array name address `addr`
+ * (and, with "k" tags, list kind)? For a replaceable kind (alt != NULL)
+ * the form without the trailing ':' also matches. */
+static bool tags_delete_address(const char *tags_json, const char *addr, const char *alt, int kind) {
+    if (!tags_json) return false;
+    jstr_t key, t, v, tags_str = jl_str(tags_json);
+    size_t offset = 0;
+    bool named = false, has_k = false, k_ok = false;
+    char kbuf[16];
+    snprintf(kbuf, sizeof kbuf, "%d", kind);
+    while ((offset = jl_next(tags_str, offset, &key, &t)) != 0) {
+        if (nip_tag_named(t, "a", &v) && v.buf && v.buf[0] == '"' &&
+            (jl_tok_eq(v, addr) || (alt && jl_tok_eq(v, alt)))) named = true;
+        else if (nip_tag_named(t, "k", &v) && v.buf && v.buf[0] == '"') {
+            has_k = true;
+            if (jl_tok_eq(v, kbuf)) k_ok = true;
+        }
+    }
+    return named && (!has_k || k_ok);
+}
+
+/* STORAGE_ADMIT_DELETED if the author deleted this address at or after
+ * ev->created_at, STORAGE_ADMIT_NEWEST if not, FAILED on error. One lookup
+ * on pubkindtimeidx: an author's kind 5 events at or after created_at. */
+static storage_admit_t address_deleted(const event_t *ev, const char *dtag) {
+    sqlite3_stmt *sel = ngdb_ps(PS_ADDR_DEL_SEL);
+    if (!sel) return STORAGE_ADMIT_FAILED;
+    size_t dl = dtag ? strlen(dtag) : 0;
+    char *addr = (char *) malloc(dl + 96), *alt = NULL;
+    if (!addr) return STORAGE_ADMIT_FAILED;
+    int n = snprintf(addr, dl + 96, "%d:%s:%s", ev->kind, ev->pubkey, dtag ? dtag : "");
+    char altbuf[96];
+    if (!dtag && n > 1) {                       /* replaceable: "<kind>:<pubkey>" too */
+        snprintf(altbuf, sizeof altbuf, "%.*s", n - 1, addr);
+        alt = altbuf;
+    }
+    uint8_t pkb[32];
+    ngdb_bind_hex(sel, 1, ev->pubkey, pkb, sizeof pkb);
+    sqlite3_bind_int64(sel, 2, (sqlite3_int64) ev->created_at);
+    storage_admit_t verdict = STORAGE_ADMIT_NEWEST;
+    int rc;
+    while ((rc = sqlite3_step(sel)) == SQLITE_ROW)
+        if (tags_delete_address((const char *) sqlite3_column_text(sel, 0), addr, alt, ev->kind)) {
+            verdict = STORAGE_ADMIT_DELETED; break;
+        }
+    if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
+    sqlite3_reset(sel);
+    free(addr);
+    return verdict;
+}
+
 storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
     sqlite3_stmt *sel = ngdb_ps(PS_REPL_SEL);
     if (!sel || !ev) return STORAGE_ADMIT_FAILED;
@@ -318,7 +370,7 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
         if (!id) continue;
         if (dtag && !tags_d_equals((const char *) sqlite3_column_text(sel, 2), dtag)) continue;
         int idcmp = strcmp(id, ev->id);
-        if (idcmp == 0) { verdict = STORAGE_ADMIT_STALE; break; }                      /* exact duplicate */
+        if (idcmp == 0) { verdict = STORAGE_ADMIT_DUPLICATE; break; }                  /* exact duplicate */
         /* NIP-01: newest created_at wins; on a tie the lowest id wins. */
         if (at > (sqlite3_int64) ev->created_at ||
             (at == (sqlite3_int64) ev->created_at && idcmp < 0)) { verdict = STORAGE_ADMIT_STALE; break; }
@@ -332,6 +384,7 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
     }
     if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
     sqlite3_reset(sel);
+    if (verdict == STORAGE_ADMIT_NEWEST) verdict = address_deleted(ev, dtag);
     if (verdict == STORAGE_ADMIT_NEWEST && nv && !ngdb_fts_flush()) verdict = STORAGE_ADMIT_FAILED;
     if (verdict == STORAGE_ADMIT_NEWEST) {
         sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
@@ -339,6 +392,7 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
             ngdb_bind_hex(del, 1, victims[i], idb, sizeof idb);
             if (sqlite3_step(del) != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
             sqlite3_reset(del);
+            dedupe_forget(victims[i]);          /* a resend must reach admission again ("replaced:") */
         }
         if (!del && nv) verdict = STORAGE_ADMIT_FAILED;
         ngdb_mem_settle();
@@ -376,16 +430,30 @@ bool ngdb_delete_record_by_id_and_pubkey(const char *id, const char *pubkey, siz
     return run_delete(stmt, deleted);
 }
 
+static bool ids_push(char ***ids, size_t *n, const char *id);
+static void ids_free(char **ids, size_t n);
+static bool delete_ids(char **ids, size_t n, size_t *deleted);
+
 /* Delete record by kind and pubkey */
 bool ngdb_delete_record_by_kind_and_pubkey(int kind, const char *pubkey, time_t created_at,
                                              size_t *deleted) {
     sqlite3_stmt *stmt;
     if (!ngdb_conn || !pubkey) return false;
-    if (!prepare("DELETE FROM event WHERE kind = ? AND pubkey = unhex(?) AND created_at < ?", &stmt)) return false;
+    if (!prepare("SELECT lower(hex(id)) FROM event WHERE kind = ? AND pubkey = unhex(?) AND created_at < ?", &stmt)) return false;
     sqlite3_bind_int(stmt, 1, kind);
     sqlite3_bind_text(stmt, 2, pubkey, -1, SQLITE_TRANSIENT);
     sqlite3_bind_int64(stmt, 3, (sqlite3_int64) created_at);
-    return run_delete(stmt, deleted);
+    size_t ids_count = 0;
+    char **ids = NULL;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *id = (const char *) sqlite3_column_text(stmt, 0);
+        if (id && !ids_push(&ids, &ids_count, id)) { sqlite3_finalize(stmt); ids_free(ids, ids_count); return false; }
+    }
+    if (rc != SQLITE_DONE) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE) { ids_free(ids, ids_count); return false; }
+    return delete_ids(ids, ids_count, deleted);
 }
 
 /* Growable list of owned hex id strings (NIP-09 delete candidates). */
@@ -421,6 +489,9 @@ static bool delete_ids(char **ids, size_t n, size_t *deleted) {
         for (size_t i = 0; i < n; i++) sqlite3_bind_text(stmt, (int) i + 1, ids[i], -1, SQLITE_TRANSIENT);
         ok = run_delete(stmt, deleted);
     }
+    /* Deleted ids leave the recent-id cache, so a resend reaches the
+     * writer (and its tombstone / address-deletion check) again. */
+    if (ok) for (size_t i = 0; i < n; i++) dedupe_forget(ids[i]);
     free(sql);
     ids_free(ids, n);
     return ok;

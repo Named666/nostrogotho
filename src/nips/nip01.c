@@ -164,6 +164,16 @@ nip01_process_result_t nip01_dispatch_event(
  * storage layer performs the lexical id tie-break (lowest id wins).
  * ============================================================================ */
 
+/* OK answer for a replaceable / addressable event that is not stored. */
+static nip01_process_result_t nip01_admit_reject(storage_admit_t v) {
+    switch (v) {
+    case STORAGE_ADMIT_DUPLICATE: return nip_plugin_duplicate("duplicate: already have this event");
+    case STORAGE_ADMIT_STALE:     return nip_plugin_reject("replaced: have newer event");
+    case STORAGE_ADMIT_DELETED:   return nip_plugin_reject("blocked: this address was deleted by its author");
+    default:                      return nip_plugin_reject("error: failed to replace event");
+    }
+}
+
 static bool nip01_replace_event(const event_t *event, storage_context_t *storage) {
     return storage->delete_record_by_kind_and_pubkey(event->kind, event->pubkey,
                                                      event->created_at, NULL);
@@ -185,7 +195,7 @@ static nip01_process_result_t nip01_replaceable_listener(
     if (storage->replaceable_admit) {
         storage_admit_t v = storage->replaceable_admit(event, NULL);
         if (v == STORAGE_ADMIT_FAILED) return nip_plugin_reject("error: failed to replace event");
-        if (v == STORAGE_ADMIT_STALE) return nip_plugin_duplicate("duplicate: have this or a newer version");
+        if (v != STORAGE_ADMIT_NEWEST) return nip01_admit_reject(v);
     } else if (!nip01_replace_event(event, storage)) {
         return nip_plugin_reject("error: failed to replace event");
     }
@@ -243,7 +253,7 @@ static nip01_process_result_t nip01_addressable_listener(
         storage_admit_t v = storage->replaceable_admit(event, d ? d : "");
         free(d);
         if (v == STORAGE_ADMIT_FAILED) return nip_plugin_reject("error: failed to replace event");
-        if (v == STORAGE_ADMIT_STALE) return nip_plugin_duplicate("duplicate: have this or a newer version");
+        if (v != STORAGE_ADMIT_NEWEST) return nip01_admit_reject(v);
     } else if (!nip01_replace_addressable_event(event, storage)) {
         return nip_plugin_reject("error: failed to replace event");
     }

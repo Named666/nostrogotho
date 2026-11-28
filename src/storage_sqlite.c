@@ -37,6 +37,7 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_TOMB_ADD] = "INSERT OR IGNORE INTO deleted_event (id, pubkey) VALUES (?, ?)",
     [PS_REPL_SEL] = "SELECT lower(hex(id)), created_at, tags FROM event WHERE pubkey = ? AND kind = ?",
     [PS_DEL_ID] = "DELETE FROM event WHERE id = ?",
+    [PS_ADDR_DEL_SEL] = "SELECT tags FROM event WHERE pubkey = ? AND kind = 5 AND created_at >= ?",
     [PS_TAG_OVERFLOW] = "INSERT OR IGNORE INTO tag_overflow (ev, created_at, kind) VALUES (?, ?, ?)",
     [PS_TAG_INSERT] = "INSERT OR IGNORE INTO tag (name, value, created_at, ev, kind) VALUES (?, ?, ?, ?, ?)",
     [PS_TAG_INSERT_CHUNK] = "INSERT OR IGNORE INTO tag (name, value, created_at, ev, kind) VALUES "

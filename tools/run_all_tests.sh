@@ -22,6 +22,8 @@ run listen_backlog env RELAY_BIN=$B $PY tests/test_listen_backlog.py
 [ -f tests/test_overload.py ] && run overload env RELAY_BIN=$B $PY tests/test_overload.py
 run nips env RELAY_BIN=$B $PY tests/test_nips.py
 run nips_sqlite env RELAY_BIN=$B NG_TEST_CONF="tag_index = sqlite" $PY tests/test_nips.py
+run replaceable_compat env RELAY_BIN=$B $PY tests/test_replaceable_compat.py
+run replaceable_compat_sqlite env RELAY_BIN=$B NG_TEST_CONF="tag_index = sqlite" $PY tests/test_replaceable_compat.py
 run durability env RELAY_BIN=$B $PY tests/test_durability.py
 run follow_list env RELAY_BIN=$B $PY tests/test_follow_list.py
 run acquire env RELAY_BIN=$B $PY tests/test_acquire.py

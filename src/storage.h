@@ -47,6 +47,8 @@ typedef enum {
 typedef enum {
     STORAGE_ADMIT_NEWEST,    /* newest version: older ones were deleted, store it */
     STORAGE_ADMIT_STALE,     /* a newer (or tie-winning) version is stored; drop it */
+    STORAGE_ADMIT_DUPLICATE, /* this exact event is already stored */
+    STORAGE_ADMIT_DELETED,   /* NIP-09: its author deleted the address at or after created_at */
     STORAGE_ADMIT_FAILED     /* database error or OOM */
 } storage_admit_t;
 
@@ -145,8 +147,11 @@ typedef struct storage_context {
      * dtag is NULL for replaceable kinds, the "d" value ("" if absent) for
      * addressable ones. If a stored version for the same key is newer (or
      * same created_at and lower id), returns STORAGE_ADMIT_STALE and deletes
-     * nothing. Otherwise deletes every stored version for the key and
-     * returns STORAGE_ADMIT_NEWEST. STORAGE_ADMIT_FAILED on error.
+     * nothing (STORAGE_ADMIT_DUPLICATE when it is this very event). A stored
+     * kind 5 by the same author whose "a" tag names the address with
+     * created_at >= the event's gives STORAGE_ADMIT_DELETED. Otherwise
+     * deletes every stored version for the key and returns
+     * STORAGE_ADMIT_NEWEST. STORAGE_ADMIT_FAILED on error.
      * Writer thread only; runs inside the batch transaction so two versions
      * in one batch resolve in order and only the winner survives. */
     storage_admit_t (*replaceable_admit)(const event_t *ev, const char *dtag);
