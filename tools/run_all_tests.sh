@@ -34,6 +34,7 @@ run consistency env RELAY_BIN=$B $PY tests/test_consistency.py
 run followers_count env RELAY_BIN=$B $PY tests/test_followers_count.py
 run rank env RELAY_BIN=$B $PY tests/test_rank.py
 run qcache env RELAY_BIN=$B $PY tests/test_qcache.py
+run qcache_churn env RELAY_BIN=$B $PY tests/test_qcache_churn.py
 run handoff env RELAY_BIN=$B $PY tests/test_handoff.py
 run acquire_targeted env RELAY_BIN=$B $PY tests/test_acquire_targeted.py
 run acquire_tls env RELAY_BIN=$B $PY tests/test_acquire_tls.py

@@ -128,6 +128,30 @@ replaceable / addressable kinds (one address-tombstone SELECT) and on
 deletes; kind-1 publish is unchanged apart from three relaxed atomic
 counter increments.
 
+### 3.3 Quiet-box A/B (chordC/ab50.sh, 16:39–16:44 CST, 6 pub + 3 lh)
+
+base = 1b877d5, t50 = ad6e70f (HEAD at the time; P0 + metrics + export +
+qcache body-ref fix). Interleaved, `sync` + 3 s between runs, no other
+gate or bench.
+
+| test | base 1b877d5 | t50 ad6e70f |
+|---|---|---|
+| pub msgs/s, 6 rounds | 28.7k / 32.0k / 33.8k / 38.4k / 37.1k / 35.7k (median 34.8k) | 32.8k / 35.1k / 36.2k / 39.5k / 37.1k / 33.8k (median 35.6k) |
+| lh full REQ wall ms, 3 rounds | 8.37 / 8.02 / 7.95 (median 8.02) | 8.24 / 8.07 / 8.26 (median 8.24) |
+
+Verdict: **no real regression**. Publish median is 2% higher than base
+(ranges fully overlap; this VM's FULL-sync publish is fsync-bound and
+noisy). REQ latency is +0.22 ms (~3%), inside the same noise as 3.2.
+Kind-1 publish work is unchanged; the qcache fix is a retain-before-free
+on the hit path only.
+
+A use-after-free of cached reply bodies (present since 6e4ac06, surfaced
+under TSan as corrupt frames / handoff over-limit / duplicates) was
+fixed in ad6e70f; tests/test_qcache_churn.py keeps a publisher and many
+readers hitting and replacing cached entries at once (plain / ASan /
+TSan all 4/4). Gate M on 88685bf was clean (gcc/clang 0 warnings,
+cppcheck 0, ASan+UBSan and TSan suite_rc=0, 0 reports, ctests 15/15).
+
 ## 4. Prioritized gaps
 
 ### P0: compatibility breakers
