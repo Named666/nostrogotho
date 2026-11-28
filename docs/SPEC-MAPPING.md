@@ -17,7 +17,7 @@ author-interval range-sync semantics possible (spec section 15).
 | M3 Negentropy | - | NIP-77: C99 port (src/negentropy.c, byte-identical to the JS and C++ references), relay NEG-OPEN/MSG/CLOSE/ERR (src/nips/nip77.c), bounded policy-visible snapshot (relay_core_scan + ngdb_scan_records), limits, tests (tests/test_nip77.py, tests/test_negentropy.py), bytes-vs-replay bench (tools/bench/nip77_bytes.py) | - (acquirer repair client: acquire_repair_secs, tests/test_acquire_repair.py; strfry interop: tests/interop_strfry.py) |
 | M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | T05 test_handoff, T06 test_sub_release (fakeup: slow-answer mode) | - |
 | M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | T07 test_interest_share, T10 test_rebind | - |
-| M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | - | FTS/projection consistency after expiry/eviction/rebuild (T12) |
+| M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | T12 test_consistency | eviction n/a until a cache budget exists |
 | M7 Operator release | nostrogotho.conf presets, README/NIPS/SCALING docs | - | full workload comparison vs strfry / nostr-rs-relay / khatru, deployment docs |
 
 ## Acceptance tests (section 13)
@@ -35,7 +35,7 @@ author-interval range-sync semantics possible (spec section 15).
 | T09 | test_nips (NIP-17/42/29), test_qcache viewer isolation, test_nip77 private exclusion | acquisition of restricted kinds (default reject) audit |
 | T10 | test_acquire_hinted (URL policy, NIP-65 change reroutes), test_rebind (public-looking names resolving to ::1 / 127.0.0.1 refused by connected address, not retried; skipped without unshare -rm) | - |
 | T11 | test_nip77 (set repair, deleted/replaced not offered), test_negentropy, interop_strfry (strfry sync both ways) | - |
-| T12 | test_rank, test_projections | rebuild/eviction cases |
+| T12 | test_rank, test_projections, test_consistency (FTS postings and projections vs the event table after replacement, NIP-09, NIP-40 sweep, NIP-62 vanish and a rebuild of both) | eviction: no durable-data eviction exists (cache budget not implemented) |
 | T13 | test_backup (backup while writing, restore, check-db, db_max_mb full + recovery) | real ENOSPC not tested (page cap stands in) |
 | T14 | test_migration (old layout -> current, interrupt mid-step rolls back, OLD_RELAY_BIN for a real old build) | - |
 | T15 | test_overload, ngload storm | - |

@@ -28,6 +28,7 @@ run acquire env RELAY_BIN=$B $PY tests/test_acquire.py
 run provenance env RELAY_BIN=$B $PY tests/test_provenance.py
 run acquire_bad env RELAY_BIN=$B $PY tests/test_acquire_bad.py
 run projections env RELAY_BIN=$B $PY tests/test_projections.py
+run consistency env RELAY_BIN=$B $PY tests/test_consistency.py
 run followers_count env RELAY_BIN=$B $PY tests/test_followers_count.py
 run rank env RELAY_BIN=$B $PY tests/test_rank.py
 run qcache env RELAY_BIN=$B $PY tests/test_qcache.py
