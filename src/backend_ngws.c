@@ -130,11 +130,68 @@ static void shed_inline(ngws_socket_t *ws, const char *data, size_t len) {
 
 /* ----------------------------------------------------- ngws callbacks ----
  * All run on the socket's I/O loop thread. */
+/* Prometheus text exposition of the live counters (metrics = 1). Built on
+ * the requesting loop thread from relaxed atomic reads; no locks. */
+static size_t metrics_text(char *b, size_t cap) {
+    relay_counters_t rc; relay_core_counters(&rc);
+    ngws_stats_t ns; memset(&ns, 0, sizeof ns); if (srv) ngws_server_stats(srv, &ns);
+    size_t n = 0;
+#define M(name, type, help, val) do { if (n < cap) n += (size_t) snprintf(b + n, cap - n, \
+        "# HELP nostrogotho_" name " " help "\n# TYPE nostrogotho_" name " " type "\nnostrogotho_" name " %llu\n", \
+        (unsigned long long) (val)); } while (0)
+#define ML(name, label, val) do { if (n < cap) n += (size_t) snprintf(b + n, cap - n, \
+        "nostrogotho_" name "{" label "} %llu\n", (unsigned long long) (val)); } while (0)
+    M("connections", "gauge", "Open WebSocket connections.", ng_atomic_load(&stat_open_conns));
+    if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_events_total EVENT messages answered, by outcome.\n"
+                                        "# TYPE nostrogotho_events_total counter\n");
+    ML("events_total", "outcome=\"stored\"", rc.events_stored);
+    ML("events_total", "outcome=\"duplicate\"", rc.events_duplicate);
+    ML("events_total", "outcome=\"rejected\"", rc.events_rejected);
+    M("reqs_total", "counter", "REQ messages received.", rc.reqs);
+    M("counts_total", "counter", "COUNT messages received.", rc.counts);
+    M("writer_queue_depth", "gauge", "Events waiting for the SQLite writer.", ngb_writer_depth());
+    if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_shed_total Messages refused for overload, by stage.\n"
+                                        "# TYPE nostrogotho_shed_total counter\n");
+    ML("shed_total", "stage=\"inline\"", ng_atomic_load(&stat_shed_loop));
+    ML("shed_total", "stage=\"admission\"", ng_atomic_load(&stat_shed_core));
+    ML("shed_total", "stage=\"writer_full\"", ngb_writer_shed());
+    M("closed_conn_limit_total", "counter", "Connections closed for exceeding conn_outbound_max.", ns.closed_conn_limit);
+    M("closed_total_limit_total", "counter", "Connections closed for exceeding total_outbound_max.", ns.closed_total_limit);
+    M("read_paused_total", "counter", "Times a connection's reads were paused for backlog.", ng_atomic_load(&stat_read_paused));
+    M("batch_verified_total", "counter", "Signatures verified in batches.", ngb_workers_preverified());
+    if (qcache_enabled()) {
+        qcache_stats_t qs; qcache_stats(&qs);
+        if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_qcache_total Query cache lookups, by result.\n"
+                                            "# TYPE nostrogotho_qcache_total counter\n");
+        ML("qcache_total", "result=\"hit\"", qs.hits);
+        ML("qcache_total", "result=\"coalesced\"", qs.coalesced);
+        ML("qcache_total", "result=\"miss\"", qs.misses);
+        M("qcache_bytes", "gauge", "Bytes held by the query cache.", qs.bytes);
+    }
+    if (acquire_fetch_enabled()) {
+        acquire_stats_t a; acquire_stats(&a);
+        M("fetch_reqs_total", "counter", "Upstream fetch REQs sent for local misses.", a.fetch_reqs);
+        M("fetch_events_total", "counter", "Events received for upstream fetches.", a.fetch_events);
+        M("repair_runs_total", "counter", "NIP-77 repair runs started.", a.repair_runs);
+        M("repair_need_total", "counter", "Events NIP-77 repair found missing here.", a.repair_need);
+    }
+#undef M
+#undef ML
+    return n < cap ? n : cap;
+}
+
 static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
     static const char cors[] = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
                                "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
     if (req->method_len == 7 && memcmp(req->method, "OPTIONS", 7) == 0) { ngws_http_respond(s, "204 No Content", cors, NULL, "", 0); return; }
     if (!(req->method_len == 3 && memcmp(req->method, "GET", 3) == 0)) { ngws_http_respond(s, "405 Method Not Allowed", cors, NULL, "", 0); return; }
+    if (opt.metrics && req->path_len >= 8 && memcmp(req->path, "/metrics", 8) == 0 &&
+        (req->path_len == 8 || req->path[8] == '?' || (req->path[8] == '/' && req->path_len == 9))) {
+        char body[4096];
+        size_t n = metrics_text(body, sizeof body);
+        ngws_http_respond(s, "200 OK", cors, "text/plain; version=0.0.4", body, n);
+        return;
+    }
     const char *h = req->headers, *e = h + req->headers_len;
     bool nostr_json = false;
     while (h < e) {

@@ -47,6 +47,12 @@ void relay_core_on_close(relay_conn_t *conn);
 /* NIP-11 document (from the first plugin providing one) or NULL. */
 const char *relay_core_info_document(void);
 
+/* Protocol counters since start (for the /metrics endpoint). */
+typedef struct {
+    unsigned long long events_stored, events_duplicate, events_rejected, reqs, counts;
+} relay_counters_t;
+void relay_core_counters(relay_counters_t *out);
+
 /* Smallest plugin timer interval in ms (0 = none) and the tick itself.
  * The tick may write storage: run it on the writer thread. */
 unsigned relay_core_timer_interval(void);

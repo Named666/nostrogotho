@@ -22,11 +22,12 @@ static char *information_document;
 
 /* NIPs implemented and wired into the request path:
  *   01 basic protocol, 09 deletion, 11 this document, 13 PoW,
- *   16 replaceable (via NIP-01), 17 gift-wrap gating,
+ *   16 replaceable (via NIP-01), 17 / 59 gift-wrap gating (kind 1059 served
+ *   only to its AUTHed "p" recipient; the recipient may delete it),
  *   33 addressable (via NIP-01), 40 expiration, 42 auth (nip42 = 1; 17 and 43 need it too), 45 COUNT,
  *   29 groups (only with relay_secret_key_file), 43 (nip43 = 1 and a key), 50 search (unless search = 0), 62 vanish, 70 protected events
  *   (via 42). */
-static const int supported_nips[] = {1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 62, 67, 70, 77};
+static const int supported_nips[] = {1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 59, 62, 67, 70, 77};
 #define SUPPORTED_NIPS_COUNT (sizeof(supported_nips) / sizeof(supported_nips[0]))
 
 static void key_str(json_builder_t *b, const char *key, const char *value) {
@@ -73,7 +74,7 @@ static char *render(const relay_config_t *c) {
     for (size_t i = 0; i < SUPPORTED_NIPS_COUNT; i++)
         if ((supported_nips[i] != 50 || ng_limits.search) && (supported_nips[i] != 29 || crypto_relay_pubkey()) &&
             (supported_nips[i] != 43 || (ng_relay_info.nip43 && ng_relay_info.nip42 && crypto_relay_pubkey())) &&
-            ((supported_nips[i] != 42 && supported_nips[i] != 17) || ng_relay_info.nip42) &&
+            ((supported_nips[i] != 42 && supported_nips[i] != 17 && supported_nips[i] != 59) || ng_relay_info.nip42) &&
             (supported_nips[i] != 77 || ng_limits.sync_enabled))
             json_builder_append_number(&b, supported_nips[i]);
     json_builder_end_array(&b);

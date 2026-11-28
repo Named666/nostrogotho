@@ -793,7 +793,7 @@ def auth_off():
     r = _Relay("nip42 = 0\n"); w = WS(r.port); pub = WS(r.port); me = Key()
     _, d = nip11_doc(r)
     nips = d.get("supported_nips", [])
-    check("NIP-11 does not list 42 (nor 17 / 43) when AUTH is off", 42 not in nips and 17 not in nips and 43 not in nips, nips)
+    check("NIP-11 does not list 42 (nor 17 / 43 / 59) when AUTH is off", 42 not in nips and 17 not in nips and 43 not in nips and 59 not in nips, nips)
     check("limitation.auth_required is false", d.get("limitation", {}).get("auth_required") is False, d.get("limitation"))
     m = w.recv(0.5, keep_auth=True)
     check("no AUTH challenge on connect", m is None, m)
@@ -826,7 +826,7 @@ def auth_lazy():
     """NIP-42 default (nip42 = 1, as strfry / khatru): challenge only when needed; DMs and gift wraps to involved pubkeys only."""
     r = _Relay(); w = WS(r.port); pub = WS(r.port); me, other = Key(), Key()
     nips = nip11_doc(r)[1].get("supported_nips", [])
-    check("NIP-11 lists 42 and 17 by default", 42 in nips and 17 in nips, nips)
+    check("NIP-11 lists 42, 17 and 59 by default", 42 in nips and 17 in nips and 59 in nips, nips)
     m = w.recv(0.6, keep_auth=True)
     check("no AUTH challenge on connect", m is None, m)
     wrap = Key().ev("wrap", 1059, [["p", me.pk]])

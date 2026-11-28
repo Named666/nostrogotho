@@ -22,6 +22,7 @@
 #include "ratelimit.h"
 #include "qcache.h"
 #include "nips/nip42.h"
+#include "platform/ng_atomic.h"
 
 /* Protocol limits: ng_limits (ng_config.h, nostrogotho.conf). */
 
@@ -904,7 +905,9 @@ static void release_filters(filter_t *filters, size_t n) {
     free(filters);
 }
 
+static ng_atomic_ullong ctr_req, ctr_count;
 static void handle_req(relay_conn_t *connection, json_value_t *values, size_t count, bool do_count) {
+    ng_atomic_fetch_add_explicit(do_count ? &ctr_count : &ctr_req, 1, NG_MO_RELAXED);
     const char *sub = json_array_get_string(values, count, 1);
     filter_t *filters = NULL;
     size_t filter_count = 0;
@@ -1029,7 +1032,20 @@ void relay_core_dedupe_settle(const event_t *event, const nip01_process_result_t
     else dedupe_release(event->id);
 }
 
+/* Protocol counters for /metrics (relaxed: one add per EVENT / REQ). */
+static ng_atomic_ullong ctr_ev_stored, ctr_ev_dup, ctr_ev_rejected;
+
+void relay_core_counters(relay_counters_t *out) {
+    out->events_stored = ng_atomic_load_explicit(&ctr_ev_stored, NG_MO_RELAXED);
+    out->events_duplicate = ng_atomic_load_explicit(&ctr_ev_dup, NG_MO_RELAXED);
+    out->events_rejected = ng_atomic_load_explicit(&ctr_ev_rejected, NG_MO_RELAXED);
+    out->reqs = ng_atomic_load_explicit(&ctr_req, NG_MO_RELAXED);
+    out->counts = ng_atomic_load_explicit(&ctr_count, NG_MO_RELAXED);
+}
+
 void relay_core_send_ok(relay_conn_t *conn, const event_t *event, const nip01_process_result_t *result) {
+    ng_atomic_ullong *c = !result->accepted ? &ctr_ev_rejected : result->duplicate ? &ctr_ev_dup : &ctr_ev_stored;
+    ng_atomic_fetch_add_explicit(c, 1, NG_MO_RELAXED);
     nip_plugin_send_status(conn, "OK", event->id, result->accepted, result->response_msg);
 }
 
@@ -1096,6 +1112,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     /* Claim the (now verified) id; a copy verified concurrently on another
      * worker loses the race here and is answered as a duplicate. */
     if (guarded && !dedupe_claim(event.id)) {
+        ng_atomic_fetch_add_explicit(&ctr_ev_dup, 1, NG_MO_RELAXED);
         nip_plugin_send_status(connection, "OK", event.id, true, "duplicate: already have this event");
         event_release(&event);
         return;
