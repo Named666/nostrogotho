@@ -16,7 +16,7 @@ author-interval range-sync semantics possible (spec section 15).
 | M2 Relay pool | acquire: config (2ee8d6a), schema (619ccb0), ingestion (686ac72), hostile upstreams (0ad439f), targeted subs (b0f6521), BearSSL wss:// (8fc289b), NIP-65 hinted relays (f17894b) + backoff (5fccbe6) | source schema migration tests (v1 -> v2 keeps relays/provenance/cursors, newer version refused; tests/test_migration.py), T04 three-upstream single-row/single-dispatch test (tests/test_provenance.py) | - |
 | M3 Negentropy | - | NIP-77: C99 port (src/negentropy.c, byte-identical to the JS and C++ references), relay NEG-OPEN/MSG/CLOSE/ERR (src/nips/nip77.c), bounded policy-visible snapshot (relay_core_scan + ngdb_scan_records), limits, tests (tests/test_nip77.py, tests/test_negentropy.py), bytes-vs-replay bench (tools/bench/nip77_bytes.py) | - (acquirer repair client: acquire_repair_secs, tests/test_acquire_repair.py; strfry interop: tests/interop_strfry.py) |
 | M4 Acquisition | cache-first on-demand fetch (1b324d9), cursors (6dc41d6), resubscribe after CLOSED (9e78fed) | T05 test_handoff, T06 test_sub_release (fakeup: slow-answer mode) | - |
-| M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | - | exact interest reuse across 100 identical subs (T07), DNS-rebinding block (T10) |
+| M5 Discovery/sharing | NIP-65 projections (7da0e7f), hinted routing (f17894b), qcache single flight (6e4ac06) | T07 test_interest_share, T10 test_rebind | - |
 | M6 Search/trust | FTS5 (2f1138c, e6c656a), rank policy (79dc0d5) | - | FTS/projection consistency after expiry/eviction/rebuild (T12) |
 | M7 Operator release | nostrogotho.conf presets, README/NIPS/SCALING docs | - | full workload comparison vs strfry / nostr-rs-relay / khatru, deployment docs |
 
@@ -30,7 +30,7 @@ author-interval range-sync semantics possible (spec section 15).
 | T04 | dedupe tests, test_acquire, test_provenance (history and live from three upstreams, local-first then upstream copies: one row, one EVENT, three event_source rows) | - |
 | T05 | test_nips EOSE/limits, test_fetch, test_handoff (24 subscribers opened during a 3000-event commit stream: no gap at EOSE, per-filter limits; boundary overlap is at-least-once and reported) | - |
 | T06 | test_core CLOSE/reuse, test_sub_release (CLOSE, reused sub id, disconnect; slow upstream fetch answered after CLOSE/replace/disconnect goes to nobody stale; fetch REQ closed after EOSE and after the 15 s timeout) | - |
-| T07 | - | gap |
+| T07 | test_interest_share (100 identical id / profile misses -> one fetch item, each client the event once; 100 later clients replay locally with no upstream REQ; 100 REQs for a followed author add no upstream subscription) | semantic union not done (spec: exact sharing first) |
 | T08 | test_acquire_bad, acquire backoff | deadline/queue budget assertions |
 | T09 | test_nips (NIP-17/42/29), test_qcache viewer isolation, test_nip77 private exclusion | acquisition of restricted kinds (default reject) audit |
 | T10 | test_acquire_hinted (URL policy, NIP-65 change reroutes), test_rebind (public-looking names resolving to ::1 / 127.0.0.1 refused by connected address, not retried; skipped without unshare -rm) | - |
