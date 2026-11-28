@@ -25,6 +25,7 @@ run nips_sqlite env RELAY_BIN=$B NG_TEST_CONF="tag_index = sqlite" $PY tests/tes
 run durability env RELAY_BIN=$B $PY tests/test_durability.py
 run follow_list env RELAY_BIN=$B $PY tests/test_follow_list.py
 run acquire env RELAY_BIN=$B $PY tests/test_acquire.py
+run provenance env RELAY_BIN=$B $PY tests/test_provenance.py
 run acquire_bad env RELAY_BIN=$B $PY tests/test_acquire_bad.py
 run projections env RELAY_BIN=$B $PY tests/test_projections.py
 run followers_count env RELAY_BIN=$B $PY tests/test_followers_count.py
