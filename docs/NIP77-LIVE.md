@@ -49,7 +49,68 @@ filter exactly (need/have sets equal to the expected ids, both for the whole
 set, a 2-event difference and a half set), which also cross-checks our
 negentropy implementation against strfry 1.1.x and ditto-relay on live data.
 Findings for the operator: NIP-11 `supported_nips` is not a reliable signal
-(strfry-based damus / nos.lol / primal do not list 77; purplepag.es lists it
-without supporting it). Caveats: the sets are at most ~240 events, one round;
-multi-round behaviour with large sets is covered by tests/interop_strfry.py
-(local strfry) and tests/test_nip77.py, not by live relays.
+(see the section below: some strfry operators turn the feature off or override
+the NIP list; purplepag.es lists 77 without implementing it). Caveats of the
+earlier sessions: the sets are at most ~240 events, one round; multi-round
+behaviour with large sets is covered by tests/interop_strfry.py (local strfry)
+and tests/test_nip77.py, not by live relays.
+
+
+## Why the big strfry relays do not list 77 (2026-11-28, America/Chicago)
+
+Research is against hoytech/strfry 4cd3cf6 (1.1.2-148; tags 0.9.6, 1.0.0,
+1.1.0, 1.1.3) plus one NIP-11 GET per relay (the earlier scan had not saved
+the `negentropy` field or the full `supported_nips` list) and one read-only
+NEG-OPEN per relay (`tools/nip77_probe.py`: our C initiator, protocol byte
+`0x61`, NIP-77 4-element `["NEG-OPEN", sub, filter, hex]`, one author, kind 1,
+6-hour window ending 15 minutes ago, 12 s between relays, stop on the first
+NOTICE/CLOSED/error or a 20 s silence, then NEG-CLOSE, never publishes).
+
+### How strfry treats NIP-77
+
+- `relay.negentropy.enabled` defaults to **true** (added in 0.9.6, 2023-09-22).
+  When false, the ingester throws and the client gets
+  `["NOTICE","ERROR: bad msg: negentropy disabled"]` (the `ERROR: ` prefix is
+  `sendNoticeError`).
+- Since 1.0.0 (2024-09-13) the default NIP-11 list includes 77 when the
+  feature is on. 1.1.0 (2026-03-17, commit 41ed761 a few weeks earlier)
+  omits 45 and 77 from that default when the corresponding feature is off.
+- Operators can replace the whole list with `relay.info.nips` (added in 1.0.2).
+  A custom list that does not contain 77 does **not** turn the feature off.
+- Independent of that list, since 1.0.0 every NIP-11 document also has
+  `"negentropy": 1`, which is `PROTOCOL_VERSION - 0x60`. The field is emitted
+  even when the feature is disabled: it only means "this binary speaks
+  negentropy protocol v1 (0x61)". It is absent on 0.9.x.
+- Protocol: 0.9.x used negentropy v0 (0x60) and a **5-element** pre-NIP-77
+  `NEG-OPEN` (`sub, filter, idSize, hex`). 1.0.0 upgraded to protocol v1
+  (0x61) and the 4-element NIP-77 shape (idSize dropped; IDs are 32 bytes).
+  Our initiator correctly sends the 4-element v1 form (empty-set payload
+  `6100000200`), which offchain.pub 1.1.3 and nos.social 1.0.3 both accepted.
+- The `software` string is hardcoded to `git+https://github.com/hoytech/strfry.git`
+  even on forks, so it is not evidence of upstream vs a fork.
+
+Default 1.1.x nips with COUNT and negentropy on, auth off:
+`[1,2,4,9,11,28,40,45,70,77]`. offchain.pub matches this exactly.
+
+### Probe results (one NEG-OPEN each)
+
+| relay | software / version | NIP-11 77 | NIP-11 `negentropy` | first response | root cause | ours? |
+|---|---|---|---|---|---|---|
+| nos.lol | strfry 1.1.3-3-g337829d | no (default minus 77) | 1 | `NOTICE "ERROR: bad msg: negentropy disabled"` | operator set `relay.negentropy.enabled = false` (and so 77 is omitted from the default list) | no |
+| relay.primal.net | strfry 1.1.3 | no (default minus 77) | 1 | same NOTICE | same: official 1.1.3, feature off in config | no |
+| nostr.mom | strfry 1.1.3-6-g2eb44e2 | no (default minus 77) | 1 | same NOTICE | same | no |
+| relay.nos.social | strfry 1.0.3 | no (custom list: 12,16,20,22,33,40,62, …) | 1 | `NEG-MSG "p1" "6100000200"` (empty-set reconcile, 0.25 s) | feature **on**; `relay.info.nips` override dropped 77. Reachable by probing. | no (works) |
+| relay.nostrplebs.com | strfry 0.9.6-39-g32a3677 | no | absent (pre-1.0.0) | `NOTICE "ERROR: negentropy error: negentropy query missing elements"` | feature on, but 0.9.6 wants the old 5-element `NEG-OPEN` (with `idSize`) and protocol 0x60. NIP-77 v1 is 4 elements / 0x61. | no (obsolete pre-NIP-77 dialect) |
+| nostr-01.yakihonne.com | strfry 0.9.6-8-g013d611 | no | absent | same "missing elements" NOTICE | same as nostrplebs | no |
+| purplepag.es | pablof7z/purplepag.es 0.2.0 (khatru / go-nostr) | **yes** (static config) | absent | `NOTICE "failed to parse envelope: unknown envelope label"` | the envelope parser never heard of `NEG-OPEN`; 77 is listed in config, not implemented. Not a version-byte or hex-vs-binary mismatch (it never looks at the payload). | no |
+| relay.damus.io | reports hoytech/strfry 1.1.0-158-gb705403ddf49 | no (custom list includes 59, not 77) | 1 | WebSocket upgrade **HTTP 503** (NIP-11 GET over HTTPS succeeded) | cannot tell enabled vs disabled today. Landing page and NIP-11 show a custom nips list. `b705403` is not in public hoytech/strfry (upstream HEAD is 155 commits after 1.1.0); damus-io/strfry is a public fork last pushed 2025-10-28, *before* 1.1.0, so they are running a newer private/unpushed tree. A July 2026 third-party probe saw a silent ignore of NEG-OPEN (no NOTICE); we did not retry the 503. | no (connect failed; not a framing bug) |
+
+### How to reach them
+
+- Relays that list 77 and actually implement it (strfry 1.0+ with the feature on, ditto-relay): just connect, as in the sessions above.
+- Relays that do not list 77 but run strfry ≥ 1.0.0 (`"negentropy": 1`): the feature may still be on (nos.social). A single tiny NEG-OPEN tells you: `NEG-MSG` / `NEG-ERR` means it works; `NOTICE "… negentropy disabled"` means the operator turned it off (nos.lol, primal, nostr.mom). Do not trust the `negentropy` field alone.
+- strfry 0.9.x: speaks a different, pre-NIP-77 dialect. We should not emit that 5-element / 0x60 form; those operators would need to upgrade to 1.0+ to interoperate with NIP-77 clients.
+- purplepag.es: ignore the 77 advertisement; use ordinary REQ.
+- damus: retry later when the WebSocket is not 503; if it still does not list 77, one tiny NEG-OPEN (as above) will distinguish "custom nips, feature on" from "feature off" or a proxy that swallows unknown commands.
+
+Nothing on our side was changed: the initiator already sends the current NIP-77 v1 shape, which official 1.0.3 / 1.1.3 servers accept when the operator has left the feature on.
