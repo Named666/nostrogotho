@@ -35,6 +35,7 @@ run handoff env RELAY_BIN=$B $PY tests/test_handoff.py
 run acquire_targeted env RELAY_BIN=$B $PY tests/test_acquire_targeted.py
 run acquire_tls env RELAY_BIN=$B $PY tests/test_acquire_tls.py
 run acquire_hinted env RELAY_BIN=$B $PY tests/test_acquire_hinted.py
+run rebind env RELAY_BIN=$B $PY tests/test_rebind.py
 run fetch env RELAY_BIN=$B $PY tests/test_fetch.py
 run sub_release env RELAY_BIN=$B $PY tests/test_sub_release.py
 run backup env RELAY_BIN=$B $PY tests/test_backup.py

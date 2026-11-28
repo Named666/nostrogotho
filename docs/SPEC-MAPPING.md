@@ -33,7 +33,7 @@ author-interval range-sync semantics possible (spec section 15).
 | T07 | - | gap |
 | T08 | test_acquire_bad, acquire backoff | deadline/queue budget assertions |
 | T09 | test_nips (NIP-17/42/29), test_qcache viewer isolation, test_nip77 private exclusion | acquisition of restricted kinds (default reject) audit |
-| T10 | test_acquire_hinted (URL policy) | DNS rebinding |
+| T10 | test_acquire_hinted (URL policy, NIP-65 change reroutes), test_rebind (public-looking names resolving to ::1 / 127.0.0.1 refused by connected address, not retried; skipped without unshare -rm) | - |
 | T11 | test_nip77 (set repair, deleted/replaced not offered), test_negentropy, interop_strfry (strfry sync both ways) | - |
 | T12 | test_rank, test_projections | rebuild/eviction cases |
 | T13 | test_backup (backup while writing, restore, check-db, db_max_mb full + recovery) | real ENOSPC not tested (page cap stands in) |
