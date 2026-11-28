@@ -105,8 +105,15 @@ class WS:
     def auth(self, key, relay_url, timeout=5):
         """Answer the last AUTH challenge as key -> the OK message."""
         t0 = time.monotonic()
-        while self.challenge is None and time.monotonic() - t0 < timeout:
+        while self.challenge is None and time.monotonic() - t0 < min(timeout, 0.4):
             m = self.recv(0.2, keep_auth=True)
+        if self.challenge is None:
+            # nip42 = 1 sends the challenge only when needed: an AUTH before
+            # any challenge is answered with one (and OK false)
+            probe = key.ev("", 22242, [["relay", relay_url], ["challenge", ""]])
+            self.send(["AUTH", probe])
+            while self.challenge is None and time.monotonic() - t0 < timeout:
+                self.recv(0.2, keep_auth=True)
         ev = key.ev("", 22242, [["relay", relay_url], ["challenge", self.challenge or ""]])
         self.send(["AUTH", ev])
         while True:

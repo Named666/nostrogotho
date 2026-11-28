@@ -171,6 +171,7 @@ static NG_THREAD_LOCAL relay_conn_t *query_connection;
 static NG_THREAD_LOCAL size_t query_bytes;
 static NG_THREAD_LOCAL bool query_bytes_dropped;   /* NIP-67: budget cut the reply */
 static NG_THREAD_LOCAL bool query_render_failed;   /* a stored row could not be rendered */
+static NG_THREAD_LOCAL bool query_withheld;        /* a plugin withheld a matching row (can_deliver) */
 static size_t query_bytes_max;    /* 0 = unlimited */
 /* Response cache capture (leader of a cacheable query): the delivered
  * bodies, or cap_ok = false when the reply cannot be cached. */
@@ -562,7 +563,7 @@ void relay_core_broadcast_shard(int shard, const relay_bcast_t *b) {
 /* Delivery of these depends on time or group state, not only on the
  * (anonymous) viewer: a reply holding one is not cached. */
 static bool cache_unsafe_event(const event_t *ev) {
-    if (ev->kind == 1059 || ev->kind == 21059 || (ev->kind >= 39000 && ev->kind <= 39003)) return true;
+    if (ev->kind == 4 || ev->kind == 1059 || ev->kind == 21059 || (ev->kind >= 39000 && ev->kind <= 39003)) return true;
     return nip_event_has_tag(ev, "expiration", NULL) || nip_event_has_tag(ev, "h", NULL);
 }
 
@@ -593,6 +594,7 @@ static void query_sender(const char *json, const event_t *event) {
     /* Storage returns only rows that match the filters exactly (SQL plus
      * the exact tag JSON recheck in both tag_index modes): no second match. */
     if (!plugins_can_deliver(event, query_connection)) {
+        query_withheld = true;
         if (cap_on) cap_ok = false;      /* withheld (group state, expiry...): not cached */
     } else {
         size_t n = strlen(json);
@@ -617,6 +619,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
     query_bytes = 0;
     query_bytes_dropped = false;
     query_render_failed = false;
+    query_withheld = false;
     uint8_t hll[256];
     bool have_hll = false;
     int hll_offset = do_count && storage_ctx->count_hll ? plugins_count_hll_offset(filters, count) : -1;
@@ -730,7 +733,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
          * it) or the reply byte budget dropped rows. "finish": neither, and
          * no filter asked for limit 0 (live only). */
         bool auth = false;
-        for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        for (nip_plugin_t *plugin = query_withheld ? nip_plugins() : NULL; plugin; plugin = plugin->next)
             if (plugin->eose_auth_hint && plugin->eose_auth_hint(connection, filters, count, plugin->ctx)) { auth = true; break; }
         bool live_only = false;
         for (size_t i = 0; i < count; i++) if (filters[i].limit_set && filters[i].limit == 0) live_only = true;

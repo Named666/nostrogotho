@@ -42,7 +42,7 @@ void ng_limits_apply(const ng_limits_t *l) {
 
 ng_relay_info_t ng_relay_info = {
     .software = NG_SOFTWARE_URL, .version = NG_VERSION, .created_at_upper_limit = 900,
-    .group_max_age = 3600
+    .group_max_age = 3600, .nip42 = 1
 };
 
 void ng_relay_info_defaults(ng_relay_info_t *info) {
@@ -52,6 +52,7 @@ void ng_relay_info_defaults(ng_relay_info_t *info) {
     snprintf(info->version, sizeof(info->version), "%s", NG_VERSION);
     info->created_at_upper_limit = 900;
     info->group_max_age = 3600;
+    info->nip42 = 1;
 }
 
 void ng_relay_info_apply(const ng_relay_info_t *info) { ng_relay_info = *info; }
@@ -212,7 +213,7 @@ static const cfg_key_t keys[] = {
     { "created_at_lower_limit", K_INT, 0, (size_t) 1 << 30,            F(info.created_at_lower_limit) },
     { "created_at_upper_limit", K_INT, 0, (size_t) 1 << 30,            F(info.created_at_upper_limit) },
     { "group_max_age",      K_INT,     0, (size_t) 1 << 30,            F(info.group_max_age) },
-    { "nip42",              K_INT,     0, 1,                           F(info.nip42) },
+    { "nip42",              K_INT,     0, 2,                           F(info.nip42) },
     { "nip43",              K_INT,     0, 1,                           F(info.nip43) },
     { "members_only",       K_INT,     0, 1,                           F(info.members_only) },
     { "invite_codes",       K_STR,     0, sizeof(((ng_relay_info_t *) 0)->invite_codes), F(info.invite_codes) },

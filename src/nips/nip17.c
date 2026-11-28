@@ -5,9 +5,17 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Restricted-read kinds: NIP-04 DMs (4) and NIP-59 gift wraps (1059,
+ * 21059), as strfry's default restrictedReadKinds "4,1059" and
+ * nostr-rs-relay's nip42_dms. */
+bool nip17_restricted_kind(int kind) { return kind == 4 || kind == 1059 || kind == 21059; }
+
+/* Delivered only to an authenticated involved pubkey: a "p" recipient or
+ * the author (strfry restrictReadToInvolvedPubkey, nostr-rs-relay). */
 bool nip17_can_deliver(const event_t *event, const char *authenticated_pubkey) {
-    return (event->kind != 1059 && event->kind != 21059) ||
-           (authenticated_pubkey && nip_event_has_tag(event, "p", authenticated_pubkey));
+    return !nip17_restricted_kind(event->kind) ||
+           (authenticated_pubkey && (strcmp(event->pubkey, authenticated_pubkey) == 0 ||
+                                     nip_event_has_tag(event, "p", authenticated_pubkey)));
 }
 
 /* ============================================================================
@@ -27,9 +35,14 @@ static bool nip17_plugin_can_deliver(const event_t *event, relay_conn_t *connect
 
 static bool nip17_filter_targets_gift_wraps(const filter_t *filter) {
     for (size_t i = 0; i < filter->kinds_count; i++) {
-        if (filter->kinds[i] == 1059 || filter->kinds[i] == 21059) return true;
+        if (nip17_restricted_kind(filter->kinds[i])) return true;
     }
     return false;
+}
+
+/* The filter's "authors" are exactly [pubkey]. */
+static bool nip17_filter_only_author(const filter_t *filter, const char *pubkey) {
+    return filter->authors_count == 1 && strcmp(filter->authors[0], pubkey) == 0;
 }
 
 /* The filter's "#p" values are exactly [pubkey]. */
@@ -74,25 +87,25 @@ static bool nip17_plugin_accept_query(relay_conn_t *connection, filter_t *filter
             snprintf(reason, reason_size, "%s: cannot count other people's DMs", nip42_deny_prefix());
             return false;
         }
-        if (!nip17_filter_only_p(f, me)) {
-            snprintf(reason, reason_size, "restricted: gift wraps can only be counted with \"#p\": [<your pubkey>]");
+        if (!nip17_filter_only_p(f, me) && !nip17_filter_only_author(f, me)) {
+            snprintf(reason, reason_size, "restricted: DMs and gift wraps can only be counted with \"#p\" or \"authors\": [<your pubkey>]");
             return false;
         }
     }
     return true;
 }
 
-/* Before EOSE (NIP-67 "auth" hint): explicit gift-wrap kinds were already
- * refused by accept_query, so this is a kind-less filter from an
- * unauthenticated client, from which gift wraps were withheld (can_deliver).
- * The AUTH challenge NIP-42 sent on connect precedes this EOSE. */
+/* Before EOSE (NIP-67 "auth" hint), called only when rows were withheld:
+ * explicit restricted kinds were already refused by accept_query, so this
+ * is a kind-less filter from an unauthenticated client. The challenge is
+ * sent here, before the EOSE (strfry issue 287, option 1). */
 static bool nip17_plugin_eose_auth_hint(relay_conn_t *connection,
                                         const filter_t *filters, size_t count,
                                         void *ctx) {
     (void) ctx;
     if (!nip42_enabled() || nip42_authenticated_pubkey(connection)) return false;
     for (size_t i = 0; i < count; i++) {
-        if (filters[i].kinds_count == 0) return true;
+        if (filters[i].kinds_count == 0) { nip42_send_challenge(connection); return true; }
     }
     return false;
 }

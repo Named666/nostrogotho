@@ -298,7 +298,7 @@ ng_status_t sq_build_mode(sq_query_t *q, const filter_t *f, sq_mode_t mode, int 
         for (size_t i = 0; i < f->kinds_count; i++) sq_int(q, f->kinds[i]);
     }
     if (f->hide_gift_wraps) {
-        snprintf(buf, sizeof(buf), "%skind NOT IN (1059, 21059)", tc);
+        snprintf(buf, sizeof(buf), "%skind NOT IN (4, 1059, 21059)", tc);
         NEXT(); sq_sql(q, buf);
     }
     if (f->since > 0) {

@@ -41,7 +41,7 @@ def rows(sql, *a):
 
 async def conn():
     ws = await websockets.connect(URL, max_size=None)
-    return ws                                     # nip42 off by default: no AUTH challenge
+    return ws                                     # nip42 = 1 (default): no AUTH challenge on connect
 
 async def collect(ws, secs, pred=lambda m: True):
     out, end = [], time.time() + secs

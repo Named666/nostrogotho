@@ -6,9 +6,10 @@ sys.path.insert(0, __import__("os").path.dirname(__file__))
 from ngtest import Key, WS, check, summary
 from ngtest import Relay as _Relay
 
-# NIP-42 is off by default (config nip42); the sections below exercise the
-# AUTH-dependent NIPs with it on. auth_off covers the default.
-def Relay(conf="", **kw): return _Relay("nip42 = 1\n" + conf, **kw)
+# NIP-42 is on by default with a lazy challenge (nip42 = 1); most sections
+# use nip42 = 2 (challenge on connect) for brevity. auth_lazy covers the
+# default, auth_off covers nip42 = 0.
+def Relay(conf="", **kw): return _Relay("nip42 = 2\n" + conf, **kw)
 
 SECTIONS = {}
 def section(fn): SECTIONS[fn.__name__] = fn; return fn
@@ -762,6 +763,7 @@ def nip67():
     check("limit:0 (live only) -> neither hint", end[2] == [], end)
     got, end = w.req("gw", {"limit": 1, "kinds": [1]})
     check("no AUTH-gated data -> no \"auth\"", "auth" not in end[2], end)
+    w.publish(Key().ev("wrap", 1059, [["p", a.pk]]))
     got, end = w.req("kl", {"limit": 10})
     check("kind-less REQ before AUTH (gift wraps withheld) -> \"auth\", challenge sent earlier",
           "auth" in end[2] and w.challenge is not None, (end, w.challenge))
@@ -787,8 +789,8 @@ def nip26():
 
 @section
 def auth_off():
-    """NIP-42 off (the default): no challenge, not advertised, AUTH-gated features refuse with restricted:."""
-    r = _Relay(); w = WS(r.port); pub = WS(r.port); me = Key()
+    """NIP-42 off (nip42 = 0): no challenge, not advertised, AUTH-gated features refuse with restricted:."""
+    r = _Relay("nip42 = 0\n"); w = WS(r.port); pub = WS(r.port); me = Key()
     _, d = nip11_doc(r)
     nips = d.get("supported_nips", [])
     check("NIP-11 does not list 42 (nor 17 / 43) when AUTH is off", 42 not in nips and 17 not in nips and 43 not in nips, nips)
@@ -813,9 +815,59 @@ def auth_off():
           and "auth" not in (end[2] if len(end) > 2 else [])
           and all(e["kind"] != 1059 for e in evs), end)
     r.stop()
-    r = _Relay("nip42 = 1\n"); w = WS(r.port)
+    r = _Relay("nip42 = 2\n"); w = WS(r.port)
     m = w.recv(2, keep_auth=True)
-    check("nip42 = 1: challenge on connect and 42 in NIP-11", m and m[0] == "AUTH" and 42 in nip11_doc(r)[1].get("supported_nips", []), m)
+    check("nip42 = 2: challenge on connect and 42 in NIP-11", m and m[0] == "AUTH" and 42 in nip11_doc(r)[1].get("supported_nips", []), m)
+    r.stop()
+
+
+@section
+def auth_lazy():
+    """NIP-42 default (nip42 = 1, as strfry / khatru): challenge only when needed; DMs and gift wraps to involved pubkeys only."""
+    r = _Relay(); w = WS(r.port); pub = WS(r.port); me, other = Key(), Key()
+    nips = nip11_doc(r)[1].get("supported_nips", [])
+    check("NIP-11 lists 42 and 17 by default", 42 in nips and 17 in nips, nips)
+    m = w.recv(0.6, keep_auth=True)
+    check("no AUTH challenge on connect", m is None, m)
+    wrap = Key().ev("wrap", 1059, [["p", me.pk]])
+    m = pub.publish(wrap)
+    check("gift wrap stored (anyone may publish one)", m and m[2] is True, m)
+    dm_in = other.ev("cipher", 4, [["p", me.pk]]); dm_out = me.ev("cipher", 4, [["p", other.pk]])
+    dm_x = other.ev("cipher", 4, [["p", Key().pk]])
+    for e in (dm_in, dm_out, dm_x): m = pub.publish(e); assert m and m[2], m
+    _, end = w.req("dm", {"kinds": [4], "#p": [me.pk]})
+    check("REQ kind 4 before AUTH -> CLOSED auth-required: + challenge", end and end[0] == "CLOSED"
+          and end[2].startswith("auth-required:") and w.challenge is not None, (end, w.challenge))
+    c1 = w.challenge
+    _, end = w.req("gw", {"kinds": [1059], "#p": [me.pk]})
+    check("second refusal re-sends the same open challenge", w.challenge == c1, (c1, w.challenge))
+    m = pub.publish(me.ev("protected", 1, [["-"]]))
+    check("protected event before AUTH -> OK auth-required:", m and m[2] is False and m[3].startswith("auth-required:"), m)
+    evs, end = pub.req("any", {"limit": 50})
+    check("kind-less REQ before AUTH: no DMs / wraps, EOSE \"auth\" + a challenge first",
+          all(e["kind"] not in (4, 1059) for e in evs) and "auth" in end[2] and pub.challenge is not None, (end, pub.challenge))
+    m = w.auth(me, "ws://127.0.0.1")
+    check("AUTH with the issued challenge -> OK true", m and m[2] is True, m)
+    evs, _ = w.req("dm2", {"kinds": [4]})
+    ids = {e["id"] for e in evs}
+    check("kind 4 after AUTH: received + sent, not others'", ids == {dm_in["id"], dm_out["id"]}, len(ids))
+    evs, _ = w.req("gw2", {"kinds": [1059], "#p": [me.pk]})
+    check("gift wrap after AUTH as recipient", [e["id"] for e in evs] == [wrap["id"]], evs)
+    _, c = w.req("c1", {"kinds": [4], "authors": [me.pk]}, verb="COUNT")
+    check("COUNT kind 4 with authors = [me] allowed", c and c[0] == "COUNT" and c[2]["count"] == 1, c)
+    _, c = w.req("c2", {"kinds": [4]}, verb="COUNT")
+    check("COUNT kind 4 without #p/authors = me -> CLOSED restricted:", c and c[0] == "CLOSED" and c[2].startswith("restricted:"), c)
+    m = w.publish(me.ev("protected", 1, [["-"]]))
+    check("protected event from its authenticated author -> accepted", m and m[2] is True, m)
+    w2 = WS(r.port)
+    probe = me.ev("", 22242, [["relay", "ws://127.0.0.1"], ["challenge", ""]])
+    w2.send(["AUTH", probe])
+    ok = None
+    for _ in range(10):
+        msg = w2.recv(1, keep_auth=True)
+        if msg and msg[0] == "OK": ok = msg; break
+    check("AUTH before any challenge -> challenge + OK false invalid:", w2.challenge is not None and ok and ok[2] is False
+          and ok[3].startswith("invalid:"), (w2.challenge, ok))
     r.stop()
 
 

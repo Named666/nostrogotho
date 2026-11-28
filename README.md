@@ -128,7 +128,7 @@ validation command in [IMPLEMENTATION.md](IMPLEMENTATION.md).
 ## Capabilities
 
 The relay supports the client messages `EVENT`, `REQ`, `COUNT`, `CLOSE`, and
-`AUTH` (NIP-42 is optional and off by default: `nip42 = 1`). It uses SQLite persistence with indexes for event IDs, authors, kinds,
+`AUTH` (NIP-42 on by default, challenge sent when needed; `nip42 = 2` also sends it on connect, `nip42 = 0` turns it off). It uses SQLite persistence with indexes for event IDs, authors, kinds,
 and creation timestamps. Filters support ID and author prefixes, kinds, tags,
 time ranges, and content search; stored events are delivered before EOSE.
 

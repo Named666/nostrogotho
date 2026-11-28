@@ -89,6 +89,11 @@ void nip42_close(relay_conn_t *connection) {
     relay_conn_set_slot(connection, nip42_slot, NULL);
 }
 
+bool nip42_has_challenge(relay_conn_t *connection) {
+    nip42_client_t *client = find_client(connection);
+    return client && client->challenge[0];
+}
+
 const char *nip42_authenticated_pubkey(relay_conn_t *connection) {
     nip42_client_t *client = find_client(connection);
     return client && client->pubkey[0] ? client->pubkey : NULL;
@@ -144,11 +149,14 @@ const char *nip42_authenticate(relay_conn_t *connection, const event_t *event,
 
 static char nip42_service_url[256];
 
-/* NIP-42 is optional (config nip42, off by default). Off: no challenge on
- * connect, AUTH messages are answered with a NOTICE, NIP-11 does not list
- * 42, and whatever needs an authenticated pubkey (gift wraps, private
- * groups, protected events) is refused with "restricted:" (a client cannot
- * fix it by authenticating) instead of "auth-required:". */
+/* NIP-42 (config nip42). 1 (default, as strfry and khatru): the challenge
+ * is sent when something needs it - a refused restricted REQ/COUNT
+ * ("auth-required:" CLOSED), a protected event (OK), rows withheld before
+ * an EOSE ("auth" hint) - so anonymous clients and connection storms pay
+ * nothing. 2: also on connect (nostr-rs-relay, HAVEN's private relays).
+ * 0: off - AUTH is answered with a NOTICE, NIP-11 does not list 42, and
+ * whatever needs an authenticated pubkey is refused with "restricted:" (a
+ * client cannot fix it by authenticating) instead of "auth-required:". */
 bool nip42_enabled(void) { return ng_relay_info.nip42 != 0; }
 const char *nip42_deny_prefix(void) { return nip42_enabled() ? "auth-required" : "restricted"; }
 
@@ -158,10 +166,15 @@ static void nip42_plugin_init(const relay_config_t *config, void *ctx) {
              config->service_url ? config->service_url : "");
 }
 
+/* Sends this connection's challenge, creating it on first need; an open
+ * (unanswered) challenge is re-sent unchanged so an AUTH already in flight
+ * for it still verifies (strfry does the same). */
 void nip42_send_challenge(relay_conn_t *connection) {
     char challenge[17];
     if (!nip42_enabled()) return;
-    if (!nip42_open_challenge(connection, challenge)) return;
+    nip42_client_t *client = find_client(connection);
+    if (client && client->challenge[0]) memcpy(challenge, client->challenge, sizeof challenge);
+    else if (!nip42_open(connection, challenge)) return;
     json_builder_t builder;
     json_builder_start(&builder);
     json_builder_append_string(&builder, "AUTH");
@@ -251,7 +264,13 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
         return true;
     }
 
-    const char *why = nip42_authenticate(connection, &event, nip42_service_url, now);
+    const char *why;
+    if (!nip42_authenticated_pubkey(connection) && !nip42_has_challenge(connection)) {
+        nip42_send_challenge(connection);              /* lazy mode: none was issued yet */
+        why = "invalid: no challenge was issued yet; use the one just sent";
+    } else {
+        why = nip42_authenticate(connection, &event, nip42_service_url, now);
+    }
     nip_plugin_send_status(connection, "OK", event.id, why == NULL, why ? why : "");
     event_release(&event);
     return true;
@@ -260,7 +279,7 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
 static void nip42_plugin_on_connect(relay_conn_t *connection, void *ctx) {
     (void) ctx;
     char challenge[17];
-    if (!nip42_enabled() || !nip42_open(connection, challenge)) return;
+    if (ng_relay_info.nip42 != 2 || !nip42_open(connection, challenge)) return;
     json_builder_t builder;
     json_builder_start(&builder);
     json_builder_append_string(&builder, "AUTH");

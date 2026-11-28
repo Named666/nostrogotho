@@ -15,7 +15,7 @@ bool nip42_open_challenge(relay_conn_t *connection, char challenge[17]);
 /* nip42_open_challenge + send ["AUTH", <challenge>] (used with auth-required:
  * answers, since the client may have ignored the first challenge). */
 void nip42_send_challenge(relay_conn_t *connection);
-/* Config nip42 (default 0): AUTH offered. Off: send_challenge is a no-op
+/* Config nip42 (default 1): AUTH offered. Off: send_challenge is a no-op
  * and no connection ever has an authenticated pubkey. */
 bool nip42_enabled(void);
 /* "auth-required" when AUTH is offered, else "restricted" (CLOSED/OK prefix). */
@@ -24,6 +24,7 @@ const char *nip42_deny_prefix(void);
 void nip42_close(relay_conn_t *connection);
 /* Return the authenticated pubkey for a connection, or NULL when unauthenticated. */
 const char *nip42_authenticated_pubkey(relay_conn_t *connection);
+bool nip42_has_challenge(relay_conn_t *connection);   /* a challenge was issued on this connection */
 /* Validate and record a NIP-42 authentication event: NULL on success,
  * else the NIP-01 reason for OK false. service_url "" accepts any ws(s)://
  * relay tag (relay_url unset; the per-connection challenge still binds the
