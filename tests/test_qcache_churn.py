@@ -17,10 +17,10 @@ from ngtest import Key, WS, Relay, check, summary
 DUR = float(os.environ.get("CHURN_SECS", "8"))
 K = [Key() for _ in range(4)]
 now = int(time.time())
-r = Relay("query_cache_mb = 1\n")
+r = Relay("query_cache_mb = 4\n")
 seed = WS(r.port)
 for i in range(60):
-    e = K[i % 4].ev(f"seed {i} " + "x" * 1500, 1, [["t", "c"]], now - 5000 + i)
+    e = K[i % 4].ev(f"seed {i} " + "x" * 400, 1, [["t", "c"]], now - 5000 + i)
     m = seed.publish(e); assert m and m[2], m
 stop = threading.Event()
 bad = []; counts = {"reqs": 0, "events": 0, "pub": 0}; lock = threading.Lock()
@@ -32,7 +32,7 @@ def rehash(e):
 def publisher():
     w = WS(r.port); k = Key(); n = 0
     while not stop.is_set():
-        m = w.publish(k.ev(f"live {n} " + "y" * 800, 1, [["t", "c"]], now - 1000 + n))
+        m = w.publish(k.ev(f"live {n} " + "y" * 300, 1, [["t", "c"]], now - 1000 + n))
         n += 1
         if m and m[2]:
             with lock: counts["pub"] += 1

@@ -757,6 +757,9 @@ int main(int argc, char **argv) {
                (double) rss2 / 1024.0, (sc1 - sc0) / secs * 100);
         printf(" anon_bytes_per_conn=%.0f",
                (double) (anon1 - anon0) * 1024.0 / (double) (ng_atomic_load(&total_open) ? ng_atomic_load(&total_open) : 1));
+        /* after the run: transient connect-phase memory has been released */
+        printf(" idle_bytes_per_conn=%.0f",
+               (double) (rss2 - rss0) * 1024.0 / (double) (ng_atomic_load(&total_open) ? ng_atomic_load(&total_open) : 1));
     }
     printf(" client_cpu_pct=%.0f\n", (cc1 - cc0) / secs * 100);
     for (int i = 0; i < cr_k; i++) printf("closed_reason %lu %s\n", cr_n[i], cr_text[i]);
