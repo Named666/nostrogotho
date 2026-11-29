@@ -459,6 +459,10 @@ bool storage_relay_url_canon(const char *in, char *out, size_t cap);
  */
 char *escape_like(const char *str, size_t len);
 
+/* The last failed commit_batch on this thread failed for a full database
+ * (db_max_mb or a full disk): the publisher reads "error: storage full". */
+bool storage_commit_full(void);
+
 /* Commits on the writer connection and the WAL pages they appended
  * (metrics: wal_frames_total / db_commits_total). */
 void storage_wal_stats(unsigned long long *commits, unsigned long long *frames);

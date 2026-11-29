@@ -938,8 +938,15 @@ static bool storage_begin_sqlite3(void) {
  * fails the commit (the writer rolls back and answers error:). Memory
  * mode: the batch's deletes reach the index once committed; then a slice
  * of the dead-posting sweep and the memory cap, off the commit path. */
+static NG_THREAD_LOCAL bool commit_full;
+bool storage_commit_full(void) { return commit_full; }
+
 static bool storage_commit_sqlite3(void) {
-    if (!ngdb_fts_flush() || !storage_exec_sqlite3("COMMIT")) return false;
+    commit_full = false;
+    if (!ngdb_fts_flush() || !storage_exec_sqlite3("COMMIT")) {
+        commit_full = ngdb_conn && (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
+        return false;
+    }
     if (db_mem_on) {
         mt_apply();
         memidx_maintain(65536);

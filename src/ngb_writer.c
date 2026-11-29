@@ -168,9 +168,10 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
     if (tx && st->commit_batch && !st->commit_batch()) {
         if (st->rollback_batch) st->rollback_batch();
         relay_core_drop_emits();          /* relay-generated events rolled back too */
+        const char *why = storage_commit_full() ? "error: storage full" : "error: storage commit failed";
         for (int i = 0; i < n; i++) if (results[i].accepted) {
             results[i].accepted = false; results[i].should_broadcast = false; results[i].duplicate = false;
-            snprintf(results[i].response_msg, sizeof(results[i].response_msg), "error: storage commit failed");
+            snprintf(results[i].response_msg, sizeof(results[i].response_msg), "%s", why);
         }
     }
     stat_us[1] += (unsigned long long) (now_us() - t1);
