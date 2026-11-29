@@ -251,19 +251,77 @@ replays at most ~8 MiB.
 Publish is unchanged or slightly better (4 reps: h3 39.3–45.8k vs h1
 34.8–45.5k, p50 20–24 ms both).
 
+## 5c. Third pass (t52u): WAL size, and why every event dirties ~3 pages
+
+### WAL size after a burst (1f96fa7)
+Once writes have been idle for `NG_CKPT_IDLE_MS` (30 s) the checkpointer
+runs a TRUNCATE checkpoint: backfill, then cut the WAL file to 0 bytes. It
+does not wait (busy timeout 0): if a commit or a reader gets there first it
+returns BUSY and the next 250 ms tick tries again. A 25 s publish burst left
+a 1239 MB WAL; it was 0 bytes ~32 s after the load stopped (before: the
+file stayed at its high-water mark until shutdown). Under load nothing
+changes: FULL-synced commits, single writer, RESTART checkpoint at 262144
+frames. tests/test_wal_truncate.py (in run_all_tests.sh) publishes 6000
+events, checks the WAL shrinks to 0 after idle and every event survives a
+restart; the previous binary fails it.
+
+### Where the WAL pages come from
+Measured on a real 6 s publish run by parsing the WAL (frame → page number)
+and mapping page numbers to b-trees with `dbstat`: 1808 frames per
+~500-event commit.
+
+| b-tree | frames / commit | why |
+|---|---|---|
+| pubkindtimeidx | 767 | ngload gives each connection a contiguous slice of the event file, so 64 authors × 64 created_at regions = ~4000 insert points |
+| ididx | 721 | random 32-byte keys: ~1 leaf per event plus interior pages and splits |
+| kindtimeidx / timeidx | 126 / 124 | 64 created_at regions (bench artifact; live traffic is near "now" and appends) |
+| event rows | 53 | append (seq) |
+| FTS | 16 | |
+
+A schema simulation (100k authors, created_at increasing, 300k events,
+2 KiB pages) gives the realistic picture: id index 1.41 pages/event,
+pubkey/kind/time 1.47, the two time indexes 0.03 each, rows 0.10 →
+**3.0 pages ≈ 6.1 KB of WAL per event**. Each random-key index costs one
+leaf per event plus ~0.4 for the interior page above it and splits; that is
+the floor for a B-tree with random keys unless a batch is as large as the
+index's leaf count.
+
+| candidate | measured | verdict |
+|---|---|---|
+| Event table WITHOUT ROWID keyed by id (no ididx) | 4.25 pages/ev, 429 vs 236 B/ev; rows become random and every secondary index carries the 32 B id instead of seq (memidx also keys on seq) | rejected |
+| id / pubkey stored as hex | already 32-byte BLOBs (`CHECK (length(id) = 32)`) | nothing to do |
+| page size 1 K / 2 K / 4 K / 8 K | 4.0 / 6.1 / 9.8 / 16.0 KB/ev (3.9 / 3.0 / 2.4 / 2.0 pages); 1 K measured on the relay: dispatch +0.8 µs, commit not lower | keep 2 K |
+| sort the batch by key | the set of dirty leaves is the same; only seq order would change | rejected |
+| created_at DESC → ASC in the indexes | 0.68 vs 0.61 pages/ev with 64 authors, equal with 100k; SQLite scans either way | not worth a rebuild |
+| delete an index | EXPLAIN QUERY PLAN on the REQ shapes: no filter → timeidx, kinds → kindtimeidx, authors (+kinds), top-k and replaceable lookups → pubkindtimeidx, ids → ididx (also the dedupe constraint) | all four used, none redundant |
+| bigger group commit | sim: batch 500 / 1000 / 2000 / 4000 = 6.1 / 5.7 / 5.1 / 4.1 KB/ev. The writer already takes everything queued (cap 4096); the bench batch is ~500 because 64 × 16 events are in flight | nothing to add |
+| the batch linger (NG_LINGER_US) | when enabled it starved batches to 1–5 events: 5.5k and 2.9k ev/s | **deleted** (d15889c) |
+| tombstone lookup per event | skipped while `deleted_event` is empty (same cached flag as `vanished`): dispatch 8.41 → 8.09 µs/ev | **kept** (05bdb55) |
+
+### Results (5 interleaved reps, h3 = 85da46f, w3 = d15889c)
+
+| | pub ev/s median (range) | p50 median (range) | connect-phase B/conn | idle B/conn | WAL after a burst + idle |
+|---|---|---|---|---|---|
+| h3 | 41.8k (34.0–45.6k) | 23.3 ms (20.2–29.4) | 222–233 | 199–202 | stays at high-water (1.2–1.9 GB) |
+| w3 | **46.0k** (35.5–47.8k) | **21.5 ms** (19.9–27.0) | 226–234 | 196–203 | **0 bytes** after ~30 s |
+| strfry | 21.8k (7.3–24.5k) | 44.6 ms (40.9–48.8) | 296–297 | 296–297 | — |
+
+w3 beat h3 in every rep (the box got noisier from rep 3 on, which also
+hit strfry). WAL ≈ 3.0 pages ≈ 6.1 KB per event (realistic simulation;
+3.6 pages on the bench with its slice artifact) and 340 B/event on disk
+are unchanged: no schema change was worth it.
+
 ## 6. What is left
 
 * Memory (optional, ~160 B/conn): `ng_conn_t` ≤ 72 (inline the IPv4
   address, IPv6 in an extension; task 16 → 8) and `sockx_t` 32 (flags as
   bits, buffer positions into `nx_io_t`). Kernel socket buffers are not in
   these numbers (they are the same for every relay).
-* Publish, needs a decision: index the id by an 8-byte integer prefix
-  (`idp`, non-unique, uniqueness checked against the row) instead of the
-  32-byte blob. Simulated at 1M events: id-index WAL frames −19 % per batch
-  and −28 B/event on disk (≈340 → ≈312 B/ev); costs a schema migration and
-  an extra row read on id lookups/dedupe. The other random index
-  (pubkey/kind/time) is required for author queries and replaceable events.
-* Publish, small: skip the per-event tombstone lookup while
-  `deleted_event` is empty (like the NIP-62 check); a cached flag, helps
-  only relays without deletions.
+* Publish: the WAL cost is ~3 pages per event from the two random-key
+  indexes (id, pubkey/kind/time), which every query shape needs. The
+  8-byte id-prefix index was declined (t52u). What remains is the B-tree
+  floor; bigger batches only come from more publishers in flight.
+* Bench: ngload's contiguous per-connection file slices make the time
+  indexes ~8× more expensive than live traffic; dealing events round-robin
+  would make publish numbers more representative.
 * REQ throughput was not worked on in this pass.
