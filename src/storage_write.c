@@ -50,10 +50,10 @@ static bool tag_rows_reserve(size_t rows, size_t bytes) {
     return true;
 }
 
-/* Writer-thread cache: -1 unknown, 0 the vanished table is empty, 1 not.
- * Only the writer inserts into `vanished`, so once 1 it stays 1. A rolled
- * back vanish leaves it 1, which only costs an extra point lookup. */
-static NG_THREAD_LOCAL int vanished_state = -1;
+/* Writer-thread caches: -1 unknown, 0 the table is empty, 1 not. Only the
+ * writer inserts into `vanished` and `deleted_event`, so once 1 it stays 1.
+ * A rolled back insert leaves it 1, which only costs an extra point lookup. */
+static NG_THREAD_LOCAL int vanished_state = -1, tomb_state = -1;
 
 /* NIP-50 bulk feed. seq is INTEGER PRIMARY KEY, increasing on insert (max
  * + 1, or ngdb_seq_take in tag_index = memory), and
@@ -80,7 +80,7 @@ bool ngdb_fts_flush(void) {
 
 void ngdb_write_scratch_free(void) {
     fts_pending = 0;
-    vanished_state = -1;
+    vanished_state = tomb_state = -1;
     free(tr_rows); free(tr_buf);
     tr_rows = NULL; tr_buf = NULL; tr_cap = tr_buf_cap = 0;
 }
@@ -166,16 +166,16 @@ static bool store_tags(const event_t *ev, sqlite3_int64 seq) {
  * 
  * Note: Does NOT duplicate-check before insert (relies on DB unique constraint)
  */
-static int vanished_any(void) {
-    if (vanished_state >= 0) return vanished_state;
+static int table_any(int *state, const char *sql) {
+    if (*state >= 0) return *state;
     sqlite3_stmt *s;
-    if (sqlite3_prepare_v2(ngdb_conn, "SELECT EXISTS(SELECT 1 FROM vanished)", -1, &s, NULL) != SQLITE_OK)
-        return -1;
-    int rc = sqlite3_step(s);
-    if (rc == SQLITE_ROW) vanished_state = sqlite3_column_int(s, 0) ? 1 : 0;
+    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &s, NULL) != SQLITE_OK) return -1;
+    if (sqlite3_step(s) == SQLITE_ROW) *state = sqlite3_column_int(s, 0) ? 1 : 0;
     sqlite3_finalize(s);
-    return vanished_state;
+    return *state;
 }
+static int vanished_any(void) { return table_any(&vanished_state, "SELECT EXISTS(SELECT 1 FROM vanished)"); }
+static int tomb_any(void) { return table_any(&tomb_state, "SELECT EXISTS(SELECT 1 FROM deleted_event)"); }
 
 void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, size_t cap) {
     size_t n = 0, hl = hex ? strlen(hex) : 0;
@@ -204,15 +204,20 @@ static storage_put_t insert_event(const event_t *ev) {
 #define BIND_ID(st, i) (idok ? sqlite3_bind_blob(st, i, idb, (int) idn, SQLITE_STATIC) : sqlite3_bind_null(st, i))
 #define BIND_PK(st, i) (pkok ? sqlite3_bind_blob(st, i, pkb, (int) pkn, SQLITE_STATIC) : sqlite3_bind_null(st, i))
 
-    /* NIP-09: an author's deletion request permanently blocks the id. */
-    sqlite3_stmt *t = ngdb_ps(PS_TOMB_CHECK);
-    if (!t) return STORAGE_PUT_FAILED;
-    BIND_ID(t, 1);
-    BIND_PK(t, 2);
-    int rc = sqlite3_step(t);
-    sqlite3_reset(t);
-    if (rc == SQLITE_ROW) return STORAGE_PUT_TOMBSTONED;
-    if (rc != SQLITE_DONE) return STORAGE_PUT_FAILED;
+    /* NIP-09: an author's deletion request permanently blocks the id.
+     * Skipped (one cached flag) while there are no tombstones. */
+    sqlite3_stmt *t;
+    int rc, tomb = tomb_any();
+    if (tomb < 0) return STORAGE_PUT_FAILED;
+    if (tomb) {
+        if (!(t = ngdb_ps(PS_TOMB_CHECK))) return STORAGE_PUT_FAILED;
+        BIND_ID(t, 1);
+        BIND_PK(t, 2);
+        rc = sqlite3_step(t);
+        sqlite3_reset(t);
+        if (rc == SQLITE_ROW) return STORAGE_PUT_TOMBSTONED;
+        if (rc != SQLITE_DONE) return STORAGE_PUT_FAILED;
+    }
 
     /* NIP-62: a vanished author cannot re-publish what it asked to erase.
      * Skipped (one cached flag) while the table is empty. */
@@ -295,6 +300,7 @@ bool ngdb_add_tombstone(const char *id, const char *pubkey) {
     ngdb_bind_hex(t, 2, pubkey, pkb, sizeof pkb);
     int rc = sqlite3_step(t);
     sqlite3_reset(t);
+    if (rc == SQLITE_DONE) tomb_state = 1;
     return rc == SQLITE_DONE;
 }
 
