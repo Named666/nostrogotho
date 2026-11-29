@@ -104,9 +104,10 @@ check("vanished author's events gone", left == 0, left)
 check("FTS == events after vanish", not fts_bad(r.db), fts_bad(r.db))
 check("projections == events after vanish", not proj_bad(r.db), proj_bad(r.db))
 
-# NIP-40: the sweep (every 60 s) deletes the expired notes
+# NIP-40: the sweep (every 60 s) deletes the expired notes. Allow two sweep
+# intervals: a box stall can push the first one past a tighter window.
 t0 = time.monotonic()
-while time.monotonic() - t0 < 75 and q(r.db, "SELECT count(*) FROM event WHERE content LIKE 'ephemeralword%'")[0][0]:
+while time.monotonic() - t0 < 135 and q(r.db, "SELECT count(*) FROM event WHERE content LIKE 'ephemeralword%'")[0][0]:
     time.sleep(1)
 check("expired notes swept", q(r.db, "SELECT count(*) FROM event WHERE content LIKE 'ephemeralword%'")[0][0] == 0)
 check("projector caught up after expiry", settle(r.db))

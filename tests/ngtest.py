@@ -1,6 +1,6 @@
 """Shared helpers for the relay functional tests: a minimal WebSocket client,
 signed event construction (coincurve) and relay process management."""
-import hashlib, json, os, pathlib, signal, socket, struct, subprocess, tempfile, time
+import atexit, hashlib, json, os, pathlib, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 from coincurve import PrivateKey
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -16,6 +16,26 @@ def check(name, cond, detail=""):
 def summary():
     print(f"{sum(results)}/{len(results)} passed")
     return 0 if all(results) else 1
+
+
+# Relay temp dirs are removed at exit when every check passed and nothing
+# raised; a failing run keeps them (relay.log, database) for diagnosis.
+# NG_KEEP_TMP=1 keeps them always.
+relays = []
+crashed = []
+_hook = sys.excepthook
+sys.excepthook = lambda *a: (crashed.append(1), _hook(*a))
+
+
+@atexit.register
+def _cleanup():
+    for r in relays:                     # never leave a relay running
+        p = getattr(r, "p", None)
+        if p and p.poll() is None: p.kill(); p.wait()
+    if crashed or not results or not all(results) or os.environ.get("NG_KEEP_TMP"):
+        if relays: print("kept: " + " ".join(r.dir for r in relays), flush=True)
+        return
+    for r in relays: shutil.rmtree(r.dir, ignore_errors=True)
 
 
 class Key:
@@ -134,6 +154,7 @@ class Relay:
     """build/main on a free port with a temp DB and an optional config text."""
     def __init__(self, conf="", env=None, db=None, port=None):
         self.dir = tempfile.mkdtemp(prefix="ngtest-")
+        relays.append(self)
         self.port = port or free_port()
         self.db = db or os.path.join(self.dir, "t.sqlite")
         self.conf = os.path.join(self.dir, "nostrogotho.conf")
