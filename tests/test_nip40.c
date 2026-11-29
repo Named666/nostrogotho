@@ -1,6 +1,7 @@
 /* NIP-40 expiration: the parse (nips/nip40.c) and the storage sweep
- * on the inputs where a shortcut could give the wrong answer: malformed
- * values and several expiration tags. */
+ * (storage_write.c ngdb_purge_expired), on the inputs where a shortcut could
+ * give the wrong answer: malformed values, several expiration tags, and more
+ * not-yet-expired candidates than one sweep collects. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -59,7 +60,49 @@ static void parse_cases(void) {
     check("escaped digits decode: \"\\u0035\" = 5, expired", expired("[[\"expiration\",\"\\u0035\"]]"));
 }
 
+/* The sweep collected at most 10000 candidates in rowid order and deleted
+ * the expired ones among them: with 10000+ not-yet-expired candidates first,
+ * every sweep re-read the same rows and the expired ones behind them stayed
+ * (and kept counting in COUNT). */
+static void purge_cases(void) {
+    char path[] = "/tmp/ng_nip40_XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) { check("mkstemp", 0); return; }
+    close(fd); unlink(path);
+    char dsn[64]; snprintf(dsn, sizeof dsn, "file:%s", path);
+    storage_context_t s; memset(&s, 0, sizeof s);
+    storage_context_init_sqlite3(&s);
+    if (!s.init(dsn)) { check("init", 0); return; }
+    long long now = (long long) time(NULL);
+    char later[64], past[64];
+    snprintf(later, sizeof later, "[[\"expiration\",\"%lld\"]]", now + 86400);
+    snprintf(past, sizeof past, "[[\"expiration\",\"%lld\"]]", now - 10);
+    enum { LIVE = 10001 };
+    sqlite3_exec(ngdb_conn, "BEGIN", NULL, NULL, NULL);
+    bool ok = true;
+    for (int i = 0; i < LIVE; i++) { event_t e = mk(i + 1, now - 100, later); ok &= s.insert_event(&e) == STORAGE_PUT_INSERTED; }
+    event_t gone = mk(LIVE + 1, now - 100, past), gone2 = mk(LIVE + 2, now - 50, past);
+    ok &= s.insert_event(&gone) == STORAGE_PUT_INSERTED && s.insert_event(&gone2) == STORAGE_PUT_INSERTED;
+    sqlite3_exec(ngdb_conn, "COMMIT", NULL, NULL, NULL);
+    check("10001 live + 2 expired inserted", ok);
+    size_t deleted = 0;
+    check("purge ok", s.purge_expired((time_t) now, &deleted));
+    check("both expired events deleted behind 10001 live candidates", deleted == 2);
+    event_t *g = ngdb_get_event_by_id(gone.id);
+    check("expired event gone", g == NULL);
+    if (g) event_free(g);
+    deleted = 99;
+    check("second purge: nothing left", s.purge_expired((time_t) now, &deleted) && deleted == 0);
+    s.deinit();
+    char side[96];
+    unlink(path);
+    snprintf(side, sizeof side, "%s-wal", path); unlink(side);
+    snprintf(side, sizeof side, "%s-shm", path); unlink(side);
+    snprintf(side, sizeof side, "%s-tagidx", path); unlink(side);
+}
+
 int main(void) {
     parse_cases();
+    purge_cases();
     return failures ? 1 : 0;
 }

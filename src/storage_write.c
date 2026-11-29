@@ -805,44 +805,53 @@ bool ngdb_scan_kinds(const int *kinds, size_t n, void (*cb)(const event_t *ev, v
  * are counted in *deleted).
  */
 bool ngdb_purge_expired(time_t now, size_t *deleted) {
-    sqlite3_stmt *select;
     if (deleted) *deleted = 0;
     if (!ngdb_conn) return false;
-    if (!prepare("SELECT id FROM event WHERE tags LIKE '%\"expiration\"%' AND created_at <= ?", &select))
+    sqlite3_stmt *select;
+    if (!prepare("SELECT seq, id FROM event WHERE seq > ? AND tags LIKE '%\"expiration\"%' AND created_at <= ?"
+                 " ORDER BY seq LIMIT ?", &select))
         return false;
-    sqlite3_bind_int64(select, 1, (sqlite3_int64) now);
 
-    /* Collect the candidates first, then delete: deleting rows of the table
-     * an unfinished SELECT on the same connection is walking may make that
-     * SELECT skip rows (SQLite leaves it undefined), which left expired
-     * events behind until the next sweep. */
-    enum { MAX_PURGE = 10000 };
-    unsigned char (*ids)[32] = (unsigned char (*)[32]) malloc((size_t) MAX_PURGE * 32);
+    /* Pages of candidates in seq order, each collected before its deletes:
+     * deleting rows of the table an unfinished SELECT on the same connection
+     * is walking may make that SELECT skip rows (SQLite leaves it
+     * undefined). Resuming after the page's last seq reaches every
+     * candidate: a fixed cap without it re-read the same not-yet-expired
+     * candidates every sweep and never reached the expired rows behind
+     * them (tests/test_nip40.c). */
+    enum { PAGE = 4096 };
+    unsigned char (*ids)[32] = (unsigned char (*)[32]) malloc((size_t) PAGE * 32);
     if (!ids) { sqlite3_finalize(select); return false; }
-    size_t nc = 0;
-    bool ok = true;
-    int rc;
-    while (nc < MAX_PURGE && (rc = sqlite3_step(select)) == SQLITE_ROW) {
-        if (sqlite3_column_bytes(select, 0) == 32) memcpy(ids[nc++], sqlite3_column_blob(select, 0), 32);
-    }
-    if (nc >= MAX_PURGE)
-        fprintf(stderr, "Purge hit its limit (%d), some events may remain expired\n", (int) MAX_PURGE);
-    else if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); ok = false; }
-    sqlite3_finalize(select);
-
+    sqlite3_int64 after = 0;
     size_t n = 0;
-    for (size_t i = 0; i < nc; i++) {
-        char hex[65];
-        hex_encode(ids[i], 32, hex);
-        event_t *ev = ngdb_get_event_by_id(hex);
-        if (!ev) continue;
-        size_t d = 0;
-        if (nip40_event_is_expired(ev)) {
-            if (ngdb_delete_record_by_id_and_pubkey(ev->id, ev->pubkey, &d)) n += d;
-            else ok = false;
+    bool ok = true;
+    for (;;) {
+        sqlite3_bind_int64(select, 1, after);
+        sqlite3_bind_int64(select, 2, (sqlite3_int64) now);
+        sqlite3_bind_int(select, 3, PAGE);
+        size_t nc = 0;
+        int rc;
+        while ((rc = sqlite3_step(select)) == SQLITE_ROW) {
+            after = sqlite3_column_int64(select, 0);
+            if (sqlite3_column_bytes(select, 1) == 32) memcpy(ids[nc++], sqlite3_column_blob(select, 1), 32);
         }
-        event_free(ev);
+        sqlite3_reset(select);
+        if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); ok = false; break; }
+        for (size_t i = 0; i < nc; i++) {
+            char hex[65];
+            hex_encode(ids[i], 32, hex);
+            event_t *ev = ngdb_get_event_by_id(hex);
+            if (!ev) continue;
+            size_t d = 0;
+            if (nip40_event_is_expired(ev)) {
+                if (ngdb_delete_record_by_id_and_pubkey(ev->id, ev->pubkey, &d)) n += d;
+                else ok = false;
+            }
+            event_free(ev);
+        }
+        if (nc < PAGE) break;
     }
+    sqlite3_finalize(select);
     free(ids);
     if (deleted) *deleted = n;
     return ok;
