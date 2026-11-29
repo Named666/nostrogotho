@@ -3,7 +3,7 @@
 #include <string.h>
 #include "crypto.h"
 #include "ng_config.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip_plugin.h"
 
 /* ============================================================================
@@ -33,8 +33,8 @@ static int nip13_committed_target(const event_t *event) {
 
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
         jstr_t second;
-        if (nip_tag_named(tag, "nonce", &second)) {
-            char *value = nip_tag_element(tag, 2);
+        if (tag_named(tag, "nonce", &second)) {
+            char *value = tag_element(tag, 2);
             if (value) {
                 char *end = NULL;
                 long parsed = strtol(value, &end, 10);

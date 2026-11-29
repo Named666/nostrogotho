@@ -12,7 +12,7 @@
 #include "storage_query.h"
 #include "memidx.h"
 #include "nips/nip40.h"
-#include "nips/nip_event.h"
+#include "event_tags.h"
 #include "hex.h"
 
 /* store_tags - NIP-01 tag index rows for a just-inserted event (seq): one
@@ -311,7 +311,7 @@ static bool tags_d_equals(const char *tags_json, const char *want) {
     jstr_t key, t, v, tags_str = jl_str(tags_json);
     size_t offset = 0;
     while ((offset = jl_next(tags_str, offset, &key, &t)) != 0) {
-        if (!nip_tag_named(t, "d", &v)) continue;
+        if (!tag_named(t, "d", &v)) continue;
         if (v.buf && v.buf[0] == '"') return jl_tok_eq(v, want);
         return want[0] == '\0';            /* a non-string value counts as "" */
     }
@@ -329,9 +329,9 @@ static bool tags_delete_address(const char *tags_json, const char *addr, const c
     char kbuf[16];
     snprintf(kbuf, sizeof kbuf, "%d", kind);
     while ((offset = jl_next(tags_str, offset, &key, &t)) != 0) {
-        if (nip_tag_named(t, "a", &v) && v.buf && v.buf[0] == '"' &&
+        if (tag_named(t, "a", &v) && v.buf && v.buf[0] == '"' &&
             (jl_tok_eq(v, addr) || (alt && jl_tok_eq(v, alt)))) named = true;
-        else if (nip_tag_named(t, "k", &v) && v.buf && v.buf[0] == '"') {
+        else if (tag_named(t, "k", &v) && v.buf && v.buf[0] == '"') {
             has_k = true;
             if (jl_tok_eq(v, kbuf)) k_ok = true;
         }
@@ -562,7 +562,7 @@ bool ngdb_delete_record_by_id_and_kind_and_ptag(const char *id, int kind,
         if (!found_id || !tags_json || !target_p) continue;
         event_t ev_temp = {0};                     /* exact "p" tag match via JSON iteration */
         ev_temp.tags_json = (char *) tags_json;
-        if (!nip_event_has_tag(&ev_temp, "p", target_p)) continue;
+        if (!event_has_tag(&ev_temp, "p", target_p)) continue;
         if (!ids_push(&ids, &ids_count, found_id)) { sqlite3_finalize(stmt); ids_free(ids, ids_count); return false; }
     }
     if (rc != SQLITE_DONE) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));

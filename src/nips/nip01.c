@@ -2,7 +2,7 @@
 #include "../crypto.h"
 #include "../ng_config.h"
 #include "../storage.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip_plugin.h"
 #include <time.h>
 #include <stdio.h>
@@ -186,11 +186,11 @@ static bool nip01_replace_addressable_event(const event_t *event,
     size_t offset = 0;
     char *dvalue = NULL;
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
-        char *name = nip_tag_element(tag, 0);
+        char *name = tag_element(tag, 0);
         bool is_d = name && strcmp(name, "d") == 0;
         free(name);
         if (is_d) {
-            dvalue = nip_tag_element(tag, 1);
+            dvalue = tag_element(tag, 1);
             break;
         }
     }
@@ -217,7 +217,7 @@ static nip01_process_result_t nip01_addressable_listener(
     }
 
     if (storage->replaceable_admit) {
-        char *d = nip_event_tag_value(event, "d");
+        char *d = event_tag_value(event, "d");
         storage_admit_t v = storage->replaceable_admit(event, d ? d : "");
         free(d);
         if (v == STORAGE_ADMIT_FAILED) return nip_plugin_reject("error: failed to replace event");

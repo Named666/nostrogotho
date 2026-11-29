@@ -1,5 +1,5 @@
 #include "nip40.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip_plugin.h"
 #include "../storage.h"
 #include <stdio.h>
@@ -50,7 +50,7 @@ bool nip40_event_is_expired(const event_t *event) {
      * expiration tag is not expired; a non-string or malformed value is
      * ignored. */
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
-        if (!nip_tag_named(tag, "expiration", &value) || !value.buf || value.buf[0] != '"') continue;
+        if (!tag_named(tag, "expiration", &value) || !value.buf || value.buf[0] != '"') continue;
         char small[40];
         size_t len = 0;
         time_t expiration;
@@ -125,7 +125,7 @@ static void nip40_plugin_timer(storage_context_t *storage, void *ctx) {
 
 static bool nip40_cache_unsafe(const event_t *event, void *ctx) {
     (void) ctx;
-    return nip_event_has_tag(event, "expiration", NULL);   /* delivery depends on the time */
+    return event_has_tag(event, "expiration", NULL);   /* delivery depends on the time */
 }
 
 static nip_plugin_t nip40_plugin = {

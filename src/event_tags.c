@@ -1,15 +1,14 @@
 #include <strings.h>
 #include "json_lite.h"
-#include "relay_conn.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "nip_event.h"
+#include "event_tags.h"
 
 /* The tag slice yielded by jl_next is itself a complete JSON array
  * (e.g. ["d","<identifier>"]), so element extraction is a plain $[index]
  * lookup on it. */
-char *nip_tag_element(jstr_t tag, size_t index) {
+char *tag_element(jstr_t tag, size_t index) {
     char path[16];
     snprintf(path, sizeof(path), "$[%llu]", (unsigned long long) index);
     return jl_get_str(tag, path);
@@ -24,12 +23,12 @@ static bool tag_name_value(jstr_t tag, jstr_t *name, jstr_t *value) {
     return true;
 }
 
-bool nip_tag_named(jstr_t tag, const char *name, jstr_t *value) {
+bool tag_named(jstr_t tag, const char *name, jstr_t *value) {
     jstr_t n;
     return tag_name_value(tag, &n, value) && jl_tok_eq(n, name);
 }
 
-bool nip_event_has_tag(const event_t *event, const char *name, const char *value) {
+bool event_has_tag(const event_t *event, const char *name, const char *value) {
     jstr_t key, tag, tags = jl_str(event->tags_json); size_t offset = 0;
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
         jstr_t n, v;
@@ -39,7 +38,7 @@ bool nip_event_has_tag(const event_t *event, const char *name, const char *value
     return false;
 }
 
-bool nip_event_has_relay_tag(const event_t *event, const char *relay) {
+bool event_has_relay_tag(const event_t *event, const char *relay) {
     jstr_t key, tag, tags = jl_str(event->tags_json); size_t offset = 0, relay_length = strlen(relay);
     while (relay_length && relay[relay_length - 1] == '/') relay_length--;
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
@@ -61,10 +60,10 @@ bool nip_event_has_relay_tag(const event_t *event, const char *relay) {
     return false;
 }
 
-char *nip_event_tag_value(const event_t *event, const char *name) {
+char *event_tag_value(const event_t *event, const char *name) {
     jstr_t key, tag, v, tags = jl_str(event->tags_json ? event->tags_json : "[]");
     size_t offset = 0;
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0)
-        if (nip_tag_named(tag, name, &v)) return jl_unquote(v);
+        if (tag_named(tag, name, &v)) return jl_unquote(v);
     return NULL;
 }

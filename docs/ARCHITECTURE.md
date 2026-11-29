@@ -56,6 +56,7 @@ declared in `tools/depgraph.py`.
 | hex.h | strict lowercase hex digit / decode / encode | – | text ↔ bytes |
 | ng_status.h | the one error enum (`ng_status_t`) | – | – |
 | json_lite | zero-copy JSON tokenizer (`jstr_t`, `jl_next`), string unescape | – | bytes → token views |
+| event_tags | queries over an event's raw tags JSON (has tag, tag value, relay tag): the tag-iteration primitive | – | tags JSON → answers |
 | json_util | NIP-01 message parsing (event, filters, arrays) and the JSON builder | parsed `event_t` / `filter_t` (caller frees) | text → structs, structs → text |
 | nostrogotho | the data model: `event_t`, `filter_t`, `tag_t` alloc/free, interned hex64 authors, NIP-50 search term helpers | hex64 intern table (global, mutex) | – |
 | crypto | SHA-256, NIP-01 id serialization, Schnorr verify (single + batch-proven triple cache), relay key, PoW bits, case-insensitive `hex_to_bytes` | per-thread pre-verified set, secp context, relay secret key | event → valid/invalid |
@@ -80,7 +81,7 @@ declared in `tools/depgraph.py`.
 | relay_conn | connection object (refcount, plugin slots) and the shared refcounted body (`relay_body_t`) | `relay_conn_t`, bodies | – |
 | relay_wire | pre-parse wire peeks: overload reply, (id, pk, sig) of an EVENT | – | bytes → fields |
 | relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
-| nips/nip_plugin, nip01, nip_event | the plugin interface + registry, the core NIP-01 rules, tag helpers | plugin table (constructors) | – |
+| nips/nip_plugin, nip01 | the plugin interface + registry, the core NIP-01 rules | plugin table (constructors) | – |
 | **nips** (plugins) | | | |
 | nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 | one NIP each, through the plugin hooks | own per-connection slots | hooks |
 | **backend** | | | |
@@ -146,7 +147,7 @@ include graph does not show.
 | # | Spot | Why it blurs | Resolution |
 |---|---|---|---|
 | B1 | `storage_write` → `nips/nip40` | Storage calls a plugin to decide expiry, so the storage layer depends on a NIP. | Move the expiration-tag parse into a util primitive (`event_expiration`) that both use. |
-| B2 | `storage_write`, `nips/*` → `nip_event` | `nip_event` is tag iteration (a util primitive) but sits in `nips/` and drags `relay_conn` in. | Becomes util `tags` (no `relay_conn`). |
+| B2 | `storage_write`, `nips/*` → `nip_event` | `nip_event` is tag iteration (a util primitive) but sits in `nips/` and drags `relay_conn` in. | **Done**: `src/event_tags.{c,h}` (util, no `relay_conn`); functions renamed `event_has_tag`, `tag_named`, ... |
 | B3 | `json_util` → `relay_conn` | Stale include: nothing in `json_util` uses `relay_conn`. | Deleted. |
 | B4 | `qcache` → `relay_conn` | Only for `relay_body_t`, a shared refcounted byte buffer that is not connection state. | `relay_body_t` moves to util `body.h`/`body.c`. |
 | B5 | `backend_ngws` → `acquire` / `projector` / `segment` | Backend starts and stops the service threads, because their order relative to the workers and writer matters. | Kept, documented: it is the one place that owns thread start/stop order. A hook table would hide the order rather than simplify it. |

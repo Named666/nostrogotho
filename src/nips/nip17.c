@@ -1,5 +1,5 @@
 #include "nip17.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip_plugin.h"
 #include "nip42.h"
 #include <stdio.h>
@@ -15,7 +15,7 @@ bool nip17_restricted_kind(int kind) { return kind == 4 || kind == 1059 || kind 
 bool nip17_can_deliver(const event_t *event, const char *authenticated_pubkey) {
     return !nip17_restricted_kind(event->kind) ||
            (authenticated_pubkey && (strcmp(event->pubkey, authenticated_pubkey) == 0 ||
-                                     nip_event_has_tag(event, "p", authenticated_pubkey)));
+                                     event_has_tag(event, "p", authenticated_pubkey)));
 }
 
 /* ============================================================================

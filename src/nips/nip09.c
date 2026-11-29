@@ -5,7 +5,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "nip09.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip01.h"
 #include "nip_plugin.h"
 
@@ -29,10 +29,10 @@ static bool kind_is_requested(const event_t *event, int kind) {
     bool has_k = false;
 
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
-        char *name = nip_tag_element(tag, 0);
+        char *name = tag_element(tag, 0);
         if (name && strcmp(name, "k") == 0) {
             has_k = true;
-            char *value = nip_tag_element(tag, 1);
+            char *value = tag_element(tag, 1);
             if (value) {
                 char *end = NULL;
                 long parsed = strtol(value, &end, 10);
@@ -123,7 +123,7 @@ static bool delete_a_target(const event_t *event, storage_context_t *storage,
  * (NIP-59: wraps are signed by a throwaway key, so only the recipient can
  * ask for their removal). */
 static bool deletion_by_recipient(const event_t *event, const event_t *target) {
-    return target->kind == 1059 && nip_event_has_tag(target, "p", event->pubkey);
+    return target->kind == 1059 && event_has_tag(target, "p", event->pubkey);
 }
 
 /* Return true when `event` (the deletion author) is authorized to delete
@@ -177,18 +177,18 @@ bool nip09_delete_targets(const event_t *event, storage_context_t *storage) {
     bool failed = false;
 
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
-        char *name = nip_tag_element(tag, 0);
+        char *name = tag_element(tag, 0);
         if (!name) continue;
         if (strcmp(name, "e") == 0) {
             for (size_t index = 1;; index++) {
-                char *id = nip_tag_element(tag, index);
+                char *id = tag_element(tag, index);
                 if (!id) break;
                 if (!delete_e_target(event, storage, id)) failed = true;
                 free(id);
             }
         } else if (strcmp(name, "a") == 0) {
             for (size_t index = 1;; index++) {
-                char *a = nip_tag_element(tag, index);
+                char *a = tag_element(tag, index);
                 if (!a) break;
                 if (!delete_a_target(event, storage, a)) failed = true;
                 free(a);

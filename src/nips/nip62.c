@@ -1,14 +1,14 @@
 #include <stdio.h>
 #include "nip62.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip01.h"
 #include "nip_plugin.h"
 #include "../storage.h"
 #include "../dedupe.h"
 
 bool nip62_should_vanish(const event_t *event, const char *service_url) {
-    return nip_event_has_tag(event, "relay", "ALL_RELAYS") ||
-           (service_url && *service_url && nip_event_has_relay_tag(event, service_url));
+    return event_has_tag(event, "relay", "ALL_RELAYS") ||
+           (service_url && *service_url && event_has_relay_tag(event, service_url));
 }
 
 /* Listener for kind 62 (Request to Vanish) events. */
@@ -22,7 +22,7 @@ static nip01_process_result_t nip62_listener(
 
     /* NIP-62: "The tag list MUST include at least one `relay` value."
      * Reject kind-62 events that tag no relay at all. */
-    if (!nip_event_has_tag(event, "relay", NULL)) {
+    if (!event_has_tag(event, "relay", NULL)) {
         return nip_plugin_reject("invalid: kind 62 requires at least one relay tag");
     }
 

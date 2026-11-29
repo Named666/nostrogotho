@@ -15,7 +15,7 @@
 #include "dedupe.h"
 #include "storage.h"
 #include "nips/nip01.h"
-#include "nips/nip_event.h"
+#include "event_tags.h"
 #include "nips/nip_plugin.h"
 #include "platform/ng_alloc.h"
 #include "ng_config.h"
@@ -473,7 +473,7 @@ static bool matches_filter_skip(const filter_t *filter, const event_t *event, co
         tag_t *tag = &filter->tags[i];
         for (size_t j = 1; j < tag->count && !matched; j++) {
             if (tags ? tags_have(tags, tag->elements[0], tag->elements[j])
-                     : nip_event_has_tag(event, tag->elements[0], tag->elements[j])) matched = true;
+                     : event_has_tag(event, tag->elements[0], tag->elements[j])) matched = true;
         }
         if (!matched) return false;
     }
@@ -993,7 +993,7 @@ bool relay_core_emit(event_t *ev) {
     bool repl = ev->kind == 0 || ev->kind == 3 || (ev->kind >= 10000 && ev->kind < 20000);
     bool addr = ev->kind >= 30000 && ev->kind < 40000;
     if (ok && (repl || addr) && storage_ctx->replaceable_admit) {
-        char *d = addr ? nip_event_tag_value(ev, "d") : NULL;
+        char *d = addr ? event_tag_value(ev, "d") : NULL;
         ok = storage_ctx->replaceable_admit(ev, addr ? (d ? d : "") : NULL) == STORAGE_ADMIT_NEWEST;
         free(d);
     }

@@ -39,6 +39,7 @@ src/nips/nip77.c          nip77 negentropy
 src/nips/nip13.c          nip13 nips
 src/nips/nip40.c          ctest:test_nip40 nips qcache
 src/nips/*                nips core
+src/event_tags.*           ctest:test_json_util ctest:test_nip40 nips core
 src_build/*               core
 tests/test_*.py           SELF
 tests/test_*.c            SELF

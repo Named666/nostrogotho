@@ -125,7 +125,7 @@ static void pgo_flags(Cmd *cmd)
     SRC_FOLDER"storage_write.c", SRC_FOLDER"memidx.c", SRC_FOLDER"storage_query.c", SRC_FOLDER"storage_read.c", \
     SRC_FOLDER"storage_acquire.c", SRC_FOLDER"acquire.c", SRC_FOLDER"acquire_tls.c", SRC_FOLDER"storage_project.c", SRC_FOLDER"storage_rank.c", SRC_FOLDER"projector.c", SRC_FOLDER"qcache.c", SRC_FOLDER"ring.c", SRC_FOLDER"segment.c", SRC_FOLDER"negentropy.c", \
     SRC_FOLDER"storage_vfs.c", SRC_FOLDER"ratelimit.c", \
-    SRC_FOLDER"nostrogotho.c", SRC_FOLDER"json_util.c", \
+    SRC_FOLDER"nostrogotho.c", SRC_FOLDER"json_util.c", SRC_FOLDER"event_tags.c", \
     SRC_FOLDER"schnorr_batch.c" /* includes the vendored secp256k1.c TU (as a system header) */
 
 /* Vendored translation units, built once per variant into BUILD_FOLDER"obj<suffix>/". */

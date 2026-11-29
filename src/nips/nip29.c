@@ -35,7 +35,7 @@
 #include <time.h>
 
 #include "nip_plugin.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip42.h"
 #include "../crypto.h"
 #include "../ng_config.h"
@@ -174,7 +174,7 @@ static void each_tag(const event_t *ev, tag_fn fn, void *arg) {
 }
 
 static bool tag_is(jstr_t tag, const char *name) {
-    char *n = nip_tag_element(tag, 0);
+    char *n = tag_element(tag, 0);
     bool r = n && !strcmp(n, name);
     free(n);
     return r;
@@ -187,12 +187,12 @@ static void set_str(char **dst, char *v) { free(*dst); *dst = v; }
 
 static bool meta_tag(jstr_t tag, void *arg) {
     meta_t *mt = (meta_t *) arg;
-    char *n = nip_tag_element(tag, 0);
+    char *n = tag_element(tag, 0);
     if (!n) return true;
-    if (!strcmp(n, "name")) set_str(&mt->g->name, nip_tag_element(tag, 1));
-    else if (!strcmp(n, "picture")) set_str(&mt->g->picture, nip_tag_element(tag, 1));
-    else if (!strcmp(n, "about")) set_str(&mt->g->about, nip_tag_element(tag, 1));
-    else if (!strcmp(n, "banner")) set_str(&mt->g->banner, nip_tag_element(tag, 1));
+    if (!strcmp(n, "name")) set_str(&mt->g->name, tag_element(tag, 1));
+    else if (!strcmp(n, "picture")) set_str(&mt->g->picture, tag_element(tag, 1));
+    else if (!strcmp(n, "about")) set_str(&mt->g->about, tag_element(tag, 1));
+    else if (!strcmp(n, "banner")) set_str(&mt->g->banner, tag_element(tag, 1));
     else if (!strcmp(n, "private")) mt->flags |= F_PRIVATE;
     else if (!strcmp(n, "restricted")) mt->flags |= F_RESTRICTED;
     else if (!strcmp(n, "hidden")) mt->flags |= F_HIDDEN;
@@ -202,7 +202,7 @@ static bool meta_tag(jstr_t tag, void *arg) {
     else if (!strcmp(n, "supported_kinds")) {
         mt->kinds_seen = true;
         for (size_t i = 1;; i++) {
-            char *v = nip_tag_element(tag, i);
+            char *v = tag_element(tag, i);
             if (!v) break;
             int *p = (int *) ng_realloc_array(mt->kinds, mt->nk + 1, sizeof(int));
             if (!p) { free(v); mt->oom = true; break; }
@@ -321,9 +321,9 @@ static void fill_pins(json_builder_t *b, group_t *g, const void *a) {
 typedef struct { char **v; size_t n; bool oom; } pins_t;
 static bool pin_tag(jstr_t tag, void *arg) {
     pins_t *p = (pins_t *) arg;
-    char *n = nip_tag_element(tag, 0);
+    char *n = tag_element(tag, 0);
     bool want = n && (!strcmp(n, "e") || !strcmp(n, "a"));
-    char *v = want ? nip_tag_element(tag, 1) : NULL;
+    char *v = want ? tag_element(tag, 1) : NULL;
     if (v && *v && p->n < 256) {
         size_t len = strlen(v);
         char *s = (char *) malloc(len + 3);
@@ -352,12 +352,12 @@ typedef struct { group_t *g; bool admin; bool ok; const char *why; } mod_t;
 static bool put_user_tag(jstr_t tag, void *arg) {
     mod_t *m = (mod_t *) arg;
     if (!tag_is(tag, "p")) return true;
-    char *pk = nip_tag_element(tag, 1);
+    char *pk = tag_element(tag, 1);
     if (!pk || strlen(pk) != 64) { free(pk); m->ok = false; m->why = "invalid: p tag needs a pubkey"; return false; }
     char roles[ROLES_MAX] = "";
     size_t len = 0;
     for (size_t i = 2;; i++) {
-        char *r = nip_tag_element(tag, i);
+        char *r = tag_element(tag, i);
         if (!r) break;
         int w = snprintf(roles + len, sizeof roles - len, "%s%s", len ? " " : "", r);
         free(r);
@@ -375,7 +375,7 @@ static bool put_user_tag(jstr_t tag, void *arg) {
 static bool remove_user_tag(jstr_t tag, void *arg) {
     mod_t *m = (mod_t *) arg;
     if (!tag_is(tag, "p")) return true;
-    char *pk = nip_tag_element(tag, 1);
+    char *pk = tag_element(tag, 1);
     if (!pk) return true;
     member_t *cur = member(m->g, pk);
     if (cur && cur->roles[0] && !m->admin) { m->ok = false; m->why = "restricted: only admins remove admins"; }
@@ -387,11 +387,11 @@ static bool remove_user_tag(jstr_t tag, void *arg) {
 static bool delete_event_tag(jstr_t tag, void *arg) {
     mod_t *m = (mod_t *) arg;
     if (!tag_is(tag, "e")) return true;
-    char *id = nip_tag_element(tag, 1);
+    char *id = tag_element(tag, 1);
     if (id && strlen(id) == 64 && store->get_event_by_id) {
         event_t *t = store->get_event_by_id(id);
         if (t) {
-            char *h = nip_event_tag_value(t, "h");
+            char *h = event_tag_value(t, "h");
             if (h && !strcmp(h, m->g->id)) {
                 if (store->delete_by_id(id, NULL)) { dedupe_forget(id); store->add_tombstone(id, t->pubkey); }
                 else { m->ok = false; m->why = "error: delete failed"; }
@@ -407,7 +407,7 @@ static bool delete_event_tag(jstr_t tag, void *arg) {
 static bool code_tag(jstr_t tag, void *arg) {
     group_t *g = (group_t *) arg;
     if (!tag_is(tag, "code")) return true;
-    char *c = nip_tag_element(tag, 1);
+    char *c = tag_element(tag, 1);
     if (!c || !*c) { free(c); return true; }
     char **p = (char **) ng_realloc_array(g->codes, g->n_codes + 1, sizeof(char *));
     if (!p) { free(c); return false; }
@@ -419,7 +419,7 @@ typedef struct { group_t *g; bool hit; } code_t;
 static bool code_match(jstr_t tag, void *arg) {
     code_t *c = (code_t *) arg;
     if (!tag_is(tag, "code")) return true;
-    char *v = nip_tag_element(tag, 1);
+    char *v = tag_element(tag, 1);
     for (size_t i = 0; v && i < c->g->n_codes; i++) if (!strcmp(c->g->codes[i], v)) c->hit = true;
     free(v);
     return !c->hit;
@@ -429,7 +429,7 @@ static bool code_match(jstr_t tag, void *arg) {
  * database at startup (already authorized, no emits). Returns the NIP-01
  * reason on refusal, NULL when applied. */
 static const char *apply(const event_t *ev, bool replay) {
-    char *gid = nip_event_tag_value(ev, "h");
+    char *gid = event_tag_value(ev, "h");
     const char *why = NULL;
     group_t *g = find(gid);
     const char *relay_pk = crypto_relay_pubkey();
@@ -523,7 +523,7 @@ static nip01_process_result_t on_event(relay_conn_t *c, const event_t *ev, stora
     const char *why = NULL;
     nip01_process_result_t r;
     if (ev->kind == 9021 || ev->kind == 9022) {
-        char *gid = nip_event_tag_value(ev, "h");
+        char *gid = event_tag_value(ev, "h");
         group_t *g = find(gid);
         if (!g) why = "invalid: group does not exist";
         else if (ev->kind == 9021) {
@@ -562,7 +562,7 @@ static bool prev_tag(jstr_t tag, void *arg) {
     prev_t *p = (prev_t *) arg;
     if (!tag_is(tag, "previous")) return true;
     for (size_t i = 1; p->ok; i++) {
-        char *v = nip_tag_element(tag, i);
+        char *v = tag_element(tag, i);
         if (!v) break;
         if (++p->n > 64 || !store->has_id_prefix || !store->has_id_prefix(v)) p->ok = false;
         free(v);
@@ -577,7 +577,7 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
         snprintf(reason, rs, "blocked: group state events are published by this relay only");
         return false;
     }
-    if (!nip_event_has_tag(ev, "h", NULL)) return true;
+    if (!event_has_tag(ev, "h", NULL)) return true;
     const char *relay_pk = crypto_relay_pubkey();
     if (relay_pk && !strcmp(ev->pubkey, relay_pk)) return true;
     if (ng_info()->group_max_age > 0 && ev->created_at < time(NULL) - ng_info()->group_max_age) {
@@ -592,7 +592,7 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
         return false;
     }
     if (ev->kind >= 9000 && ev->kind <= 9022) return true;   /* decided by the writer */
-    char *gid = nip_event_tag_value(ev, "h");
+    char *gid = event_tag_value(ev, "h");
     bool ok = true;
     pthread_rwlock_rdlock(&lock);
     group_t *g = find(gid);
@@ -615,8 +615,8 @@ static bool can_deliver(const event_t *ev, relay_conn_t *c, void *ctx) {
     (void) ctx;
     if (!enabled) return true;
     bool meta = is_meta_kind(ev->kind);
-    if (!meta && !nip_event_has_tag(ev, "h", NULL)) return true;
-    char *gid = nip_event_tag_value(ev, meta ? "d" : "h");
+    if (!meta && !event_has_tag(ev, "h", NULL)) return true;
+    char *gid = event_tag_value(ev, meta ? "d" : "h");
     const char *who = nip42_authenticated_pubkey(c);
     bool ok = true;
     pthread_rwlock_rdlock(&lock);
@@ -662,7 +662,7 @@ static void replay_one(const event_t *ev, void *arg) {
 static void restore_ts(const event_t *ev, void *arg) {
     const char *self = (const char *) arg;
     if (strcmp(ev->pubkey, self)) return;
-    char *gid = nip_event_tag_value(ev, "d");
+    char *gid = event_tag_value(ev, "d");
     group_t *g = find(gid);
     int slot = ev->kind - 39000;
     if (g && slot >= 0 && slot < 6 && ev->created_at > g->last_ts[slot]) g->last_ts[slot] = ev->created_at;
@@ -687,7 +687,7 @@ static void init(storage_context_t *storage, void *ctx) {
 /* Group events: delivery depends on group state (membership, flags). */
 static bool cache_unsafe(const event_t *ev, void *ctx) {
     (void) ctx;
-    return is_meta_kind(ev->kind) || nip_event_has_tag(ev, "h", NULL);
+    return is_meta_kind(ev->kind) || event_has_tag(ev, "h", NULL);
 }
 
 static nip_plugin_t nip29_plugin = {

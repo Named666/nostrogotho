@@ -35,7 +35,7 @@
 #include <time.h>
 
 #include "nip_plugin.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "../crypto.h"
 #include "../ng_config.h"
 #include "../relay_core.h"
@@ -142,11 +142,11 @@ static nip01_process_result_t on_event(relay_conn_t *c, const event_t *ev, stora
     time_t now = time(NULL);
     if (ev->created_at < now - NIP43_SKEW || ev->created_at > now + NIP43_SKEW)
         return nip_plugin_reject("invalid: created_at must be within 5 minutes of now");
-    if (!nip_event_has_tag(ev, "-", NULL)) return nip_plugin_reject("invalid: missing the NIP-70 \"-\" tag");
+    if (!event_has_tag(ev, "-", NULL)) return nip_plugin_reject("invalid: missing the NIP-70 \"-\" tag");
     nip01_process_result_t r;
     pthread_rwlock_wrlock(&lock);
     if (ev->kind == 28934) {
-        char *code = nip_event_tag_value(ev, "claim");
+        char *code = event_tag_value(ev, "claim");
         if (is_member(ev->pubkey)) r = nip_plugin_duplicate("duplicate: you are already a member of this relay.");
         else if (!code_ok(code)) r = nip_plugin_reject("restricted: that is an invalid invite code.");
         else if (!add_member(ev->pubkey)) r = nip_plugin_reject("error: out of memory");
@@ -202,7 +202,7 @@ static void load_list(const event_t *ev, void *arg) {
     jstr_t key, tag, tags = jl_str(ev->tags_json ? ev->tags_json : "[]");
     size_t off = 0;
     while ((off = jl_next(tags, off, &key, &tag)) != 0) {
-        char *n = nip_tag_element(tag, 0), *pk = nip_tag_element(tag, 1);
+        char *n = tag_element(tag, 0), *pk = tag_element(tag, 1);
         if (n && pk && !strcmp(n, "member") && !add_member(pk)) fprintf(stderr, "nip43: out of memory\n");
         free(n); free(pk);
     }

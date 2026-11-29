@@ -33,7 +33,7 @@ Create a new file in `src/nips/` with the naming convention `nipXX.c` (e.g., `ni
 // src/nips/nipxx.c
 #include "nip_plugin.h"
 #include "nip01.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include <string.h>
 
 // Per-plugin state (instead of file-scope static globals)

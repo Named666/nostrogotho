@@ -20,7 +20,7 @@
 
 #include "nips/nip_plugin.h"
 #include "nips/nip01.h"
-#include "nips/nip_event.h"
+#include "event_tags.h"
 #include <stdio.h>
 #include <string.h>
 

@@ -13,7 +13,7 @@
 #endif
 #include "crypto.h"
 #include "nip42.h"
-#include "nip_event.h"
+#include "event_tags.h"
 #include "nip_plugin.h"
 #include "../json_lite.h"
 #include "../json_util.h"
@@ -112,9 +112,9 @@ const char *nip42_authenticate(relay_conn_t *connection, const event_t *event,
     }
     if (llabs((long long) now - (long long) event->created_at) > 600)
         return "invalid: created_at must be within 10 minutes";
-    if (!nip_event_has_tag(event, "challenge", client->challenge))
+    if (!event_has_tag(event, "challenge", client->challenge))
         return "invalid: challenge tag does not match";
-    if (!nip_event_has_relay_tag(event, service_url ? service_url : ""))
+    if (!event_has_relay_tag(event, service_url ? service_url : ""))
         return "invalid: relay tag does not match this relay";
     strcpy(client->pubkey, event->pubkey);
     return NULL;
@@ -192,7 +192,7 @@ static bool nip42_plugin_accept_publish(relay_conn_t *connection,
         snprintf(reason, reason_size, "blocked: reposts must not embed a protected event");
         return false;
     }
-    if (!nip_event_has_tag(event, "-", NULL)) return true;
+    if (!event_has_tag(event, "-", NULL)) return true;
 
     const char *auth_pubkey = nip42_authenticated_pubkey(connection);
     if (!auth_pubkey && !nip42_enabled()) {
