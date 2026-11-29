@@ -15,6 +15,7 @@
 #   disk   (database bytes after a clean stop) / stored events -> B_ev
 #          wal_f_ev = WAL pages appended per stored event (nostrogotho only)
 # Env: PORT (7471) L (ngload binary) RB_SUBS RB_RATE RB_SECS RB_BROWSE RB_HOLD
+#      RB_CONF: extra config lines for nostrogotho, ';'-separated ("search=0;x=1")
 cd "$(dirname "$0")/../.."
 BIN=$1; W=$2; LABEL=${3:-$(basename "$BIN")}
 PORT=${PORT:-7471}; L=${L:-$PWD/build/ngload}; STRFRY=${STRFRY:-/tmp/strfry/strfry}
@@ -28,7 +29,7 @@ start() {
     sed -e "s#^db = .*#db = \"$D/db/\"#" -e "s#port = 7447#port = $PORT#" /workspace/bench/xrelay/strfry.conf > "$D/strfry.conf"
     taskset -c 0-3 $STRFRY --config "$D/strfry.conf" relay > "$D/relay.log" 2>&1 & P=$!
   else
-    printf 'metrics = 1\n' > "$D/ng.conf"
+    printf 'metrics = 1\n' > "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
     taskset -c 0-3 $BIN --port $PORT --db "$D/db/ng.sqlite" --config "$D/ng.conf" > "$D/relay.log" 2>&1 & P=$!
   fi
   for i in $(seq 120); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return 0; sleep 0.25; done
