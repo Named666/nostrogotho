@@ -136,7 +136,7 @@ static ng_atomic_int phase;          /* 0 connect, 1 run, 2 stop */
 static ng_atomic_int total_open, total_failed;
 static ng_atomic_uint connect_errno[256];
 static ng_atomic_bool measuring;
-static ng_atomic_ullong npub_acked;     /* OKs counted while measuring (main's early stop) */
+static ng_atomic_ullong npub_acked;     /* every OK, warmup included (main's early stop when the file is done) */
 static struct sockaddr_in dst;
 
 static void wb_append(conn_t *c, const void *p, size_t n) {
@@ -322,8 +322,8 @@ static void on_message(thr_t *t, conn_t *c, int op, uint8_t *p, size_t n) {
             c->inflight--;
             bool ok = memmem(p, n, "\",true,", 7) != NULL;
             uint64_t sent_at = c->sh != c->st ? c->sent[c->sh++ & 63] : 0;
-            if (m) { if (ok) t->oks++; else t->fails++; t->msgs++; if (sent_at) hadd(&t->hist, now_ns() - sent_at);
-                    ng_atomic_fetch_add_explicit(&npub_acked, 1, NG_MO_RELAXED); }
+            if (m) { if (ok) t->oks++; else t->fails++; t->msgs++; if (sent_at) hadd(&t->hist, now_ns() - sent_at); }
+            ng_atomic_fetch_add_explicit(&npub_acked, 1, NG_MO_RELAXED);
             if (ng_atomic_load(&phase) == 1) send_next_event(c, false);
         }
         break;
@@ -341,7 +341,7 @@ static void on_message(thr_t *t, conn_t *c, int op, uint8_t *p, size_t n) {
                 c->browse_ns = 0;
                 send_frame(c, 1, (const uint8_t *) "[\"CLOSE\",\"b\"]", 13);
             } else {
-                if (m) { t->eoses++; hadd(&t->ehist, now - c->bundle_ns); }
+                t->eoses++; hadd(&t->ehist, now - c->bundle_ns);    /* startup bundles too (before measuring) */
                 real_answered(c, now);
                 if (id[0] == 'P') {
                     char cl[96]; int k = snprintf(cl, sizeof(cl), "[\"CLOSE\",\"%.*s\"]", (int) (il < 64 ? il : 64), (const char *) id);
