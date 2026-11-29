@@ -21,7 +21,7 @@ wait_for = until
 
 def live(a, b, k, sub):
     """b publishes; a receives it on its existing subscription sub."""
-    ev = k.ev(f"live {time.monotonic()}")
+    ev = k.ev(f"live {time.monotonic()}", 1, [["t", "live"]])
     ok = b.publish(ev)
     m = a.recv(5)
     return bool(ok and ok[0] == "OK" and ok[2] and m and m[0] == "EVENT" and m[1] == sub and m[2]["id"] == ev["id"])
@@ -32,7 +32,7 @@ base = "relay_name = one\nmax_limit = 500\n"
 r = Relay(base)
 a, b = WS(r.port), WS(r.port)
 for i in range(5): b.publish(k.ev(f"stored {i}"))
-evs, end = a.req("live", {"kinds": [1], "since": int(time.time()) + 1})
+evs, end = a.req("live", {"kinds": [1], "#t": ["live"]})
 check("subscription open", end and end[0] == "EOSE")
 i0 = info(r)
 check("startup values", i0["name"] == "one" and i0["limitation"]["max_limit"] == 500, i0.get("name"))
@@ -70,7 +70,7 @@ a.close(); b.close(); r.stop()
 # 4. config_reload = 0: the file is not watched, SIGHUP still reloads
 r = Relay("config_reload = 0\nrelay_name = one\n")
 a, b = WS(r.port), WS(r.port)
-a.req("live", {"kinds": [1], "since": int(time.time()) + 1})
+a.req("live", {"kinds": [1], "#t": ["live"]})
 write(r, "config_reload = 0\nrelay_name = hup\n")
 time.sleep(2.5)
 check("config_reload = 0: a file change alone does not reload", info(r)["name"] == "one")
