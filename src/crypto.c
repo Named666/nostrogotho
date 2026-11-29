@@ -273,12 +273,17 @@ void crypto_thread_cleanup(void) {
  * Args: c - character to convert
  * Returns: 0-15 on valid hex digit, -1 if not hex
  */
-static int hex_value(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
+/* 0-15 for a hex digit, -1 otherwise: one load instead of three range tests. */
+#define HV_ROW(b) -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
+static const int8_t hex_lut[256] = {
+    HV_ROW(0), HV_ROW(1), HV_ROW(2),
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1,
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, HV_ROW(5),
+    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, HV_ROW(7),
+    HV_ROW(8), HV_ROW(9), HV_ROW(a), HV_ROW(b), HV_ROW(c), HV_ROW(d), HV_ROW(e), HV_ROW(f),
+};
+#undef HV_ROW
+static inline int hex_value(char c) { return hex_lut[(unsigned char) c]; }
 
 /* json_escape_string - Escape a string for use in JSON
  *
@@ -421,13 +426,8 @@ bool hex_to_bytes(const char *hex, size_t hex_len, uint8_t *bytes,
     }
     
     for (size_t i = 0; i < byte_count; i++) {
-        int hi = hex_value(hex[i * 2]);
-        int lo = hex_value(hex[i * 2 + 1]);
-        
-        if (hi < 0 || lo < 0) {
-            return false;
-        }
-        
+        int hi = hex_value(hex[i * 2]), lo = hex_value(hex[i * 2 + 1]);
+        if ((hi | lo) < 0) return false;
         bytes[i] = (uint8_t)((hi << 4) | lo);
     }
     

@@ -197,12 +197,18 @@ storage_put_t ngdb_insert_event(const event_t *ev) {
 static storage_put_t insert_event(const event_t *ev) {
     if (!ngdb_conn || !ev) return STORAGE_PUT_FAILED;
     uint8_t idb[32], pkb[32], sigb[64];     /* bound STATIC below; reset before return */
+    /* Decoded once, bound up to three times. */
+    size_t idn = 0, pkn = 0;
+    const bool idok = hex_to_bytes(ev->id, strlen(ev->id), idb, sizeof idb, &idn);
+    const bool pkok = hex_to_bytes(ev->pubkey, strlen(ev->pubkey), pkb, sizeof pkb, &pkn);
+#define BIND_ID(st, i) (idok ? sqlite3_bind_blob(st, i, idb, (int) idn, SQLITE_STATIC) : sqlite3_bind_null(st, i))
+#define BIND_PK(st, i) (pkok ? sqlite3_bind_blob(st, i, pkb, (int) pkn, SQLITE_STATIC) : sqlite3_bind_null(st, i))
 
     /* NIP-09: an author's deletion request permanently blocks the id. */
     sqlite3_stmt *t = ngdb_ps(PS_TOMB_CHECK);
     if (!t) return STORAGE_PUT_FAILED;
-    ngdb_bind_hex(t, 1, ev->id, idb, sizeof idb);
-    ngdb_bind_hex(t, 2, ev->pubkey, pkb, sizeof pkb);
+    BIND_ID(t, 1);
+    BIND_PK(t, 2);
     int rc = sqlite3_step(t);
     sqlite3_reset(t);
     if (rc == SQLITE_ROW) return STORAGE_PUT_TOMBSTONED;
@@ -216,7 +222,7 @@ static storage_put_t insert_event(const event_t *ev) {
         if (v) {
             t = ngdb_ps(PS_VANISH_CHECK);
             if (!t) return STORAGE_PUT_FAILED;
-            ngdb_bind_hex(t, 1, ev->pubkey, pkb, sizeof pkb);
+            BIND_PK(t, 1);
             sqlite3_bind_int64(t, 2, (sqlite3_int64) ev->created_at);
             rc = sqlite3_step(t);
             sqlite3_reset(t);
@@ -227,8 +233,8 @@ static storage_put_t insert_event(const event_t *ev) {
 
     sqlite3_stmt *stmt = ngdb_ps(PS_INSERT);
     if (!stmt) return STORAGE_PUT_FAILED;
-    ngdb_bind_hex(stmt, 1, ev->id, idb, sizeof idb);
-    ngdb_bind_hex(stmt, 2, ev->pubkey, pkb, sizeof pkb);
+    BIND_ID(stmt, 1);
+    BIND_PK(stmt, 2);
     sqlite3_bind_int64(stmt, 3, (sqlite3_int64) ev->created_at);
     sqlite3_bind_int(stmt, 4, ev->kind);
     sqlite3_bind_text(stmt, 5, ev->tags_json ? ev->tags_json : "[]", -1, SQLITE_STATIC);
@@ -265,7 +271,7 @@ static storage_put_t insert_event(const event_t *ev) {
         (void) ngdb_fts_flush();
         sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
         if (del) {
-            ngdb_bind_hex(del, 1, ev->id, idb, sizeof idb);
+            BIND_ID(del, 1);
             if (sqlite3_step(del) != SQLITE_DONE) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
             sqlite3_reset(del);
         }
@@ -275,6 +281,8 @@ static storage_put_t insert_event(const event_t *ev) {
     /* Outside a batch transaction (tests, tools): feed it now. */
     if (fts_pending && sqlite3_get_autocommit(ngdb_conn) && !ngdb_fts_flush()) return STORAGE_PUT_FAILED;
     return STORAGE_PUT_INSERTED;
+#undef BIND_ID
+#undef BIND_PK
 }
 
 bool ngdb_insert_record(const event_t *ev) { return ngdb_insert_event(ev) == STORAGE_PUT_INSERTED; }
