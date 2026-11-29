@@ -536,8 +536,9 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
             total_count += n;
             continue;
         }
-        int limit = !filter->limit_set ? ng_lim()->default_limit
-                  : filter->limit < ng_lim()->max_limit ? filter->limit : ng_lim()->max_limit;
+        const ng_limits_t *lim = ng_lim();
+        int limit = !filter->limit_set ? lim->default_limit
+                  : filter->limit < lim->max_limit ? filter->limit : lim->max_limit;
         if (scan_mode) limit = scan_limit;
 
         char rname[32];
