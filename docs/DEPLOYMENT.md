@@ -8,7 +8,8 @@ end is not built by the test gate.
 
 ```sh
 cc -o nob nob.c && ./nob linux      # build/main (+ ngload, ngws_bench_server, neg_harness)
-tools/run_all_tests.sh              # full suite against build/main
+tools/test_fast.sh                  # build, strict warnings, C tests, functional suite (~2 min)
+tools/test_full.sh                  # + clang, cppcheck, ASan/UBSan and TSan runs
 ```
 
 All dependencies are vendored (thirdparty/, see thirdparty/VENDOR.md);
@@ -61,6 +62,16 @@ curl -fsS -H 'Accept: application/nostr+json' http://127.0.0.1:7447/ >/dev/null
 
 `stats_log_secs = N` prints counters (queues, sheds, cache, acquisition,
 NIP-77) to stderr every N seconds.
+
+## Config reload
+
+The relay re-reads its config file when it changes (checked every second;
+`config_reload = 0` turns the watch off) and on SIGHUP
+(`ExecReload=/bin/kill -HUP $MAINPID`). Connections and subscriptions stay
+open. Limits, relay identity and policy, PoW, NIP-42 mode and rate limits /
+bans (ban_file re-read) apply at once; storage, thread, budget and index
+settings wait for a restart, and the log says so. An invalid file is
+rejected whole and the running config stays (tests/test_reload.py).
 
 ## Shutdown and restart
 
