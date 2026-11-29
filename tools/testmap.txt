@@ -37,6 +37,7 @@ src/acquire*              acquire acquire_bad acquire_targeted acquire_hinted ac
 src/main.c                config reload backup export rebind
 src/nips/nip77.c          nip77 negentropy
 src/nips/nip13.c          nip13 nips
+src/nips/nip40.c          ctest:test_nip40 nips qcache
 src/nips/*                nips core
 src_build/*               core
 tests/test_*.py           SELF

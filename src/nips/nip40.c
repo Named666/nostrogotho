@@ -18,6 +18,21 @@
  * 20000-29999), which are never stored in the first place.
  * ============================================================================ */
 
+/* An expiration value is a plain decimal unix time: digits only, at most 18
+ * of them (no sign, space, exponent or suffix). Anything else is not an
+ * expiration (the tag is ignored): strtoll would read "abc", "" and "-5" as
+ * <= 0, i.e. already expired, and drop the event. */
+static bool parse_expiration(const char *s, size_t n, time_t *out) {
+    if (n == 0 || n > 18) return false;
+    long long v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (s[i] - '0');
+    }
+    *out = (time_t) v;
+    return true;
+}
+
 /* nip40_event_is_expired - Check whether an event's expiration tag has passed.
  *
  * Scans the event's raw tags JSON for an "expiration" tag and compares the
@@ -32,19 +47,15 @@ bool nip40_event_is_expired(const event_t *event) {
 
     /* Runs per delivery candidate and per stored row: no allocation unless
      * the value is unusually long. An expired tag governs even if another
-     * expiration tag is not expired; a non-string value is ignored. */
+     * expiration tag is not expired; a non-string or malformed value is
+     * ignored. */
     while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
         if (!nip_tag_named(tag, "expiration", &value) || !value.buf || value.buf[0] != '"') continue;
-        char small[40], *heap = NULL, *text = small;
+        char small[40];
         size_t len = 0;
-        if (value.len <= sizeof(small)) {
-            if (!jl_unescape(value, small, &len)) continue;
-            small[len] = '\0';
-        } else if (!(text = heap = jl_unquote(value))) {
-            continue;
-        }
-        time_t expiration = (time_t) strtoll(text, NULL, 10);
-        free(heap);
+        time_t expiration;
+        if (value.len > sizeof(small) || !jl_unescape(value, small, &len) ||
+            !parse_expiration(small, len, &expiration)) continue;     /* > 38 chars: not a valid time */
         if (!now) now = time(NULL);
         if (expiration <= now) return true;
     }
