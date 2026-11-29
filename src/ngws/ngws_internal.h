@@ -93,6 +93,7 @@ struct ngws_server {
     ng_atomic_size backlog_total;        /* sum of obuf capacities, all loops */
     ng_atomic_ullong closed_conn_limit, closed_total_limit;
     bool uncork;                        /* flush a socket at the end of its on_data */
+    bool trim;                          /* idle loops may call malloc_trim (glibc malloc in use) */
 };
 
 static inline sockx_t *X(struct us_socket_t *s) { return (sockx_t *) us_socket_ext(0, s); }

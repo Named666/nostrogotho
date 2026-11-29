@@ -4,6 +4,17 @@
 #endif
 #include "ngws_internal.h"
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define NGWS_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define NGWS_SANITIZED 1
+#endif
+#endif
+#ifndef NGWS_SANITIZED
+#define NGWS_SANITIZED 0
+#endif
+
 #include <arpa/inet.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -290,6 +301,11 @@ ngws_server_t *ngws_server_create(const ngws_config_t *cfg) {
     { const char *nm = getenv("NGWS_NO_MALLOPT"); if (!nm || strcmp(nm, "1") != 0) {
         mallopt(M_MMAP_THRESHOLD, (int) (srv->cfg.max_payload + (1u << 20) < (1u << 30) ? srv->cfg.max_payload + (1u << 20) : (1u << 30)));
         mallopt(M_TRIM_THRESHOLD, 256 << 20);
+        /* malloc_trim walks glibc's arenas: only when glibc malloc is the
+         * allocator, i.e. not under a sanitizer, which replaces malloc and
+         * leaves those arenas uninitialised (malloc_trim then crashes).
+         * With another allocator preloaded set NGWS_NO_MALLOPT=1. */
+        srv->trim = !NGWS_SANITIZED;
     } }
 #endif
     { const char *c = getenv("NGWS_CORK"); srv->uncork = !(c && strcmp(c, "1") == 0); }

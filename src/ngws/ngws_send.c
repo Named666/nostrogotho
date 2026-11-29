@@ -119,7 +119,7 @@ void nx_loop_trim(ngws_loop_t *l, bool busy) {
     free(l->dirty.v); l->dirty.v = NULL; l->dirty.cap = 0;
     free(l->defer); l->defer = NULL; l->cap_defer = 0;
 #ifdef __GLIBC__
-    malloc_trim(0);                     /* freed heap pages are otherwise still resident */
+    if (l->srv->trim) malloc_trim(0);   /* freed heap pages are otherwise still resident */
 #endif
 }
 
