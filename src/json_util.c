@@ -8,7 +8,6 @@
 
 #include "json_lite.h"
 #include "ng_config.h"
-#include "relay_conn.h"
 #include "platform/ng_alloc.h"
 #include "platform/ng_platform.h"
 #include "hex.h"

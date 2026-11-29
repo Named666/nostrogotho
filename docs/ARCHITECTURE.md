@@ -148,7 +148,7 @@ include graph does not show.
 |---|---|---|---|
 | B1 | `storage_write` → `nips/nip40` | Storage calls a plugin to decide expiry, so the storage layer depends on a NIP. | Move the expiration-tag parse into a util primitive (`event_expiration`) that both use. |
 | B2 | `storage_write`, `nips/*` → `nip_event` | `nip_event` is tag iteration (a util primitive) but sits in `nips/` and drags `relay_conn` in. | **Done**: `src/event_tags.{c,h}` (util, no `relay_conn`); functions renamed `event_has_tag`, `tag_named`, ... |
-| B3 | `json_util` → `relay_conn` | Stale include: nothing in `json_util` uses `relay_conn`. | Deleted. |
+| B3 | `json_util` → `relay_conn` | Stale include: nothing in `json_util` uses `relay_conn`. | **Done**: include deleted. |
 | B4 | `qcache` → `relay_conn` | Only for `relay_body_t`, a shared refcounted byte buffer that is not connection state. | `relay_body_t` moves to util `body.h`/`body.c`. |
 | B5 | `backend_ngws` → `acquire` / `projector` / `segment` | Backend starts and stops the service threads, because their order relative to the workers and writer matters. | Kept, documented: it is the one place that owns thread start/stop order. A hook table would hide the order rather than simplify it. |
 | B6 | `crypto` holds NIP-01 serialization with its own `json_escape_string`, PoW bit counting and a second, case-insensitive hex decoder | Two JSON escapers and two hex decoders that must agree. | Escaper: test that the two agree on all control characters, quote, backslash, U+2028 and invalid UTF-8. Hex: one decoder, `hex.h`, plus an explicit case-insensitive variant for config (`ratelimit`). |
