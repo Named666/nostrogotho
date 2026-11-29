@@ -47,9 +47,9 @@ static bool glibc_malloc_active(void) {
 #include "internal/internal.h"          /* LIBUS_SOCKET_READABLE/WRITABLE for read pausing */
 #include "../platform/ng_alloc.h"
 
-size_t ngws_buffered(ngws_socket_t *ws) { sockx_t *x = X((struct us_socket_t *) ws); return x->olen - x->ooff + x->qbytes; }
+size_t ngws_buffered(ngws_socket_t *ws) { sockx_t *x = X((struct us_socket_t *) ws); return x->io->olen - x->io->ooff + x->qbytes; }
 void *ngws_user(ngws_socket_t *ws) { return (char *) X((struct us_socket_t *) ws) + USER_OFF; }
-ngws_loop_t *ngws_socket_loop(ngws_socket_t *ws) { return X((struct us_socket_t *) ws)->loop; }
+ngws_loop_t *ngws_socket_loop(ngws_socket_t *ws) { return LOOP(X((struct us_socket_t *) ws)); }
 
 int ngws_remote_address(ngws_socket_t *ws, char *buf, size_t cap) {
     struct us_socket_t *s = (struct us_socket_t *) ws;
@@ -71,20 +71,20 @@ int ngws_remote_address(ngws_socket_t *ws, char *buf, size_t cap) {
 #define NX_READABLE ((int) LIBUS_SOCKET_READABLE)
 #define NX_WRITABLE ((int) LIBUS_SOCKET_WRITABLE)
 void nx_read_off(sockx_t *x) {
-    struct us_poll_t *p = (struct us_poll_t *) x->s;          /* the poll is the socket's first member */
+    struct us_poll_t *p = (struct us_poll_t *) S(x);          /* the poll is the socket's first member */
     int ev = us_poll_events(p);
-    if (ev & NX_READABLE) us_poll_change(p, x->loop->loop, ev & NX_WRITABLE);
+    if (ev & NX_READABLE) us_poll_change(p, LOOP(x)->loop, ev & NX_WRITABLE);
 }
 
 static void paused_del(sockx_t *x) {
     if (!x->ppos) return;
-    NX_SET_DEL(&x->loop->paused, x, ppos);
+    NX_SET_DEL(&LOOP(x)->paused, x, ppos);
 }
 
 void ngws_pause(ngws_socket_t *ws) {
     sockx_t *x = X((struct us_socket_t *) ws);
     if (x->ppos || x->state != ST_WS) return;
-    if (!nx_set_add(&x->loop->paused, x, &x->ppos)) return;   /* no room: keep reading */
+    if (!nx_set_add(&LOOP(x)->paused, x, &x->ppos)) return;   /* no room: keep reading */
     nx_read_off(x);
 }
 
@@ -97,8 +97,8 @@ void ngws_resume(ngws_socket_t *ws) {
     paused_del(x);
     if (x->state != ST_WS || us_socket_is_closed(0, s)) return;
     struct us_poll_t *p = (struct us_poll_t *) s;
-    us_poll_change(p, x->loop->loop, us_poll_events(p) | NX_READABLE);
-    if (x->rlen && !x->in_data) {                  /* frames that arrived while paused */
+    us_poll_change(p, LOOP(x)->loop, us_poll_events(p) | NX_READABLE);
+    if (x->io->rlen && !x->in_data) {                  /* frames that arrived while paused */
         x->in_data = 1;
         nx_ws_feed(x, NULL, 0);
         x->in_data = 0;
@@ -108,7 +108,7 @@ void ngws_resume(ngws_socket_t *ws) {
 
 void ngws_loop_foreach_paused(ngws_loop_t *l, void (*fn)(ngws_socket_t *ws, void *arg), void *arg) {
     /* backwards: fn may remove the current socket (the last one moves into its place, already visited) */
-    for (uint32_t i = l->paused.n; i-- > 0;) if (i < l->paused.n) fn((ngws_socket_t *) l->paused.v[i]->s, arg);
+    for (uint32_t i = l->paused.n; i-- > 0;) if (i < l->paused.n) fn((ngws_socket_t *) S(l->paused.v[i]), arg);
 }
 
 static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length) {
@@ -121,22 +121,24 @@ static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length
     x->in_data = 1;
     if (x->state == ST_HTTP) {
         const char *b = data; size_t n = (size_t) length;
+        if (!nx_io_own(x)) { x->in_data = 0; return us_socket_close(0, s, 0, NULL); }
         {
-            if (x->rlen + n > x->rcap) {        /* header block: bounded by MAX_HTTP_HEADER */
-                size_t nc = ng_grow_cap(x->rcap, x->rlen + n, 1024);
-                unsigned char *nb = (unsigned char *) realloc(x->rbuf, nc);
+            if (x->io->rlen + n > x->io->rcap) {        /* header block: bounded by MAX_HTTP_HEADER */
+                size_t nc = ng_grow_cap(x->io->rcap, x->io->rlen + n, 1024);
+                unsigned char *nb = (unsigned char *) realloc(x->io->rbuf, nc);
                 if (!nb) { x->in_data = 0; return us_socket_close(0, s, 0, NULL); }
-                x->rbuf = nb; x->rcap = (uint32_t) nc;
+                x->io->rbuf = nb; x->io->rcap = (uint32_t) nc;
             }
-            memcpy(x->rbuf + x->rlen, b, n); x->rlen += (uint32_t) n;
+            memcpy(x->io->rbuf + x->io->rlen, b, n); x->io->rlen += (uint32_t) n;
         }
-        long used = nx_handle_http(x, (const char *) x->rbuf, x->rlen);
+        long used = nx_handle_http(x, (const char *) x->io->rbuf, x->io->rlen);
         if (used > 0 && !us_socket_is_closed(0, s) && x->state == ST_WS) {
-            size_t rest = x->rlen - (size_t) used;
-            unsigned char *hb = x->rbuf;
-            x->rbuf = NULL; x->rlen = x->rcap = 0;
+            size_t rest = x->io->rlen - (size_t) used;
+            unsigned char *hb = x->io->rbuf;
+            x->io->rbuf = NULL; x->io->rlen = x->io->rcap = 0;
             if (rest) nx_ws_feed(x, hb + used, rest);
             free(hb);
+            if (!us_socket_is_closed(0, s)) nx_io_trim(x);
         }
     } else {
         x->ping_sent = 0;
@@ -155,7 +157,7 @@ static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length
 
 static struct us_socket_t *on_writable(struct us_socket_t *s) {
     sockx_t *x = X(s);
-    bool had = x->olen > x->ooff || x->qbytes;
+    bool had = x->io->olen > x->io->ooff || x->qbytes;
     if (nx_flush(x)) {
         nx_dirty_del(x);
         if (had && x->state == ST_WS && SRV(x)->cfg.on_drain) SRV(x)->cfg.on_drain((ngws_socket_t *) s);
@@ -168,7 +170,7 @@ static struct us_socket_t *on_open(struct us_socket_t *s, int is_client, char *i
     sockx_t *x = X(s);
     ngws_loop_t *l = *(ngws_loop_t **) us_loop_ext(us_socket_context_loop(0, us_socket_context(0, s)));
     memset(x, 0, USER_OFF + l->srv->cfg.user_size);
-    x->s = s; x->loop = l;
+    x->io = (nx_io_t *) (void *) &nx_io_empty;
     us_socket_timeout(0, s, l->srv->cfg.handshake_timeout);
     return s;
 }
@@ -227,13 +229,13 @@ static void shed_sweep(ngws_loop_t *l) {
     if (!v) return;
     for (uint32_t i = 0; i < l->blog.n; i++) {
         sockx_t *x = l->blog.v[i];
-        size_t p = x->olen - x->ooff + x->qbytes;
+        size_t p = x->io->olen - x->io->ooff + x->qbytes;
         if (p > SEND_WATERMARK) { v[k].pending = p; v[k].x = x; k++; }
     }
     qsort(v, k, sizeof(*v), shed_cmp);
     for (size_t i = 0; i < k && ng_atomic_load_explicit(&srv->backlog_total, NG_MO_RELAXED) > cap / 2; i++) {
         ng_atomic_fetch_add_explicit(&srv->closed_total_limit, 1, NG_MO_RELAXED);
-        ngws_terminate((ngws_socket_t *) v[i].x->s);
+        ngws_terminate((ngws_socket_t *) S(v[i].x));
     }
     free(v);
 }
@@ -244,7 +246,7 @@ static void loop_post(struct us_loop_t *ul) {
     while (l->dirty.n) {
         sockx_t *x = l->dirty.v[l->dirty.n - 1];
         nx_dirty_del(x);
-        if (!us_socket_is_closed(0, x->s)) nx_flush(x);   /* partial: writable event resumes */
+        if (!us_socket_is_closed(0, S(x))) nx_flush(x);   /* partial: writable event resumes */
     }
     shed_sweep(l);
     for (uint32_t i = 0; i < l->n_defer; i++) l->defer[i].fn(l->defer[i].arg);
@@ -386,7 +388,8 @@ bool ngws_server_run(ngws_server_t *srv) {
         l->loop = us_create_loop(NULL, wakeup_cb, loop_pre, loop_post, sizeof(ngws_loop_t *));
         *(ngws_loop_t **) us_loop_ext(l->loop) = l;
         struct us_socket_context_options_t opts; memset(&opts, 0, sizeof(opts));
-        l->ctx = us_create_socket_context(0, l->loop, 0, opts);
+        l->ctx = us_create_socket_context(0, l->loop, sizeof(ngws_loop_t *), opts);
+        if (l->ctx) *(ngws_loop_t **) us_socket_context_ext(0, l->ctx) = l;   /* LOOP(x) */
         us_socket_context_on_open(0, l->ctx, on_open);
         us_socket_context_on_data(0, l->ctx, on_data);
         us_socket_context_on_writable(0, l->ctx, on_writable);

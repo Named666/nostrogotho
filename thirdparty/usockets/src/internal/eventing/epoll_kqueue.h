@@ -58,7 +58,10 @@ struct us_loop_t {
 };
 
 struct us_poll_t {
-    alignas(LIBUS_EXT_ALIGNMENT) struct {
+    /* nostrogotho: no alignas here (was LIBUS_EXT_ALIGNMENT, padding the 4-byte
+     * poll to 16) so struct us_socket_t is 32 bytes instead of 48; its
+     * extension (s + 1) is still 16-byte aligned in the malloc block. */
+    struct {
         signed int fd : 28; // we could have this unsigned if we wanted to, -1 should never be used
         unsigned int poll_type : 4;
     } state;

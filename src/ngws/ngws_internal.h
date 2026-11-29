@@ -23,6 +23,7 @@
 #include <stdint.h>
 
 #include "libusockets.h"
+#include "internal/internal.h"     /* struct us_socket_t: socket <-> extension without calls */
 #include "../platform/ng_atomic.h"
 
 #define MAX_HTTP_HEADER   8192
@@ -40,23 +41,33 @@ enum { ST_HTTP = 0, ST_WS, ST_CLOSING, ST_CLOSED };
  * pointers, and add / delete stay O(1) (delete moves the last entry). */
 typedef struct { struct sockx **v; uint32_t n, cap; } xset_t;
 
+/* A socket's buffers. Idle sockets have none and share the read-only
+ * nx_io_empty (reads see zeros, a write would fault); nx_io_own() gives the
+ * socket a private one before the first write, nx_io_trim() returns it
+ * once every buffer is gone. Sizes are 32-bit: messages are bounded by
+ * max_payload and output by max_backpressure (both capped at 1 GiB in
+ * ngws_server_create). */
+typedef struct {
+    unsigned char *rbuf;                       /* HTTP header / native partial frame */
+    unsigned char *msg;                        /* fragmented message / split control frame */
+    char *obuf;                                /* backlog the kernel did not take */
+    uint64_t skip;                             /* closing: payload bytes still to discard */
+    uint32_t rlen, rcap, mlen, mcap, olen, ooff, ocap;
+} nx_io_t;
+extern const nx_io_t nx_io_empty;
+
 typedef struct sockx {
     uint32_t dpos, bpos, ppos;        /* set positions + 1: dirty, blog, paused */
     uint8_t state, msg_op, ping_sent, shutdown_after_flush, in_data, in_frame, frame_op, drain;
     uint8_t opened;                   /* on_open ran: on_close is owed */
-    struct us_socket_t *s;
-    ngws_loop_t *loop;
-    /* Sizes are 32-bit: messages are bounded by max_message (< 2 GiB) and
-     * output by max_backpressure (capped below 2 GiB in ngws_server_create). */
-    unsigned char *rbuf; uint32_t rlen, rcap;  /* HTTP header / native partial frame */
-    unsigned char *msg;  uint32_t mlen, mcap;  /* fragmented message / split control frame */
-    char *obuf; uint32_t olen, ooff, ocap;     /* backlog the kernel did not take */
+    /* the uSockets socket is just before this struct (S(x)); the loop is in
+     * the socket context's extension (LOOP(x)) */
     uint32_t qhead, qtail;                     /* this iteration's iovec queue (node idx+1) */
     uint32_t qbytes;
-    uint64_t skip;                             /* closing: payload bytes still to discard */
+    nx_io_t *io;                               /* buffers; &nx_io_empty while it has none */
 } sockx_t;
 
-#define USER_OFF ((sizeof(sockx_t) + 15) & ~(size_t) 15)
+#define USER_OFF ((sizeof(sockx_t) + 7) & ~(size_t) 7)
 
 typedef struct pool_item { struct pool_item *next; } pool_item_t;
 typedef struct arena_chunk { struct arena_chunk *next; size_t cap, used; unsigned char data[]; } arena_chunk_t;
@@ -96,8 +107,14 @@ struct ngws_server {
     bool trim;                          /* idle loops may call malloc_trim (glibc malloc in use) */
 };
 
-static inline sockx_t *X(struct us_socket_t *s) { return (sockx_t *) us_socket_ext(0, s); }
-static inline ngws_server_t *SRV(sockx_t *x) { return x->loop->srv; }
+/* us_socket_ext(0, s) is s + 1 (non-TLS); the context extension holds the loop. */
+static inline sockx_t *X(struct us_socket_t *s) { return (sockx_t *) (void *) (s + 1); }
+static inline struct us_socket_t *S(const sockx_t *x) { return (struct us_socket_t *) (void *) x - 1; }
+static inline ngws_loop_t *LOOP(const sockx_t *x) { return *(ngws_loop_t **) (void *) (S(x)->context + 1); }
+static inline ngws_server_t *SRV(sockx_t *x) { return LOOP(x)->srv; }
+static inline bool nx_io_private(const sockx_t *x) { return x->io != &nx_io_empty; }
+bool nx_io_own(sockx_t *x);                        /* false: out of memory */
+void nx_io_trim(sockx_t *x);                       /* back to nx_io_empty when no buffer is left */
 
 /* ngws_send.c */
 void nx_dirty_add(sockx_t *x);

@@ -57,13 +57,13 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n) {
     for (size_t i = 3; i < n; i++)
         if (b[i] == '\n' && b[i-1] == '\r' && b[i-2] == '\n' && b[i-3] == '\r') { endh = b + i + 1; break; }
     if (!endh) {
-        if (n > MAX_HTTP_HEADER) { ngws_http_respond((ngws_socket_t *) x->s, "431 Request Header Fields Too Large", NULL, NULL, "", 0); return -1; }
+        if (n > MAX_HTTP_HEADER) { ngws_http_respond((ngws_socket_t *) S(x), "431 Request Header Fields Too Large", NULL, NULL, "", 0); return -1; }
         return 0;
     }
     size_t hn = (size_t) (endh - b);
     ngws_http_req_t req = {0};
     const char *sp = (const char *) memchr(b, ' ', hn);
-    if (!sp) { ngws_http_respond((ngws_socket_t *) x->s, "400 Bad Request", NULL, NULL, "", 0); return -1; }
+    if (!sp) { ngws_http_respond((ngws_socket_t *) S(x), "400 Bad Request", NULL, NULL, "", 0); return -1; }
     req.method = b; req.method_len = (size_t) (sp - b);
     req.path = sp + 1;
     const char *sp2 = (const char *) memchr(req.path, ' ', (size_t) (endh - req.path));
@@ -75,13 +75,13 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n) {
     bool upgrade = req.method_len == 3 && memcmp(b, "GET", 3) == 0 &&
                    header_value(req.headers, req.headers_len, "Upgrade", &v, &vl) && contains_ci(v, vl, "websocket");
     if (!upgrade) {
-        if (srv->cfg.on_http) srv->cfg.on_http((ngws_socket_t *) x->s, &req);
-        if (x->state == ST_HTTP && !us_socket_is_closed(0, x->s))
-            ngws_http_respond((ngws_socket_t *) x->s, "426 Upgrade Required", "Upgrade: websocket\r\n", NULL, "", 0);
+        if (srv->cfg.on_http) srv->cfg.on_http((ngws_socket_t *) S(x), &req);
+        if (x->state == ST_HTTP && !us_socket_is_closed(0, S(x)))
+            ngws_http_respond((ngws_socket_t *) S(x), "426 Upgrade Required", "Upgrade: websocket\r\n", NULL, "", 0);
         return -1;
     }
     if (!header_value(req.headers, req.headers_len, "Sec-WebSocket-Key", &v, &vl) || vl == 0 || vl > 64) {
-        ngws_http_respond((ngws_socket_t *) x->s, "400 Bad Request", NULL, NULL, "", 0); return -1;
+        ngws_http_respond((ngws_socket_t *) S(x), "400 Bad Request", NULL, NULL, "", 0); return -1;
     }
     char accept[29];
     ws_accept_key(v, vl, accept);
@@ -93,8 +93,8 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n) {
     memcpy(p, "\r\n\r\n", 4);
     x->state = ST_WS;
     x->opened = 1;                              /* on_close is owed from here on */
-    us_socket_timeout(0, x->s, srv->cfg.idle_timeout);
-    if (srv->cfg.on_open) srv->cfg.on_open((ngws_socket_t *) x->s, &req);
-    if (us_socket_is_closed(0, x->s)) return -1;
+    us_socket_timeout(0, S(x), srv->cfg.idle_timeout);
+    if (srv->cfg.on_open) srv->cfg.on_open((ngws_socket_t *) S(x), &req);
+    if (us_socket_is_closed(0, S(x))) return -1;
     return (long) hn;
 }

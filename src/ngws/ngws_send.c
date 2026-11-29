@@ -36,6 +36,23 @@ size_t ngws_frame_build(void *out, int op, const void *data, size_t len) {
  *   the iteration each dirty socket is flushed with one writev(). Whatever the
  *   kernel does not take is copied into the socket's private backlog buffer
  *   (obuf); while a backlog exists, new sends append to it to keep order. */
+const nx_io_t nx_io_empty;
+
+bool nx_io_own(sockx_t *x) {
+    if (nx_io_private(x)) return true;
+    nx_io_t *io = (nx_io_t *) calloc(1, sizeof(*io));
+    if (!io) return false;
+    x->io = io;
+    return true;
+}
+
+void nx_io_trim(sockx_t *x) {
+    nx_io_t *io = x->io;
+    if (io == &nx_io_empty || io->rbuf || io->msg || io->obuf || io->skip) return;
+    free(io);
+    x->io = (nx_io_t *) (void *) &nx_io_empty;
+}
+
 bool nx_set_add(xset_t *s, sockx_t *x, uint32_t *pos) {
     if (*pos) return true;
     if (s->n == s->cap) {
@@ -59,10 +76,10 @@ void nx_set_del(xset_t *s, sockx_t *x, size_t pos_off) {
 
 void nx_dirty_add(sockx_t *x) {
     if (x->dpos) return;
-    if (!nx_set_add(&x->loop->dirty, x, &x->dpos)) nx_flush(x);   /* no room: flush now (bytes are in place) */
+    if (!nx_set_add(&LOOP(x)->dirty, x, &x->dpos)) nx_flush(x);   /* no room: flush now (bytes are in place) */
 }
 void nx_dirty_del(sockx_t *x) {
-    if (x->dpos) NX_SET_DEL(&x->loop->dirty, x, dpos);
+    if (x->dpos) NX_SET_DEL(&LOOP(x)->dirty, x, dpos);
 }
 
 static void *arena_alloc(ngws_loop_t *l, size_t n);
@@ -124,7 +141,7 @@ void nx_loop_trim(ngws_loop_t *l, bool busy) {
 }
 
 static bool node_add(sockx_t *x, const void *p, size_t n) {
-    ngws_loop_t *l = x->loop;
+    ngws_loop_t *l = LOOP(x);
     /* join the dirty set first: the caller may fill the bytes only after we
      * return, so no immediate-flush fallback here */
     if (!x->dpos && !nx_set_add(&l->dirty, x, &x->dpos)) return false;
@@ -151,53 +168,56 @@ static bool node_add(sockx_t *x, const void *p, size_t n) {
  * the budget tracks real memory. */
 static bool obuf_room(sockx_t *x, size_t n) {
     ngws_server_t *srv = SRV(x);
-    size_t pending = x->olen - x->ooff;
+    if (!nx_io_own(x)) return false;
+    size_t pending = x->io->olen - x->io->ooff;
     if (pending + n > srv->cfg.max_backpressure) { ng_atomic_fetch_add_explicit(&srv->closed_conn_limit, 1, NG_MO_RELAXED); return false; }
-    if (x->olen + n <= x->ocap) return true;
-    if (x->ooff) { memmove(x->obuf, x->obuf + x->ooff, pending); x->olen = (uint32_t) pending; x->ooff = 0; }
+    if (x->io->olen + n <= x->io->ocap) return true;
+    if (x->io->ooff) { memmove(x->io->obuf, x->io->obuf + x->io->ooff, pending); x->io->olen = (uint32_t) pending; x->io->ooff = 0; }
     size_t want;
-    if (!ng_size_add(x->olen, n, &want)) return false;
-    if (want <= x->ocap) return true;
-    size_t nc = ng_grow_cap(x->ocap, want, 4096);
-    size_t grow = nc - x->ocap;
+    if (!ng_size_add(x->io->olen, n, &want)) return false;
+    if (want <= x->io->ocap) return true;
+    size_t nc = ng_grow_cap(x->io->ocap, want, 4096);
+    size_t grow = nc - x->io->ocap;
     if (srv->cfg.max_total_backlog && pending + n > SEND_WATERMARK &&
         ng_atomic_load_explicit(&srv->backlog_total, NG_MO_RELAXED) + grow > srv->cfg.max_total_backlog) {
         ng_atomic_fetch_add_explicit(&srv->closed_total_limit, 1, NG_MO_RELAXED);
         return false;
     }
-    if (!x->ocap && !nx_set_add(&x->loop->blog, x, &x->bpos)) return false;   /* join the backlog set */
-    char *nb = (char *) realloc(x->obuf, nc);
-    if (!nb) { if (!x->ocap) NX_SET_DEL(&x->loop->blog, x, bpos); return false; }
+    if (!x->io->ocap && !nx_set_add(&LOOP(x)->blog, x, &x->bpos)) return false;   /* join the backlog set */
+    char *nb = (char *) realloc(x->io->obuf, nc);
+    if (!nb) { if (!x->io->ocap) NX_SET_DEL(&LOOP(x)->blog, x, bpos); return false; }
     ng_atomic_fetch_add_explicit(&srv->backlog_total, grow, NG_MO_RELAXED);
-    x->obuf = nb; x->ocap = (uint32_t) nc;
+    x->io->obuf = nb; x->io->ocap = (uint32_t) nc;
     return true;
 }
 
 /* Append to the private backlog buffer. */
 static bool backlog_append(sockx_t *x, const void *p, size_t n) {
     if (!obuf_room(x, n)) return false;
-    memcpy(x->obuf + x->olen, p, n); x->olen += (uint32_t) n;
+    memcpy(x->io->obuf + x->io->olen, p, n); x->io->olen += (uint32_t) n;
     return true;
 }
 
 void nx_out_release(sockx_t *x) {
-    if (x->ocap) {
-        ng_atomic_fetch_sub_explicit(&SRV(x)->backlog_total, x->ocap, NG_MO_RELAXED);
-        NX_SET_DEL(&x->loop->blog, x, bpos);
+    if (!nx_io_private(x)) return;
+    if (x->io->ocap) {
+        ng_atomic_fetch_sub_explicit(&SRV(x)->backlog_total, x->io->ocap, NG_MO_RELAXED);
+        NX_SET_DEL(&LOOP(x)->blog, x, bpos);
     }
-    free(x->obuf);
-    x->obuf = NULL; x->olen = x->ooff = x->ocap = 0;
+    free(x->io->obuf);
+    x->io->obuf = NULL; x->io->olen = x->io->ooff = x->io->ocap = 0;
+    nx_io_trim(x);
 }
 
 /* Reserve n writable bytes for this socket's output. NULL = limit/oom (socket terminated). */
 char *nx_out_reserve(sockx_t *x, size_t n) {
-    if (x->olen > x->ooff) {                       /* backlog: keep order */
+    if (x->io->olen > x->io->ooff) {                       /* backlog: keep order */
         if (!obuf_room(x, n)) goto fail;
-        char *p = x->obuf + x->olen; x->olen += (uint32_t) n;
+        char *p = x->io->obuf + x->io->olen; x->io->olen += (uint32_t) n;
         return p;
     }
     if (x->qbytes + n > SRV(x)->cfg.max_backpressure) { ng_atomic_fetch_add_explicit(&SRV(x)->closed_conn_limit, 1, NG_MO_RELAXED); goto fail; }
-    ngws_loop_t *l = x->loop;
+    ngws_loop_t *l = LOOP(x);
     arena_chunk_t *c = l->arena_cur;
     if (x->qtail && c && c->used + n <= c->cap) {
         ionode_t *t = &l->nodes[x->qtail - 1];
@@ -211,29 +231,29 @@ char *nx_out_reserve(sockx_t *x, size_t n) {
     if (!p || !node_add(x, p, n)) goto fail;
     return p;
 fail:
-    ngws_terminate((ngws_socket_t *) x->s);
+    ngws_terminate((ngws_socket_t *) S(x));
     return NULL;
 }
 
 /* Write pending output. Returns true if everything was flushed. */
 bool nx_flush(sockx_t *x) {
-    struct us_socket_t *s = x->s;
-    ngws_loop_t *l = x->loop;
-    while (x->ooff < x->olen) {                     /* backlog first */
-        size_t n = x->olen - x->ooff;
-        int w = us_socket_write(0, s, x->obuf + x->ooff, n > 0x40000000 ? 0x40000000 : (int) n, 0);
+    struct us_socket_t *s = S(x);
+    ngws_loop_t *l = LOOP(x);
+    while (x->io->ooff < x->io->olen) {                     /* backlog first */
+        size_t n = x->io->olen - x->io->ooff;
+        int w = us_socket_write(0, s, x->io->obuf + x->io->ooff, n > 0x40000000 ? 0x40000000 : (int) n, 0);
         if (w <= 0) break;
-        x->ooff += (uint32_t) w;
+        x->io->ooff += (uint32_t) w;
         if ((size_t) w < n) break;
     }
-    if (x->ooff < x->olen) {
+    if (x->io->ooff < x->io->olen) {
         /* still backlogged: move queued nodes behind it */
         for (uint32_t i = x->qhead; i; i = l->nodes[i - 1].next)
             if (!backlog_append(x, l->nodes[i - 1].p, l->nodes[i - 1].len)) { x->qhead = x->qtail = 0; x->qbytes = 0; ngws_terminate((ngws_socket_t *) s); return false; }
         x->qhead = x->qtail = 0; x->qbytes = 0;
         return false;
     }
-    if (x->obuf) {
+    if (x->io->obuf) {
         nx_out_release(x);
         if (x->state == ST_WS && SRV(x)->cfg.on_drain) SRV(x)->cfg.on_drain((ngws_socket_t *) s);
     }
@@ -263,10 +283,10 @@ bool nx_flush(sockx_t *x) {
             if (!ok) { ngws_terminate((ngws_socket_t *) s); return false; }
             if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) { ngws_terminate((ngws_socket_t *) s); return false; }
             /* let uSockets arm the writable poll */
-            if (x->olen > x->ooff) {
-                int w2 = us_socket_write(0, s, x->obuf + x->ooff, (int) (x->olen - x->ooff), 0);
-                if (w2 > 0) x->ooff += (uint32_t) w2;
-                if (x->ooff == x->olen) { nx_out_release(x); break; }
+            if (x->io->olen > x->io->ooff) {
+                int w2 = us_socket_write(0, s, x->io->obuf + x->io->ooff, (int) (x->io->olen - x->io->ooff), 0);
+                if (w2 > 0) x->io->ooff += (uint32_t) w2;
+                if (x->io->ooff == x->io->olen) { nx_out_release(x); break; }
             }
             return false;
         }
@@ -277,7 +297,7 @@ bool nx_flush(sockx_t *x) {
 }
 
 static int send_status(sockx_t *x) {
-    return (x->olen - x->ooff) + x->qbytes > SEND_WATERMARK ? NGWS_SEND_BACKPRESSURE : NGWS_SEND_OK;
+    return (x->io->olen - x->io->ooff) + x->qbytes > SEND_WATERMARK ? NGWS_SEND_BACKPRESSURE : NGWS_SEND_OK;
 }
 
 /* Large frame with nothing queued ahead of it: write it straight from the
@@ -286,7 +306,7 @@ static int send_status(sockx_t *x) {
  * the backlog. Saves one full copy per large message. Smaller frames keep
  * the arena path so a socket's frames coalesce into one writev. */
 static int send_direct(sockx_t *x, int op, const void *data, size_t len) {
-    struct us_socket_t *s = x->s;
+    struct us_socket_t *s = S(x);
     unsigned char hdr[10];
     size_t h = ws_frame_header(hdr, op, len), total = h + len;
     if (total > SRV(x)->cfg.max_backpressure) { ng_atomic_fetch_add_explicit(&SRV(x)->closed_conn_limit, 1, NG_MO_RELAXED); ngws_terminate((ngws_socket_t *) s); return NGWS_SEND_DROPPED; }
@@ -302,15 +322,15 @@ static int send_direct(sockx_t *x, int op, const void *data, size_t len) {
                        : backlog_append(x, (const char *) data + (done - h), len - (done - h));
     if (!ok) { ngws_terminate((ngws_socket_t *) s); return NGWS_SEND_DROPPED; }
     /* let uSockets arm the writable poll (on_writable drains the backlog) */
-    int w2 = us_socket_write(0, s, x->obuf + x->ooff, (int) (x->olen - x->ooff), 0);
-    if (w2 > 0) x->ooff += (uint32_t) w2;
-    if (x->ooff == x->olen) { nx_out_release(x); return NGWS_SEND_OK; }
+    int w2 = us_socket_write(0, s, x->io->obuf + x->io->ooff, (int) (x->io->olen - x->io->ooff), 0);
+    if (w2 > 0) x->io->ooff += (uint32_t) w2;
+    if (x->io->ooff == x->io->olen) { nx_out_release(x); return NGWS_SEND_OK; }
     return send_status(x);
 }
 
 int nx_queue_frame(sockx_t *x, int op, const void *data, size_t len) {
-    if (len >= DIRECT_MIN && !x->qhead && x->olen == x->ooff && !us_socket_is_closed(0, x->s) &&
-        !us_socket_is_shut_down(0, x->s))
+    if (len >= DIRECT_MIN && !x->qhead && x->io->olen == x->io->ooff && !us_socket_is_closed(0, S(x)) &&
+        !us_socket_is_shut_down(0, S(x)))
         return send_direct(x, op, data, len);
     char *p = nx_out_reserve(x, len + ngws_frame_overhead(len));
     if (!p) return NGWS_SEND_DROPPED;
@@ -340,12 +360,12 @@ int ngws_send_shared(ngws_socket_t *ws, const void *frame, size_t len) {
     struct us_socket_t *s = (struct us_socket_t *) ws;
     sockx_t *x = X(s);
     if (x->state != ST_WS) return NGWS_SEND_DROPPED;
-    if (x->olen > x->ooff) {
+    if (x->io->olen > x->io->ooff) {
         if (!backlog_append(x, frame, len)) { ngws_terminate(ws); return NGWS_SEND_DROPPED; }
         nx_dirty_add(x);
     } else {
         if (x->qbytes + len > SRV(x)->cfg.max_backpressure) { ng_atomic_fetch_add_explicit(&SRV(x)->closed_conn_limit, 1, NG_MO_RELAXED); ngws_terminate(ws); return NGWS_SEND_DROPPED; }
-        ionode_t *t = x->qtail ? &x->loop->nodes[x->qtail - 1] : NULL;
+        ionode_t *t = x->qtail ? &LOOP(x)->nodes[x->qtail - 1] : NULL;
         if (t && (const char *) t->p + t->len == (const char *) frame) { t->len += len; x->qbytes += (uint32_t) len; }  /* contiguous: one iovec */
         else if (!node_add(x, frame, len)) { ngws_terminate(ws); return NGWS_SEND_DROPPED; }
     }
@@ -365,9 +385,9 @@ void ngws_loop_defer(ngws_loop_t *l, void (*fn)(void *), void *arg) {
 void nx_close_after_flush(sockx_t *x) {
     x->state = ST_CLOSING;
     x->shutdown_after_flush = 1;
-    if (x->olen == x->ooff && !x->qbytes) { if (!us_socket_is_closed(0, x->s)) us_socket_shutdown(0, x->s); }
+    if (x->io->olen == x->io->ooff && !x->qbytes) { if (!us_socket_is_closed(0, S(x))) us_socket_shutdown(0, S(x)); }
     else nx_dirty_add(x);
-    us_socket_timeout(0, x->s, 8);      /* don't wait forever for the peer's FIN */
+    us_socket_timeout(0, S(x), 8);      /* don't wait forever for the peer's FIN */
 }
 
 /* Server-initiated WebSocket close: send the close frame, then wait (up to
@@ -377,19 +397,19 @@ void nx_close_after_flush(sockx_t *x) {
 static void close_wait_peer(sockx_t *x) {
     x->state = ST_CLOSING;
     x->drain = 1;
-    x->rlen = 0;
-    if (x->olen > x->ooff || x->qbytes) nx_dirty_add(x);
-    us_socket_timeout(0, x->s, 8);
+    if (nx_io_private(x)) x->io->rlen = 0;
+    if (x->io->olen > x->io->ooff || x->qbytes) nx_dirty_add(x);
+    us_socket_timeout(0, S(x), 8);
 }
 
 void nx_ws_fail(sockx_t *x, int code) {
     if (x->state == ST_WS) {
         unsigned char b[2] = { (unsigned char) (code >> 8), (unsigned char) code };
         nx_queue_frame(x, NGWS_OP_CLOSE, b, 2);
-        if (!us_socket_is_closed(0, x->s)) close_wait_peer(x);
+        if (!us_socket_is_closed(0, S(x))) close_wait_peer(x);
         return;
     }
-    if (!us_socket_is_closed(0, x->s)) nx_close_after_flush(x);
+    if (!us_socket_is_closed(0, S(x))) nx_close_after_flush(x);
 }
 
 void ngws_close(ngws_socket_t *ws, int code, const char *reason) {
