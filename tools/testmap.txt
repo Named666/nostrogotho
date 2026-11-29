@@ -30,6 +30,7 @@ src/storage*.h            ctest:test_storage nips durability
 src/qcache.*              qcache qcache_churn
 src/relay_core.*          nips core qcache sub_release consistency
 src/relay_conn.*          nips sub_release overload
+src/relay_body.*          nips qcache sub_release overload
 src/ngb_*                 nips overload durability consistency handoff
 src/backend_ngws.c        metrics overload nips handoff rebind
 src/projector.*           projections follow_list interest_share

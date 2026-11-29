@@ -56,24 +56,6 @@ void relay_conn_unref(relay_conn_t *conn) {
     }
 }
 
-relay_body_t *relay_body_new(const char *json, size_t len) {
-    size_t sz;   /* header + json + NUL */
-    if (!ng_size_add3(sizeof(relay_body_t), len, 1, &sz)) return NULL;
-    relay_body_t *b = (relay_body_t *) malloc(sz);
-    if (!b) return NULL;
-    ng_atomic_init(&b->refs, 1);
-    b->len = len;
-    memcpy(b->json, json, len); b->json[len] = '\0';
-    return b;
-}
-void relay_body_retain(relay_body_t *b, int n) { ng_atomic_fetch_add_explicit(&b->refs, n, NG_MO_RELAXED); }
-void relay_body_release_n(relay_body_t *b, int n) {
-    if (b && ng_atomic_fetch_sub_explicit(&b->refs, n, NG_MO_ACQ_REL) == n) free(b);
-}
-void relay_body_release(relay_body_t *b) {
-    if (b && ng_atomic_fetch_sub(&b->refs, 1) == 1) free(b);
-}
-
 static void (*body_commit)(void);
 void relay_conn_set_body_commit(void (*fn)(void)) { body_commit = fn; }
 void relay_conn_commit_bodies(void) { if (body_commit) body_commit(); }

@@ -36,7 +36,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include "nostrogotho.h"
-#include "relay_conn.h"
+#include "relay_body.h"
 
 typedef struct qc_entry {
     /* payload (immutable once ready) */

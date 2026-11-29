@@ -12,7 +12,7 @@ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 
 # Layer of each module: a module may depend on its own layer and lower ones.
 LAYERS = [  # low -> high
-    ("util", r"^(platform/.*|hex|event_tags|ng_status|nostrogotho|json_lite|json_util|crypto|schnorr_batch|ng_config|dedupe|ratelimit|ring|negentropy)$"),
+    ("util", r"^(platform/.*|hex|event_tags|relay_body|ng_status|nostrogotho|json_lite|json_util|crypto|schnorr_batch|ng_config|dedupe|ratelimit|ring|negentropy)$"),
     ("net", r"^(ngws/.*|ws_proto)$"),
     ("storage", r"^(storage.*|memidx|qcache)$"),
     ("core", r"^(relay_core|relay_conn.*|relay_wire|nips/nip_plugin|nips/nip01)$"),
