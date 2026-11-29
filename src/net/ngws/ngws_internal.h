@@ -25,6 +25,7 @@
 #include "libusockets.h"
 #include "internal/internal.h"     /* struct us_socket_t: socket <-> extension without calls */
 #include "platform/ng_atomic.h"
+#include "platform/ng_platform.h"
 
 #define MAX_HTTP_HEADER   8192
 #define ARENA_CHUNK       (256 * 1024)
@@ -111,6 +112,10 @@ struct ngws_server {
 static inline sockx_t *X(struct us_socket_t *s) { return (sockx_t *) (void *) (s + 1); }
 static inline struct us_socket_t *S(const sockx_t *x) { return (struct us_socket_t *) (void *) x - 1; }
 static inline ngws_loop_t *LOOP(const sockx_t *x) { return *(ngws_loop_t **) (void *) (S(x)->context + 1); }
+/* The casts above and USER_OFF are only right while these hold. */
+NG_STATIC_ASSERT(sizeof(struct us_socket_t) % __alignof__(sockx_t) == 0, sockx_follows_socket_aligned);
+NG_STATIC_ASSERT(sizeof(struct us_socket_context_t) % __alignof__(ngws_loop_t *) == 0, ctx_ext_aligned);
+NG_STATIC_ASSERT(USER_OFF >= sizeof(sockx_t) && USER_OFF % 8 == 0 && USER_OFF - sizeof(sockx_t) < 8, user_off_is_next_8);
 static inline ngws_server_t *SRV(sockx_t *x) { return LOOP(x)->srv; }
 static inline bool nx_io_private(const sockx_t *x) { return x->io != &nx_io_empty; }
 bool nx_io_own(sockx_t *x);                        /* false: out of memory */
