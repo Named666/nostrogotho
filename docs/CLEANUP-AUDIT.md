@@ -5,8 +5,8 @@ automate. Hard constraints kept: gnu99, no new dependencies, one SQLite
 writer, FULL sync with OK after COMMIT, the Windows nob_win.c path, NIP-77
 off by default, NIP-42 lazy (mode 1) on, Phase E deferred.
 
-Totals (ddc3ead..chord-cleanup): src/ +572 / -844 (net -272 lines);
-tests and tools +298 / -152; docs +248 / -10.
+Totals (ddc3ead..chord-cleanup): src/ +574 / -844 (net -270 lines);
+tests and tools +300 / -173; docs and config +386 / -17.
 
 ## 1. Requirements questioned
 
@@ -111,12 +111,16 @@ connections (clients reconnect; nothing acknowledged is lost).
 | Tier | Command | What | Time (this box, 8 CPUs) |
 |---|---|---|---|
 | fast | tools/test_fast.sh | build (0 warnings), strict check, 15 C tests, 43 functional tests in parallel | 1m48 (build 40 s, strict 2 s, C tests 4 s, suite 62 s); was ~10 min serial |
-| full | tools/test_full.sh | fast + clang strict + cppcheck + ASan/UBSan suite and C tests + TSan suite | see report |
+| full | tools/test_full.sh | fast + clang strict + cppcheck + ASan/UBSan suite and C tests + TSan suite | 10m21 (ASan suite 110 s, TSan suite 167 s at J=4); the old serial gate took ~35 min |
 
 C tests alone: 1m56 -> 5 s.
 
-Sanitizer tiers run the suite with J=4 (heavy relays); the full tier result
-is in section 8.
+Sanitizer tiers run the suite with J=4 (heavy relays). Running in
+parallel exposed two of this pass's own test bugs (a poll counting a live
+copy twice; a since=now+1 subscription missing an event in the same
+second); both fixed before the final gate. Final full tier on 045d82f:
+0 warnings (gcc, strict, clang), cppcheck 0, suite 43/43, C tests 15/15,
+ASan/UBSan suite + C tests 0 reports, TSan suite 0 reports.
 
 ## 7. Performance (same box, interleaved A/B; before = ddc3ead relay code, after = chord-cleanup)
 
