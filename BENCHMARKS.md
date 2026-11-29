@@ -201,9 +201,9 @@ autocheckpoint with fsync inside COMMIT, 1 MiB pages). What changed:
   worker that verified the event; fan-out is one job per worker per batch;
 - redundant `kindidx` and `pubkeyprefix` indexes replaced by one
   `(pubkey, kind)` index (also serves replaceable lookups);
-- batch cap 1024 → 4096 (NG_BATCH_MAX); a size/time linger exists
-  (NG_LINGER_US / NG_BATCH_MIN) but is off: COMMIT cost here scales with
-  dirtied pages (≈ events), not commits, so lingering only added latency.
+- batch cap 1024 → 4096 (NG_BATCH_MAX); a size/time linger was tried and
+  later deleted: COMMIT cost here scales with dirtied pages (≈ events), not
+  commits, so lingering only added latency.
 
 Remaining tail: the RESTART checkpoint holds the write lock through a DB
 fsync (~100-250 ms on this disk), once per ~1 GiB of WAL (~120k events).

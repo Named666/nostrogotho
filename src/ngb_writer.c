@@ -111,8 +111,7 @@ NG_STATIC_ASSERT(BSEEN_SLOTS >= 2 * WRITER_BATCH && (BSEEN_SLOTS & (BSEEN_SLOTS 
 
 /* ------------------------------------------------------------ writer --- */
 typedef struct {
-    int batch_max, batch_min, linger_min;
-    long long linger_us;
+    int batch_max;
     unsigned timer_ms;
     long long next_timer;
 } knobs_t;
@@ -121,13 +120,12 @@ static unsigned long long stat_batches, stat_events;
 static unsigned long long stat_us[3];   /* dispatch, commit, post (writer thread) */
 
 /* Wait for work (or the next plugin timer) and dequeue up to batch_max
- * events into batch. Adaptive linger: only when the previous batch shows
- * sustained load (>= linger_min events), wait up to linger_us for the batch
- * to reach batch_min, amortizing COMMIT over more events; idle/light
- * traffic never waits. Off by default (NG_LINGER_US): measured no gain,
- * since COMMIT cost here scales with pages dirtied, not with commits.
+ * events into batch: group commit takes whatever queued while the previous
+ * batch committed and never waits for more (a size/time linger was tried:
+ * COMMIT cost scales with pages dirtied, not commits, and waiting starved
+ * the publishers' in-flight window down to batches of 1-5 events).
  * Returns the count; *stop is set when stopping and the queue is empty. */
-static int writer_take(wjob_t **batch, const knobs_t *k, int prev_n, bool *stop) {
+static int writer_take(wjob_t **batch, const knobs_t *k, bool *stop) {
     pthread_mutex_lock(&writer_mu);
     while (!writer_head && !ng_atomic_load(&stopping)) {
         if (!k->timer_ms) { pthread_cond_wait(&writer_cv, &writer_mu); continue; }
@@ -139,20 +137,6 @@ static int writer_take(wjob_t **batch, const knobs_t *k, int prev_n, bool *stop)
     }
     int n = 0;
     while (writer_head && n < k->batch_max) { batch[n++] = writer_head; writer_head = writer_head->next; }
-    if (n > 0 && n < k->batch_min && prev_n >= k->linger_min && k->linger_us > 0 && !ng_atomic_load(&stopping)) {
-        long long deadline = now_us() + k->linger_us;
-        while (n < k->batch_min) {
-            if (!writer_head) {
-                long long left = deadline - now_us();
-                if (left <= 0) break;
-                struct timespec ts = deadline_in_us(left);
-                pthread_cond_timedwait(&writer_cv, &writer_mu, &ts);
-                if (!writer_head) continue;
-            }
-            while (writer_head && n < k->batch_max) { batch[n++] = writer_head; writer_head = writer_head->next; }
-            if (n >= k->batch_max) break;
-        }
-    }
     ng_atomic_fetch_sub(&writer_depth, n);
     if (!writer_head) writer_tail = NULL;
     *stop = ng_atomic_load(&stopping) && n == 0;
@@ -230,16 +214,11 @@ static void *writer_thread(void *arg) {
     knobs_t k;
     k.batch_max = env_int("NG_BATCH_MAX", 4096);
     if (k.batch_max > WRITER_BATCH) k.batch_max = WRITER_BATCH;
-    k.batch_min = env_int("NG_BATCH_MIN", 1024);
-    k.linger_min = env_int("NG_LINGER_MIN", 64);
-    k.linger_us = getenv("NG_LINGER_US") ? atoi(getenv("NG_LINGER_US")) : 0;
     k.timer_ms = relay_core_timer_interval();
     k.next_timer = k.timer_ms ? now_ms() : 0;
-    int prev_n = 0;
     for (;;) {
         bool stop;
-        int n = writer_take(batch, &k, prev_n, &stop);
-        prev_n = n;
+        int n = writer_take(batch, &k, &stop);
         if (stop) break;
         if (k.timer_ms && now_ms() >= k.next_timer) {
             relay_core_run_timers();
