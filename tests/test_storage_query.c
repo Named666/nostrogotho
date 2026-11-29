@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "storage_query.h"
+#include "nostrogotho.h"
+#include "sqlite3.h"
 
 static int failures;
 static void check(const char *name, int ok, const char *detail) {
@@ -183,7 +185,28 @@ static void test_caps(void) {
     sq_free(&q);
 }
 
+/* The searchable-kind check exists twice, in C (ng_search_kind: the live
+ * match and the bulk feed decision) and as SQL (NG_SEARCH_KIND_SQL: the feed,
+ * the delete trigger, the backfill). They must agree on every kind, or the
+ * FTS5 delete trigger touches rows the index never got. */
+static void test_search_kinds_agree(void) {
+    sqlite3 *db = NULL; sqlite3_stmt *st = NULL;
+    sqlite3_open(":memory:", &db);
+    sqlite3_prepare_v2(db, "SELECT " NG_SEARCH_KIND_SQL("?1"), -1, &st, NULL);
+    int bad = 0, yes = 0;
+    for (int k = -1; k <= 70000; k++) {
+        sqlite3_bind_int(st, 1, k);
+        int sq = sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0);
+        sqlite3_reset(st);
+        if (sq != (int) ng_search_kind(k)) bad++;
+        yes += sq;
+    }
+    sqlite3_finalize(st); sqlite3_close(db);
+    check("ng_search_kind == NG_SEARCH_KIND_SQL on kinds -1..70000", bad == 0 && yes > 5 && ng_search_kind(1) && !ng_search_kind(1059) && !ng_search_kind(4420), NULL);
+}
+
 int main(void) {
+    test_search_kinds_agree();
     test_simple_req();
     test_count_authors_ids();
     test_tags_and_search_fts();

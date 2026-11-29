@@ -403,7 +403,37 @@ def nip50():
     r.start(); w = WS(r.port)
     evs, _ = w.req("s9", {"search": "nostr apps"})
     check("re-enabled: index rebuilt", len(evs) == 3, len(evs))
+    # Kinds outside the text list (app data, encrypted blobs) are not searchable, stored or live.
+    w2 = WS(r.port); w2.req("live2", {"search": "nostr apps", "since": now - 100})     # stored matches, then EOSE
+    blob = k.ev("nostr apps settings blob", 30078, [["d", "cfg"]], ca=now - 4)
+    w.publish(blob)
+    evs, _ = w.req("s10", {"search": "nostr apps"})
+    check("non-text kind not in search results", len(evs) == 3 and blob["id"] not in [e["id"] for e in evs], len(evs))
+    note = k.ev("live nostr apps note", 1, [], ca=now - 3); w.publish(note)
+    got = []
+    while True:
+        m = w2.recv(timeout=1)
+        if not m: break
+        if m[0] == "EVENT" and m[1] == "live2": got.append(m[2]["id"])
+    check("live search: the text note arrives, the blob never did", got == [note["id"]], got)
     r.stop()
+    # An index built with another kind list (here: one holding the blob) is rebuilt at start.
+    db = sqlite3.connect(r.db)
+    db.execute("INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event WHERE kind = 30078")
+    db.execute("UPDATE meta SET v = '4, 13' WHERE k = 'search_kinds'"); db.commit(); db.close()
+    r.start(); w = WS(r.port)
+    check("index with another kind list: rebuilt at start", "kinds changed" in r.logtext())
+    w.publish(k.ev("", 5, [["e", blob["id"]]], ca=now - 2))           # deletes the blob: the trigger must not touch the index
+    evs, _ = w.req("s11", {"search": "nostr apps"})
+    check("after rebuild: same answers", len(evs) == 4, len(evs))
+    r.stop()
+    db = sqlite3.connect(r.db)
+    db.execute("INSERT INTO event_fts(event_fts) VALUES('integrity-check')")
+    kinds = db.execute("SELECT v FROM meta WHERE k = 'search_kinds'").fetchone()[0]
+    n_idx = db.execute("SELECT COUNT(*) FROM event_fts_docsize").fetchone()[0]
+    n_ev = db.execute(f"SELECT COUNT(*) FROM event WHERE content != '' AND kind IN ({kinds})").fetchone()[0]
+    check("after rebuild + delete: FTS5 integrity-check, docs == searchable rows", n_idx == n_ev, (n_idx, n_ev))
+    db.close()
 
 
 @section
@@ -680,7 +710,8 @@ def nip50b():
     db = sqlite3.connect(r.db)
     ic = db.execute("INSERT INTO event_fts(event_fts) VALUES('integrity-check')") and True
     n_idx = db.execute("SELECT COUNT(*) FROM event_fts_docsize").fetchone()[0]
-    n_ev = db.execute("SELECT COUNT(*) FROM event WHERE content != '' AND kind NOT IN (4,13,1059,1060,21059,22242,24133)").fetchone()[0]
+    kinds = db.execute("SELECT v FROM meta WHERE k = 'search_kinds'").fetchone()[0]
+    n_ev = db.execute(f"SELECT COUNT(*) FROM event WHERE content != '' AND kind IN ({kinds})").fetchone()[0]
     check("FTS5 integrity-check and indexed docs == searchable rows", ic and n_idx == n_ev, (n_idx, n_ev))
 
 

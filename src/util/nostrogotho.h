@@ -224,11 +224,20 @@ void hex64_release(const char *interned);
  * (storage_sqlite.c); live ones with ng_search_match.
  * ============================================================================ */
 
-/* Kinds whose content is indexed and searchable (not encrypted payloads:
- * 4, 13, 1059, 21059, 1060, 24133, nor AUTH 22242). */
+/* Kinds whose content is indexed and searchable: the ones whose content is
+ * human-written text (notes, profiles, threads, comments, articles, wiki,
+ * highlights, media and file descriptions, calendar, classifieds,
+ * communities, polls, statuses, zap goals). Everything else, from encrypted
+ * payloads (4, 1059, 4420, ...) to app JSON (30078) and reposts (6), is not:
+ * on a real-traffic sample those made 2/3 of the indexed bytes, and nobody
+ * finds them by words (docs/PERF-REFACTOR.md section 7). One list, used by
+ * the C check, the SQL fragment and the index signature in meta. */
+#define NG_SEARCH_KINDS 0, 1, 11, 20, 21, 22, 1063, 1068, 1111, 9041, 9802, 30023, 30315, 30402, 30403, 30818, 31922, 31923, 34550
+#define NG_STR_(...) #__VA_ARGS__
+#define NG_STR(...) NG_STR_(__VA_ARGS__)
 bool ng_search_kind(int kind);
 /* SQL fragment equivalent of ng_search_kind on column `kind`. */
-#define NG_SEARCH_KIND_SQL(col) col " NOT IN (4, 13, 1059, 1060, 21059, 22242, 24133)"
+#define NG_SEARCH_KIND_SQL(col) col " IN (" NG_STR(NG_SEARCH_KINDS) ")"
 
 /* true when search has at least one term (else the filter has no search
  * constraint). */

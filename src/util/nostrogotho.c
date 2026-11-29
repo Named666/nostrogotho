@@ -254,10 +254,9 @@ char *string_dup(const char *str) {
  * ============================================================================ */
 
 bool ng_search_kind(int kind) {
-    switch (kind) {
-    case 4: case 13: case 1059: case 1060: case 21059: case 22242: case 24133: return false;
-    default: return true;
-    }
+    static const int k[] = { NG_SEARCH_KINDS };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) if (k[i] == kind) return true;
+    return false;
 }
 
 static bool term_byte(unsigned char c) {

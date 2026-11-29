@@ -775,11 +775,20 @@ static bool storage_init_sqlite3(const char *dsn) {
     /* the search table and its first fill commit together: a start
      * interrupted mid-build leaves no half-filled index behind */
     if (!exec_or_close("BEGIN IMMEDIATE;")) return false;
-    if (!exec_or_close(db_search ? search_sql :
+    /* meta 'search_kinds' records the kind list the index was built with;
+     * an index built with another list (or before the key existed) is
+     * rebuilt, so the delete trigger never misses rows the index holds. */
+    char kinds_have[512];
+    if (!meta_get("search_kinds", kinds_have, sizeof kinds_have)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    bool fts_stale = db_search && had_fts && strcmp(kinds_have, NG_STR(NG_SEARCH_KINDS)) != 0;
+    if (fts_stale) fprintf(stderr, "storage: the NIP-50 index kinds changed; rebuilding it...\n");
+    if (!exec_or_close(db_search && !fts_stale ? search_sql :
                        "DROP TRIGGER IF EXISTS event_fts_insert; DROP TRIGGER IF EXISTS event_fts_delete;"
                        "DROP TABLE IF EXISTS event_fts;")) return false;
-    if (db_search && had_events && !had_fts) {
-        fprintf(stderr, "storage: building the NIP-50 search index for the stored events...\n");
+    if (fts_stale && !exec_or_close(search_sql)) return false;
+    if (db_search && !exec_or_close("INSERT OR REPLACE INTO meta (k, v) VALUES ('search_kinds', '" NG_STR(NG_SEARCH_KINDS) "');")) return false;
+    if (db_search && had_events && (!had_fts || fts_stale)) {
+        if (!fts_stale) fprintf(stderr, "storage: building the NIP-50 search index for the stored events...\n");
         if (!exec_or_close("INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event"
                            " WHERE content != '' AND " NG_SEARCH_KIND_SQL("kind"))) return false;
         const char *abort_at = getenv("NG_TEST_MIGRATE_ABORT");     /* tests: die before the COMMIT */

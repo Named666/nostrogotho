@@ -14,7 +14,6 @@ from ngtest import Key, WS, Relay, check, summary
 
 random.seed(12)
 WORDS = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
-HIDDEN = (4, 13, 1059, 1060, 21059, 22242, 24133)
 
 def q(db, sql, *a):
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)
@@ -32,13 +31,14 @@ def settle(db, secs=20):
 
 def fts_bad(db):
     rows = q(db, "SELECT seq, kind, content FROM event")
+    text = {int(k) for k in q(db, "SELECT v FROM meta WHERE k = 'search_kinds'")[0][0].split(",")}   # the relay's own list
     bad = []
     for w in WORDS + ["ephemeralword", "vanishword", "oldarticle", "newarticle", "secretword"]:
-        want = {s for s, k, c in rows if k not in HIDDEN and c and w in re.findall(r"\w+", c.lower())}
+        want = {s for s, k, c in rows if k in text and c and w in re.findall(r"\w+", c.lower())}
         got = {r[0] for r in q(db, "SELECT rowid FROM event_fts WHERE event_fts MATCH ?", w)}
         if got != want: bad.append((w, len(got - want), len(want - got)))
     n_idx = q(db, "SELECT count(*) FROM event_fts_docsize")[0][0]
-    n_want = sum(1 for s, k, c in rows if k not in HIDDEN and c)
+    n_want = sum(1 for s, k, c in rows if k in text and c)
     if n_idx != n_want: bad.append(("docs", n_idx, n_want))
     return bad
 
