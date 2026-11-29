@@ -166,20 +166,81 @@ with libjemalloc.so.2 → 0 trims, glibc → ~0.05 ms per trim). Gate P on
 6777bf3: every stage clean (gcc + clang strict 0 warnings, cppcheck, suite,
 ASan/UBSan suite + C tests with 0 reports, TSan suite with 0 reports).
 
+## 5b. Second pass (t51u, 80ee676 / 2c3e1e9 / 6b5105a)
+
+### Memory: 295 → 200 B/conn
+Per idle connection now: uSockets socket 32 B + `sockx_t` 48 B + 8 B user
+pointer (one 96 B chunk) and `ng_conn_t` 88 B (96 B chunk).
+
+* Plugin slots (NIP-42 / NIP-77 state) allocated on first use; the
+  `failed` flag moved into `relay_conn` padding (`ng_conn_t` 104 → 88).
+* Vendored uSockets: dropped `alignas(LIBUS_EXT_ALIGNMENT)` on the poll
+  state and the socket's poll member (`us_socket_t` 48 → 32). The ext is
+  still 16-aligned (a 32 B header on a 16-aligned chunk).
+* `sockx_t` 112 → 48: the socket and loop pointers are derived (`S(x)` =
+  socket just before the ext; the loop sits in the context ext); the
+  read/message/output/skip buffers and their sizes moved into a lazily
+  owned `nx_io_t` (idle sockets point at a shared empty one and give
+  theirs back once drained).
+
+### Publish writer
+Measured per event with `NG_WRITER_STATS=1` (bench/chordC/wstat.sh,
+interleaved, lower noise than ev/s): dispatch 9.0 → 8.2 µs after a
+table-driven hex decode and decoding id/pubkey once per insert (they were
+decoded twice: tombstone check + insert). Commit stays 11–13 µs.
+
+Where the commit goes (WAL frames per 500-event batch, measured with a
+WAL-hook trace and reproduced by a schema simulation, ~350k events):
+~1550 frames ≈ 3 pages per event. The random-key id index alone is ~700
+(every insert lands on a different leaf, plus splits), pubkey/kind/time
+~340 with 64 authors (random once authors are many), the time and
+kind/time indexes ~10 each (append-only), the event rows ~45, FTS ~33.
+So the WAL copy is B-tree physics of two random-key indexes, not overhead.
+
+Tried and rejected (no gain measured, reverted): page size 1024 (more
+splits, dispatch +0.8 µs), FTS5 `pgsz` below the page size (FTS frames
+are ~2 % either way), a lower WAL restart threshold (WAL wraps at ~1.5 GB
+under a 25 s burst; throughput unchanged). Sorting a batch by id would not
+change the set of dirty leaves, only reorder seq — not done.
+
+### Results (same box, interleaved, 5 reps pub/hold, new = fbdd6f2, h1 = 6b5105a)
+
+| | pub ev/s median (range) | p50 | connect-phase B/conn | idle B/conn |
+|---|---|---|---|---|
+| new (t50u) | 43.4k (38.1–46.1k) | 20–23 ms | 315–335 | 293–299 |
+| h1 (t51u) | **45.0k** (39.1–48.1k) | 20–22 ms | **223–229** | **199–200** |
+| strfry | 24.9k (23.6–25.8k) | 38–44 ms | 295–298 | 295–298 |
+
+Sustained 25 s publish (923k events) runs at ~34k ev/s as the id index
+outgrows the page cache's hot set; the WAL is reset by the RESTART
+checkpoint and stays at ~1.5 GB.
+
+Fan-out, churn, storage (bench/xrelay/xfan.sh, 3 reps; trickle 13 reps
+for the two ng builds):
+
+| | fan1k deliveries/s | fan1k p50 | trickle p50 / p99 | churn conn/s | store B/ev |
+|---|---|---|---|---|---|
+| new | 1.992M | 2.75–2.95 ms | 3.2–3.9 / 5.2–7.5 ms | 157–172k | 340–341 |
+| h1 | 1.992M | **2.72 ms** | 3.2–4.1 / 5.1–6.6 ms, 3 of 10 runs 16–74 ms | 164–168k | 340 |
+| strfry | 0.24M (overloaded, p50 3.6 s) or aborted | — | 105 / 109–113 ms | 39–42k | 1154–1170 |
+
+The trickle p99 is the slowest of 9 events × 1 000 deliveries, so one slow
+fsync sets it; the h1 outliers did not repeat in a second batch of 4 and
+p50 is unchanged, but it is worth watching.
+
 ## 6. What is left
 
-* Memory: the remaining ~300 B/conn is the uSockets socket (48 B) +
-  `sockx_t` 112 B + 8 B user pointer (chunk 176) and `ng_conn_t` 104 B
-  (chunk 112). Next cuts, in order: move the 2 plugin slots into one lazily
-  allocated extension (−16 B → `ng_conn_t` chunk 96), merge `rbuf`/`msg`
-  (never both live outside fragmented messages) and fold `skip` into it
-  (`sockx_t` → ≤ 96 B, socket chunk 160). That would be ≈ 256 B/conn,
-  below strfry.
-* Publish: already ~1.85× strfry. The writer's commit (13–17 µs/event)
-  is dominated by dirtying random pages of the id index and the
-  pubkey/kind/time index plus copying WAL frames. Candidates
-  (unmeasured, each needs a quiet-box A/B): a larger page size for the
-  index-heavy tables, sorting each batch by index key before insert so
-  neighbouring keys share pages, and dropping indexes that a query-plan
-  audit shows unused. Not done in this pass: no clear win was measurable
-  above the ±4 % noise, and the target was already exceeded.
+* Memory (optional, ~160 B/conn): `ng_conn_t` ≤ 72 (inline the IPv4
+  address, IPv6 in an extension; task 16 → 8) and `sockx_t` 32 (flags as
+  bits, buffer positions into `nx_io_t`). Kernel socket buffers are not in
+  these numbers (they are the same for every relay).
+* Publish, needs a decision: index the id by an 8-byte integer prefix
+  (`idp`, non-unique, uniqueness checked against the row) instead of the
+  32-byte blob. Simulated at 1M events: id-index WAL frames −19 % per batch
+  and −28 B/event on disk (≈340 → ≈312 B/ev); costs a schema migration and
+  an extra row read on id lookups/dedupe. The other random index
+  (pubkey/kind/time) is required for author queries and replaceable events.
+* Publish, small: skip the per-event tombstone lookup while
+  `deleted_event` is empty (like the NIP-62 check); a cached flag, helps
+  only relays without deletions.
+* REQ throughput was not worked on in this pass.
