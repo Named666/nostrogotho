@@ -144,7 +144,8 @@ int main(void) {
     check("inline/small key reclaim", cands('p', c1, NULL, 0, 0, 0, 0, 10, out) == 2);   /* + overflow */
 
     /* snapshot round-trip */
-    char path[] = "/tmp/test_memidx_snap";
+    char path[64];
+    snprintf(path, sizeof path, "/tmp/test_memidx_snap.%d", (int) getpid());   /* parallel runs */
     unlink(path);
     check("snapshot write", memidx_snapshot_write(path, 42) == NG_OK);
     memidx_stats(&s0);
