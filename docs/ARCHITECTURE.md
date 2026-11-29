@@ -1,0 +1,191 @@
+# Architecture (as built)
+
+This is the map of the code as it is today. The older docs/ARCHITECTURE-1.md is the
+design proposal it grew from. `tools/depgraph.py` regenerates the dependency graph
+below (`--mermaid`) and lists every edge that goes against the layer order (`--check`).
+Run it after moving code so this page does not drift.
+
+## 1. Request path in one paragraph
+
+**Accepting a socket.** An ngws I/O loop thread (`ngws/*`, on vendored uSockets)
+accepts the socket, does the HTTP upgrade and parses WebSocket frames. It hands each
+whole text message to `backend_ngws`, which:
+- checks admission (`ratelimit`, overload);
+- picks the shard worker that owns the connection (`ngb_workers`, one thread per shard).
+
+**Handling a message.** The worker runs `relay_core_on_message`. It parses the message
+(`json_lite` / `json_util`), validates it (`crypto`: id + Schnorr, pre-verified in
+batches by `ngb_workers`) and asks the plugins (`nips/*` through `nip_plugin`).
+- **REQ and COUNT** are answered on the worker from SQLite read connections
+  (`storage_read` / `storage_query`, helped by `memidx` and `qcache`).
+- **EVENT** is queued to the single writer thread (`ngb_writer`). It commits batches
+  in one transaction (`storage_write` → `storage_sqlite`). Once the commit is
+  durable (FULL sync), the writer sends the OK.
+
+**After the commit.** The writer hands the stored events back to the workers as a
+broadcast set (J_BSET). They match the events against live subscriptions
+(`relay_core_broadcast_shard`). The `ngb_outbox` collects the per-connection
+output and posts it to the I/O loop that owns the socket.
+
+**Background threads:**
+
+| Thread | Job |
+|---|---|
+| `projector` | follow graph and interest tables |
+| `acquire` | pulls from upstream relays |
+| `segment` | bulk import |
+| memidx snapshot | writes the memidx snapshot |
+| WAL checkpoint | checkpoints the WAL |
+| config watcher in `main` | hot config reload |
+
+## 2. Modules
+
+Layers, from low to high:
+
+```
+util → net → storage → core → nips → backend → services → main
+```
+
+A module may depend on its own layer and on the layers below it. The layers are
+declared in `tools/depgraph.py`.
+
+| Module | Single responsibility | Owns (memory / threads / state) | In → Out |
+|---|---|---|---|
+| **util** | | | |
+| platform/ng_alloc, ng_atomic, ng_platform | portability: checked allocation, C11/GCC atomics, thread-local, static asserts | – | – |
+| hex.h | strict lowercase hex digit / decode / encode | – | text ↔ bytes |
+| ng_status.h | the one error enum (`ng_status_t`) | – | – |
+| json_lite | zero-copy JSON tokenizer (`jstr_t`, `jl_next`), string unescape | – | bytes → token views |
+| json_util | NIP-01 message parsing (event, filters, arrays) and the JSON builder | parsed `event_t` / `filter_t` (caller frees) | text → structs, structs → text |
+| nostrogotho | the data model: `event_t`, `filter_t`, `tag_t` alloc/free, interned hex64 authors, NIP-50 search term helpers | hex64 intern table (global, mutex) | – |
+| crypto | SHA-256, NIP-01 id serialization, Schnorr verify (single + batch-proven triple cache), relay key, PoW bits, case-insensitive `hex_to_bytes` | per-thread pre-verified set, secp context, relay secret key | event → valid/invalid |
+| schnorr_batch | multi-scalar batch verification over vendored secp256k1 | scratch space (caller-owned) | triples → all valid? |
+| ng_config | config parse, validation, published immutable snapshot, limits | atomic snapshot pointer (never freed) | file → `ng_cfg()` / `ng_lim()` |
+| dedupe | in-flight event-id claim set (one EVENT id processed at a time) | global hash set + mutex | id → claimed? |
+| ratelimit | per-IP / per-pubkey token buckets, published state | `rl_state_t` (published), bucket tables | key → allow? |
+| ring | binary event segment format (records, CRC) | – | events ↔ segment bytes |
+| negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
+| **net** | | | |
+| ws_proto | RFC 6455 pure functions: accept key, frame header, unmask, UTF-8 check | – | bytes → frames |
+| ngws/* | WebSocket server on uSockets: handshake, framing, backpressure, idle shedding, malloc tuning | I/O loop threads; per-socket `sockx_t` + lazily owned `nx_io_t` buffers | socket bytes ↔ messages |
+| **storage** | | | |
+| storage.h, storage_sqlite | storage context, schema, pragmas, prepared statements, change generations, WAL hook / checkpoint policy | the SQLite connections (writer + per-thread readers), gen counters | – |
+| storage_write | the one insert/delete path: event + tag rows, replaceable admission, deletions, tombstones, expiry purge | writer-thread scratch | `event_t` → rows |
+| storage_read / storage_query | filter → SQL compiler (`sq_build`) and the streaming reader; projection fast paths | per-thread statements | `filter_t` → events / count / HLL |
+| storage_project / storage_rank / storage_acquire | schemas + statements for the projection, rank and acquisition tables | – | – |
+| storage_vfs | SQLite VFS shim (fsync accounting) | – | – |
+| memidx | derived in-memory tag index (lossy, rechecked), snapshot | sharded hash + postings; snapshot thread | tag key → candidate seqs |
+| qcache | anonymous-viewer response cache, single flight | LRU of shared bodies | key + gen → bodies / count |
+| **core** | | | |
+| relay_conn | connection object (refcount, plugin slots) and the shared refcounted body (`relay_body_t`) | `relay_conn_t`, bodies | – |
+| relay_wire | pre-parse wire peeks: overload reply, (id, pk, sig) of an EVENT | – | bytes → fields |
+| relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
+| nips/nip_plugin, nip01, nip_event | the plugin interface + registry, the core NIP-01 rules, tag helpers | plugin table (constructors) | – |
+| **nips** (plugins) | | | |
+| nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 | one NIP each, through the plugin hooks | own per-connection slots | hooks |
+| **backend** | | | |
+| backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |
+| ngb_conn | the backend connection struct (relay_conn + socket + pending) | – | – |
+| ngb_workers | shard worker threads, job queues, batch signature pre-verify | N worker threads | jobs → relay_core |
+| ngb_writer | the single SQLite writer: batches, FULL-sync commit, OK after commit, broadcast sets, checkpoint thread | writer + checkpoint threads | events → OK + broadcast |
+| ngb_outbox | per-loop outbound queues worker → I/O loop | per-loop queues | replies → sockets |
+| **services** | | | |
+| projector | follow/interest projections from the outbox table | projector thread, its connection | outbox rows → projection rows |
+| acquire, acquire_tls | pull events from upstream relays (WS client, BearSSL TLS) | acquire thread, upstream sockets | upstream → writer |
+| segment | export / verify / import of ring segments and JSONL | import thread | files ↔ events |
+| **main** | CLI, startup, signals, config watcher | watcher thread | argv → process |
+
+
+## 3. Dependency graph
+
+### 3.1 Layer level
+
+Generated by `tools/depgraph.py --layers`. Each edge is labelled with its number of
+module-to-module includes.
+
+```mermaid
+flowchart BT
+  backend -->|9| core
+  backend -->|3| net
+  backend -->|3| services
+  backend -->|1| storage
+  backend -->|6| util
+  core -->|4| storage
+  core -->|19| util
+  main -->|1| backend
+  main -->|1| core
+  main -->|3| services
+  main -->|2| storage
+  main -->|3| util
+  net -->|1| util
+  nips -->|26| core
+  nips -->|3| storage
+  nips -->|28| util
+  services -->|6| backend
+  services -->|3| core
+  services -->|1| net
+  services -->|2| storage
+  services -->|13| util
+  storage -->|2| core
+  storage -->|1| nips
+  storage -->|21| util
+  util -->|1| core
+```
+
+### 3.2 Module level
+
+`tools/depgraph.py --mermaid` prints the module-level graph (about 300 lines; it is
+not copied here so it cannot go stale).
+
+## 4. Where responsibilities blur, overlap or cycle
+
+`tools/depgraph.py --check` lists the edges that go against the layer order. Each
+one is listed below with what was done about it, followed by the overlaps that the
+include graph does not show.
+
+| # | Spot | Why it blurs | Resolution |
+|---|---|---|---|
+| B1 | `storage_write` → `nips/nip40` | Storage calls a plugin to decide expiry, so the storage layer depends on a NIP. | Move the expiration-tag parse into a util primitive (`event_expiration`) that both use. |
+| B2 | `storage_write`, `nips/*` → `nip_event` | `nip_event` is tag iteration (a util primitive) but sits in `nips/` and drags `relay_conn` in. | Becomes util `tags` (no `relay_conn`). |
+| B3 | `json_util` → `relay_conn` | Stale include: nothing in `json_util` uses `relay_conn`. | Deleted. |
+| B4 | `qcache` → `relay_conn` | Only for `relay_body_t`, a shared refcounted byte buffer that is not connection state. | `relay_body_t` moves to util `body.h`/`body.c`. |
+| B5 | `backend_ngws` → `acquire` / `projector` / `segment` | Backend starts and stops the service threads, because their order relative to the workers and writer matters. | Kept, documented: it is the one place that owns thread start/stop order. A hook table would hide the order rather than simplify it. |
+| B6 | `crypto` holds NIP-01 serialization with its own `json_escape_string`, PoW bit counting and a second, case-insensitive hex decoder | Two JSON escapers and two hex decoders that must agree. | Escaper: test that the two agree on all control characters, quote, backslash, U+2028 and invalid UTF-8. Hex: one decoder, `hex.h`, plus an explicit case-insensitive variant for config (`ratelimit`). |
+| B7 | `nostrogotho` mixes the data model with NIP-50 search term helpers | Search belongs with the query compiler. | Low value to move (one caller set). Kept, noted. |
+| B8 | `nip17`, `nip29` → `nip42` | A plugin depends on another plugin for "who is authenticated". | The authenticated pubkey is connection state. Expose it through `relay_conn` (core) so plugins do not depend on each other. |
+| B9 | `nip29`, `nip43`, `nip77` → `relay_core` | Plugins call into core for sending and lookup. | Allowed by the layering (nips above core). Kept. |
+| B10 | Error/OK reply building | `["OK",id,false,"prefix: msg"]` and `["CLOSED",...]` strings are built in `relay_core`, `nip01` and several plugins with `snprintf` / builder variations. | One reply builder, only if the count justifies it (see the commit log). |
+
+There are no include cycles between modules other than header/implementation pairs
+(`relay_conn` ↔ `relay_conn_internal`, `storage` ↔ `storage_internal`), which
+`depgraph.py` folds into one module.
+
+## 5. Shortcuts and clever tricks
+
+For each trick, this table gives the input that could make it give a wrong result
+and the test that covers that input. ✗ means a test was added in this pass (see
+§6); "bug" means the test proved the trick wrong.
+
+| Trick | Where | Could be wrong when | Covered by |
+|---|---|---|---|
+| **memidx**: lossy tag index, every candidate re-read with the full filter | memidx.c | key collision (same 8-byte hash); deleted or rolled-back postings; stale snapshot; event with more tags than the cap (false negative) | test_storage_tags (collision a/b, overflow ×11), test_memidx (tombstones, reclaim, overflow), test_memidx_crash |
+| **qcache**: per-kind change generation, max over 256 buckets | storage_sqlite.c, qcache.c | a delete that bypasses the writer connection's trigger; a filter without kinds (uses `gen_all`); a time-dependent reply (expiration) | test_qcache (insert, delete, replace, expiration, COUNT), test_qcache_churn; ✗ NIP-62 vanish and filter-without-kinds |
+| **qcache** anonymous-only | relay_core.c | a plugin whose `can_deliver` depends on the viewer even when anonymous (gift wraps, NIP-29 groups) | test_qcache (gift wrap), `cache_unsafe` / `personalized` hooks |
+| **Projection fast path** for follower COUNT | storage_read.c | projector lagging behind a kind-3 commit; list over the follow_edge cap; uppercase / short p value | test_followers_count, test_projections |
+| **Batch Schnorr pre-verify**: (id, pk, sig) peeked from raw bytes before the parse, triples cached | ngb_workers.c, relay_wire.c, crypto.c | duplicate `"sig"` / `"id"` keys (the peek takes the first, the parser may take another); uppercase hex in the peek; one bad signature in a batch | test_schnorr_batch (bad among good, different message, cache clear); ✗ duplicate-key EVENT end to end |
+| **hex LUT** (case-insensitive) vs strict `hex.h` | crypto.c, hex.h | uppercase id in a filter matching a lowercase stored id | json_util rejects non-lowercase ids/authors at parse (test_json_util); ✗ `["REQ",.., {"ids":["ABC…"]}]` refused |
+| **Lazy io** (`nx_io_empty` shared until the first byte) | ngws_send.c | writing into the shared empty buffer; trim while a send is queued | ws_split_fuzz, rfc6455_conformance, test_overload |
+| **sockx layout**: extension placed after `us_socket_t`; loop pointer in the context extension | ngws_internal.h | uSockets changes its ext layout or alignment (`USER_OFF`) | vendored uSockets pinned; ✗ static assert on `USER_OFF` alignment |
+| **Id fast paths**: `dedupe_claim` on the raw id before storage, `has_id_prefix` | relay_core.c, dedupe.c | two connections sending the same id concurrently; a prefix that is not hex | test_nips (duplicate), test_consistency |
+| **WAL checkpoint thresholds**: PASSIVE at ≥ `NG_CKPT_MIN_FRAMES` (4096) or idle `NG_CKPT_IDLE_MS` (30 s), RESTART past 262144 frames, truncate when idle | storage_sqlite.c, ngb_writer.c | long-running reader pinning the WAL (it never restarts); a burst after idle | test_wal_truncate, test_durability |
+| **malloc_trim detection** (only when glibc malloc is live) | ngws.c `glibc_malloc_active` | sanitizer or LD_PRELOAD allocator | ASan/TSan tiers run with it detected off |
+| **mallopt** mmap threshold = max_payload + 1 MiB | ngws.c | max_payload near 1 GiB (clamped) | – (tuning only, no result effect) |
+| **NIP-40 expiry parse** with `strtoll` | nips/nip40.c | `["expiration","abc"]` / `""`: parses as 0, so the event is "expired" at publish | ✗ **bug**: garbage values must be ignored |
+| **NIP-40 purge**: collect at most 10000 candidates per sweep, `LIKE '%"expiration"%'` | storage_write.c | 10000 or more not-yet-expired events carrying the tag come first, so the same 10000 are re-read every sweep and expired rows behind them are never deleted (COUNT keeps counting them) | ✗ **bug**: resume by seq |
+| **Writer batch policy** (`NG_BATCH_MAX` 4096, one transaction per wakeup) | ngb_writer.c | OK before commit (must never happen); batch with a duplicate | test_durability, test_nips; bench WAL frames/event |
+| **Interned hex64 authors** | nostrogotho.c | release / intern race across threads | TSan tier |
+
+## 6. Change log of this map
+
+The refactor commits that close the B- and ✗-items are listed in
+docs/PERF-REFACTOR.md §7.
