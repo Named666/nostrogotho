@@ -18,48 +18,11 @@
  * 20000-29999), which are never stored in the first place.
  * ============================================================================ */
 
-/* An expiration value is a plain decimal unix time: digits only, at most 18
- * of them (no sign, space, exponent or suffix). Anything else is not an
- * expiration (the tag is ignored): strtoll would read "abc", "" and "-5" as
- * <= 0, i.e. already expired, and drop the event. */
-static bool parse_expiration(const char *s, size_t n, time_t *out) {
-    if (n == 0 || n > 18) return false;
-    long long v = 0;
-    for (size_t i = 0; i < n; i++) {
-        if (s[i] < '0' || s[i] > '9') return false;
-        v = v * 10 + (s[i] - '0');
-    }
-    *out = (time_t) v;
-    return true;
-}
-
-/* nip40_event_is_expired - Check whether an event's expiration tag has passed.
- *
- * Scans the event's raw tags JSON for an "expiration" tag and compares the
- * parsed unix timestamp against the current time. NULL-safe.
- */
+/* nip40_event_is_expired - the event's earliest valid expiration
+ * (event_expiration) has passed. NULL-safe. */
 bool nip40_event_is_expired(const event_t *event) {
-    if (!event || !event->tags_json) return false;
-
-    jstr_t key, tag, value, tags = jl_str(event->tags_json);
-    size_t offset = 0;
-    time_t now = 0;
-
-    /* Runs per delivery candidate and per stored row: no allocation unless
-     * the value is unusually long. An expired tag governs even if another
-     * expiration tag is not expired; a non-string or malformed value is
-     * ignored. */
-    while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
-        if (!tag_named(tag, "expiration", &value) || !value.buf || value.buf[0] != '"') continue;
-        char small[40];
-        size_t len = 0;
-        time_t expiration;
-        if (value.len > sizeof(small) || !jl_unescape(value, small, &len) ||
-            !parse_expiration(small, len, &expiration)) continue;     /* > 38 chars: not a valid time */
-        if (!now) now = time(NULL);
-        if (expiration <= now) return true;
-    }
-    return false;
+    time_t at;
+    return event_expiration(event, &at) && at <= time(NULL);
 }
 
 /* nip40_garbage_collect - Background sweep of NIP-40 expired events.

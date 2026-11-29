@@ -4,6 +4,7 @@
  * no allocation unless stated): the tag-iteration primitive shared by core,
  * storage and the NIP plugins. */
 #include <stdbool.h>
+#include <time.h>
 #include "json_lite.h"
 #include "nostrogotho.h"
 
@@ -18,5 +19,12 @@ char *tag_element(jstr_t tag, size_t index);
 bool tag_named(jstr_t tag, const char *name, jstr_t *value);
 /* Second element of the first tag named name (malloc'd), NULL if none. */
 char *event_tag_value(const event_t *event, const char *name);
+
+/* NIP-40: the earliest valid ["expiration", "<unix time>"] value in *at
+ * (false: none). Valid = a string of 1..18 decimal digits, nothing else
+ * ("abc", "", "-5", " 5", "1e3" are not an expiration and are ignored).
+ * The stored index (storage: event_expiry, NGDB_EXPIRY_FILL_SQL) uses the
+ * same rule; tests/test_nip40.c checks they agree. */
+bool event_expiration(const event_t *event, time_t *at);
 
 #endif

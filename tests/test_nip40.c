@@ -1,7 +1,9 @@
-/* NIP-40 expiration: the parse (nips/nip40.c) and the storage sweep
- * (storage_write.c ngdb_purge_expired), on the inputs where a shortcut could
- * give the wrong answer: malformed values, several expiration tags, and more
- * not-yet-expired candidates than one sweep collects. */
+/* NIP-40 expiration: the parse (event_tags.c event_expiration), the stored
+ * expiry index and the sweep (storage_write.c ngdb_purge_expired), on the
+ * inputs where a shortcut could give the wrong answer: malformed values,
+ * several expiration tags, the two parsers of the index (C on insert, SQL
+ * for an old database) disagreeing, and more not-yet-expired candidates
+ * than one sweep page. */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,6 +95,32 @@ static void purge_cases(void) {
     if (g) event_free(g);
     deleted = 99;
     check("second purge: nothing left", s.purge_expired((time_t) now, &deleted) && deleted == 0);
+
+    /* The insert path (C) and the backfill of an old database (SQL) must
+     * index exactly the same (seq, at) for every tag shape. */
+    static const char *const shapes[] = {
+        "[[\"expiration\",\"abc\"]]", "[[\"expiration\",\"\"]]", "[[\"expiration\",\"-5\"]]",
+        "[[\"expiration\",\" 7\"]]", "[[\"expiration\",\"1e3\"]]", "[[\"expiration\",7]]",
+        "[[\"expiration\"]]", "[[\"expiration\",\"9999999999999999999\"]]", "[[\"expiration\",\"999999999999999999\"]]",
+        "[[\"expiration\",\"0\"]]", "[[\"expiration\",\"\\u0035\"]]", "[[\"expiration\",\"50\"],[\"expiration\",\"40\"]]",
+        "[[\"expiration\",\"x\"],[\"expiration\",\"60\"]]", "[[\"e\",\"expiration\"],[\"t\",\"\\\"expiration\\\"\"]]",
+        "[[\"Expiration\",\"5\"]]", "[[\"expiration\",\"007\"]]", "[[[\"expiration\"],\"5\"]]",
+    };
+    int nshape = (int) (sizeof shapes / sizeof shapes[0]);
+    sqlite3_exec(ngdb_conn, "DELETE FROM event", NULL, NULL, NULL);
+    for (int i = 0; i < nshape; i++) { event_t e = mk(50000 + i, 3000000000LL, shapes[i]); s.insert_event(&e); }
+    sqlite3_exec(ngdb_conn, "CREATE TEMP TABLE c_rows AS SELECT seq, at FROM event_expiry; DELETE FROM event_expiry;", NULL, NULL, NULL);
+    check("SQL backfill runs", sqlite3_exec(ngdb_conn, NGDB_EXPIRY_FILL_SQL, NULL, NULL, NULL) == SQLITE_OK);
+    sqlite3_stmt *st;
+    int diff = -1, nrows = -1;
+    if (sqlite3_prepare_v2(ngdb_conn, "SELECT (SELECT count(*) FROM (SELECT * FROM c_rows EXCEPT SELECT seq, at FROM event_expiry))"
+                           " + (SELECT count(*) FROM (SELECT seq, at FROM event_expiry EXCEPT SELECT * FROM c_rows)),"
+                           " (SELECT count(*) FROM c_rows)", -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        diff = sqlite3_column_int(st, 0); nrows = sqlite3_column_int(st, 1);
+    }
+    sqlite3_finalize(st);
+    char msg[96]; snprintf(msg, sizeof msg, "C and SQL index the same rows (%d indexed, %d differ)", nrows, diff);
+    check(msg, diff == 0 && nrows == 6);   /* 18 digits, "0", "\u0035", 50|40, x|60, "007" */
     s.deinit();
     char side[96];
     unlink(path);

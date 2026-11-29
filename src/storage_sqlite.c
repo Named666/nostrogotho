@@ -43,6 +43,9 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_TAG_INSERT_CHUNK] = "INSERT OR IGNORE INTO tag (name, value, created_at, ev, kind) VALUES "
                             "(?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?), (?, ?, ?, ?, ?)",
     [PS_VANISH_CHECK] = "SELECT 1 FROM vanished WHERE pubkey = ? AND until >= ?",
+    [PS_EXPIRY_PUT] = "INSERT OR REPLACE INTO event_expiry (seq, at) VALUES (?, ?)",
+    [PS_EXPIRY_DUE] = "SELECT lower(hex(e.id)), lower(hex(e.pubkey)) FROM event_expiry x JOIN event e ON e.seq = x.seq"
+                      " WHERE x.at <= ? ORDER BY x.at LIMIT ?",
     [PS_FTS_FEED] = "INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event"
                     " WHERE seq >= ? AND content != '' AND " NG_SEARCH_KIND_SQL("kind"),
     /* Acquisition metadata (storage_acquire.c). */
@@ -738,10 +741,17 @@ static bool storage_init_sqlite3(const char *dsn) {
          * `until` (other than kind 62 requests) are refused on ingest. */
         "CREATE TABLE IF NOT EXISTS vanished ("
         "    pubkey BLOB PRIMARY KEY CHECK (length(pubkey) = 32), until INTEGER NOT NULL"
-        ") WITHOUT ROWID;";
+        ") WITHOUT ROWID;"
+        /* NIP-40 expiry index (NGDB_EXPIRY_FILL_SQL): the sweep reads the
+         * due rows by time instead of scanning every event's tags. */
+        "CREATE TABLE IF NOT EXISTS event_expiry (seq INTEGER PRIMARY KEY, at INTEGER NOT NULL);"
+        "CREATE INDEX IF NOT EXISTS event_expiry_at ON event_expiry(at);"
+        "CREATE TRIGGER IF NOT EXISTS event_expiry_delete AFTER DELETE ON event BEGIN"
+        "  DELETE FROM event_expiry WHERE seq = old.seq;"
+        "END;";
     apply_max_pages(ngdb_conn);
     /* A database from before the search index: index its events once. */
-    bool had_events = has_table("event"), had_fts = has_table("event_fts");
+    bool had_events = has_table("event"), had_fts = has_table("event_fts"), had_expiry = has_table("event_expiry");
     if (has_table("pubkindidx"))
         fprintf(stderr, "storage: rebuilding the author index as (pubkey, kind, created_at)...\n");
 
@@ -749,7 +759,12 @@ static bool storage_init_sqlite3(const char *dsn) {
      * (kill, crash, power loss) rolls the step back and the next start
      * redoes it. The acquisition, projection and tag-table steps use their
      * own transactions. */
-    if (!exec_or_close("BEGIN IMMEDIATE;") || !exec_or_close(schema_sql) || !exec_or_close("COMMIT;")) return false;
+    if (!exec_or_close("BEGIN IMMEDIATE;") || !exec_or_close(schema_sql)) return false;
+    if (had_events && !had_expiry) {             /* a database from before the expiry index */
+        fprintf(stderr, "storage: indexing NIP-40 expiration tags of the stored events...\n");
+        if (!exec_or_close(NGDB_EXPIRY_FILL_SQL)) return false;
+    }
+    if (!exec_or_close("COMMIT;")) return false;
     if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     if (!ngdb_proj_schema(ngdb_proj_on)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag

@@ -30,7 +30,21 @@ enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INS
        PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS,
        PS_PJ_OUTBOX_SEL, PS_PJ_EVENT, PS_PJ_FOLLOW_CLEAR, PS_PJ_FOLLOW_ADD, PS_PJ_AR_CLEAR, PS_PJ_AR_ADD, PS_PJ_REF_ADD,
        PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR,
-       PS_PJ_OUTBOX_MAX, PS_PJ_PENDING3, PS_PJ_FOLLOWERS_N, PS_PJ_FOLLOWERS, PS_COUNT };
+       PS_PJ_OUTBOX_MAX, PS_PJ_PENDING3, PS_PJ_FOLLOWERS_N, PS_PJ_FOLLOWERS, PS_EXPIRY_PUT, PS_EXPIRY_DUE, PS_COUNT };
+/* NIP-40 expiry index: (seq, earliest valid expiration) of every stored
+ * event that has one. Filled by the insert path (event_expiration, C) and,
+ * for a database from before the index, once by this statement (the same
+ * rule in SQL: a string of 1..18 digits; tests/test_nip40.c compares the
+ * two). Rows go with their event (trigger). The sweep reads it by time. */
+#define NGDB_EXPIRY_FILL_SQL \
+    "INSERT OR REPLACE INTO event_expiry (seq, at)" \
+    " SELECT e.seq, MIN(CAST(json_extract(j.value, '$[1]') AS INTEGER)) FROM event e," \
+    " json_each(CASE WHEN json_valid(e.tags) THEN e.tags ELSE '[]' END) AS j" \
+    " WHERE e.tags LIKE '%\"expiration\"%' AND json_type(j.value, '$[0]') = 'text'" \
+    " AND json_extract(j.value, '$[0]') = 'expiration' AND json_type(j.value, '$[1]') = 'text'" \
+    " AND length(json_extract(j.value, '$[1]')) BETWEEN 1 AND 18" \
+    " AND json_extract(j.value, '$[1]') NOT GLOB '*[^0-9]*' GROUP BY e.seq"
+
 /* Tag index rows per multi-row INSERT step (PS_TAG_INSERT_CHUNK). */
 #define TAG_CHUNK 4
 

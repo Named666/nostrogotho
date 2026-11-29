@@ -67,3 +67,33 @@ char *event_tag_value(const event_t *event, const char *name) {
         if (tag_named(tag, name, &v)) return jl_unquote(v);
     return NULL;
 }
+
+static bool parse_expiration(const char *s, size_t n, time_t *out) {
+    if (n == 0 || n > 18) return false;
+    long long v = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] < '0' || s[i] > '9') return false;
+        v = v * 10 + (s[i] - '0');
+    }
+    *out = (time_t) v;
+    return true;
+}
+
+bool event_expiration(const event_t *event, time_t *at) {
+    if (!event || !event->tags_json) return false;
+    jstr_t key, tag, value, tags = jl_str(event->tags_json);
+    size_t offset = 0;
+    bool any = false;
+    /* Runs per delivery candidate and per insert: no allocation (a valid
+     * value is at most 18 digits; a longer token is not one). */
+    while ((offset = jl_next(tags, offset, &key, &tag)) != 0) {
+        if (!tag_named(tag, "expiration", &value) || !value.buf || value.buf[0] != '"') continue;
+        char small[40];
+        size_t len = 0;
+        time_t t;
+        if (value.len > sizeof(small) || !jl_unescape(value, small, &len) || !parse_expiration(small, len, &t)) continue;
+        if (!any || t < *at) *at = t;
+        any = true;
+    }
+    return any;
+}

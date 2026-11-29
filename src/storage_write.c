@@ -11,7 +11,6 @@
 #include "json_lite.h"
 #include "storage_query.h"
 #include "memidx.h"
-#include "nips/nip40.h"
 #include "event_tags.h"
 #include "hex.h"
 
@@ -195,6 +194,21 @@ storage_put_t ngdb_insert_event(const event_t *ev) {
     return r;
 }
 
+/* The NIP-40 expiry row of a just-inserted event (none without a valid
+ * expiration; the substring test skips the tag walk for most events). */
+static bool store_expiry(const event_t *ev, sqlite3_int64 seq) {
+    time_t at;
+    if (!ev->tags_json || !strstr(ev->tags_json, "\"expiration\"") || !event_expiration(ev, &at)) return true;
+    sqlite3_stmt *st = ngdb_ps(PS_EXPIRY_PUT);
+    if (!st) return false;
+    sqlite3_bind_int64(st, 1, seq);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64) at);
+    int rc = sqlite3_step(st);
+    sqlite3_reset(st);
+    if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error (expiry): %s\n", sqlite3_errmsg(ngdb_conn)); return false; }
+    return true;
+}
+
 static storage_put_t insert_event(const event_t *ev) {
     if (!ngdb_conn || !ev) return STORAGE_PUT_FAILED;
     uint8_t idb[32], pkb[32], sigb[64];     /* bound STATIC below; reset before return */
@@ -272,8 +286,12 @@ static storage_put_t insert_event(const event_t *ev) {
         (void) memidx_add_event(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, mseq,
                                 ev->created_at < 0 ? 0u : (uint64_t) ev->created_at > UINT32_MAX ? UINT32_MAX
                                                         : (uint32_t) ev->created_at, ev->kind);
-    } else if (!store_tags(ev, seq)) {
-        /* Undo the row (the delete trigger drops any tag rows written). */
+    }
+    if ((!mem && !store_tags(ev, seq)) || !store_expiry(ev, seq)) {
+        /* Undo the row (the delete triggers drop any tag / expiry rows
+         * written). The undo's own statements overwrite the connection's
+         * error code: tell a full database apart first. */
+        const bool full = (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
         (void) ngdb_fts_flush();
         sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
         if (del) {
@@ -282,7 +300,7 @@ static storage_put_t insert_event(const event_t *ev) {
             sqlite3_reset(del);
         }
         ngdb_mem_settle();
-        return STORAGE_PUT_FAILED;
+        return full ? STORAGE_PUT_FULL : STORAGE_PUT_FAILED;
     }
     /* Outside a batch transaction (tests, tools): feed it now. */
     if (fts_pending && sqlite3_get_autocommit(ngdb_conn) && !ngdb_fts_flush()) return STORAGE_PUT_FAILED;
@@ -785,73 +803,52 @@ bool ngdb_scan_kinds(const int *kinds, size_t n, void (*cb)(const event_t *ev, v
 
 /* ngdb_purge_expired - Garbage-collect NIP-40 expired events (background)
  *
- * Deletes every stored row whose `tags` column carries an
- * ["expiration","<timestamp>"] tag with a timestamp <= now. Expired events
- * are never served (the NIP-40 plugin's can_deliver withholds them) and never
- * accepted on publication (its accept_publish), but without this sweep the
- * rows would accumulate indefinitely in the database. (The one NIP-specific
- * routine in storage: the NIP-40 plugin's timer drives it.)
+ * Deletes every stored event whose earliest valid expiration is <= now.
+ * Expired events are never served (the NIP-40 plugin's can_deliver
+ * withholds them) and never accepted on publication (its accept_publish),
+ * but without this sweep the rows would stay and keep counting in COUNT.
+ * (The one NIP-specific routine in storage: the NIP-40 plugin's timer
+ * drives it.)
  *
- * The candidate set is narrowed cheaply in SQL with a LIKE on the tags
- * column and a created_at bound, then each candidate is loaded with
- * ngdb_get_event_by_id() and confirmed via nip40_event_is_expired().
- * Re-checking in C keeps the decision exact (a bare JSON substring could
- * otherwise match inside content or another tag's element, and a LIKE on
- * created_at alone is only a heuristic, not proof the row has expired).
- *
- * Args: now - reference timestamp (time(NULL)) used as the expiry threshold.
+ * The due events come from the event_expiry index (at <= now, oldest
+ * first), in pages; each page is read before its deletes (deleting rows a
+ * running SELECT on the same connection walks is undefined in SQLite), and
+ * every delete removes the event's index row, so the next page starts
+ * again from the front. Cost: the due rows, not the table (the previous
+ * sweep scanned every event's tags with LIKE each minute, on the writer).
  *
  * Returns: false on a database error (rows already purged stay purged and
- * are counted in *deleted).
- */
+ * are counted in *deleted). */
 bool ngdb_purge_expired(time_t now, size_t *deleted) {
     if (deleted) *deleted = 0;
     if (!ngdb_conn) return false;
-    sqlite3_stmt *select;
-    if (!prepare("SELECT seq, id FROM event WHERE seq > ? AND tags LIKE '%\"expiration\"%' AND created_at <= ?"
-                 " ORDER BY seq LIMIT ?", &select))
-        return false;
-
-    /* Pages of candidates in seq order, each collected before its deletes:
-     * deleting rows of the table an unfinished SELECT on the same connection
-     * is walking may make that SELECT skip rows (SQLite leaves it
-     * undefined). Resuming after the page's last seq reaches every
-     * candidate: a fixed cap without it re-read the same not-yet-expired
-     * candidates every sweep and never reached the expired rows behind
-     * them (tests/test_nip40.c). */
-    enum { PAGE = 4096 };
-    unsigned char (*ids)[32] = (unsigned char (*)[32]) malloc((size_t) PAGE * 32);
-    if (!ids) { sqlite3_finalize(select); return false; }
-    sqlite3_int64 after = 0;
+    sqlite3_stmt *due = ngdb_ps(PS_EXPIRY_DUE);
+    if (!due) return false;
+    enum { PAGE = 1024 };
+    char (*ids)[2][65] = (char (*)[2][65]) malloc((size_t) PAGE * sizeof(*ids));
+    if (!ids) return false;
     size_t n = 0;
     bool ok = true;
     for (;;) {
-        sqlite3_bind_int64(select, 1, after);
-        sqlite3_bind_int64(select, 2, (sqlite3_int64) now);
-        sqlite3_bind_int(select, 3, PAGE);
+        sqlite3_bind_int64(due, 1, (sqlite3_int64) now);
+        sqlite3_bind_int(due, 2, PAGE);
         size_t nc = 0;
         int rc;
-        while ((rc = sqlite3_step(select)) == SQLITE_ROW) {
-            after = sqlite3_column_int64(select, 0);
-            if (sqlite3_column_bytes(select, 1) == 32) memcpy(ids[nc++], sqlite3_column_blob(select, 1), 32);
+        while ((rc = sqlite3_step(due)) == SQLITE_ROW) {
+            const char *id = (const char *) sqlite3_column_text(due, 0), *pk = (const char *) sqlite3_column_text(due, 1);
+            if (!id || !pk || strlen(id) != 64 || strlen(pk) != 64) continue;
+            memcpy(ids[nc][0], id, 65); memcpy(ids[nc][1], pk, 65); nc++;
         }
-        sqlite3_reset(select);
+        sqlite3_reset(due);
         if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); ok = false; break; }
+        size_t before = n;
         for (size_t i = 0; i < nc; i++) {
-            char hex[65];
-            hex_encode(ids[i], 32, hex);
-            event_t *ev = ngdb_get_event_by_id(hex);
-            if (!ev) continue;
             size_t d = 0;
-            if (nip40_event_is_expired(ev)) {
-                if (ngdb_delete_record_by_id_and_pubkey(ev->id, ev->pubkey, &d)) n += d;
-                else ok = false;
-            }
-            event_free(ev);
+            if (ngdb_delete_record_by_id_and_pubkey(ids[i][0], ids[i][1], &d)) n += d;
+            else ok = false;
         }
-        if (nc < PAGE) break;
+        if (nc < PAGE || n == before) break;      /* done, or nothing deletable (no endless loop) */
     }
-    sqlite3_finalize(select);
     free(ids);
     if (deleted) *deleted = n;
     return ok;

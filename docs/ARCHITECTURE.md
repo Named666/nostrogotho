@@ -146,7 +146,7 @@ include graph does not show.
 
 | # | Spot | Why it blurs | Resolution |
 |---|---|---|---|
-| B1 | `storage_write` → `nips/nip40` | Storage calls a plugin to decide expiry, so the storage layer depends on a NIP. | Move the expiration-tag parse into a util primitive (`event_expiration`) that both use. |
+| B1 | `storage_write` → `nips/nip40` | Storage calls a plugin to decide expiry, so the storage layer depends on a NIP. | **Done**: one parse, `event_expiration` (util `event_tags`), used by the plugin and by storage's new `event_expiry` index. |
 | B2 | `storage_write`, `nips/*` → `nip_event` | `nip_event` is tag iteration (a util primitive) but sits in `nips/` and drags `relay_conn` in. | **Done**: `src/event_tags.{c,h}` (util, no `relay_conn`); functions renamed `event_has_tag`, `tag_named`, ... |
 | B3 | `json_util` → `relay_conn` | Stale include: nothing in `json_util` uses `relay_conn`. | **Done**: include deleted. |
 | B4 | `qcache` → `relay_conn` | Only for `relay_body_t`, a shared refcounted byte buffer that is not connection state. | `relay_body_t` moves to util `body.h`/`body.c`. |
@@ -182,7 +182,8 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | **malloc_trim detection** (only when glibc malloc is live) | ngws.c `glibc_malloc_active` | sanitizer or LD_PRELOAD allocator | ASan/TSan tiers run with it detected off |
 | **mallopt** mmap threshold = max_payload + 1 MiB | ngws.c | max_payload near 1 GiB (clamped) | – (tuning only, no result effect) |
 | **NIP-40 expiry parse** with `strtoll` | nips/nip40.c | `["expiration","abc"]` / `""`: parses as 0, so the event is "expired" at publish | ✗ **bug**: garbage values must be ignored |
-| **NIP-40 purge**: collect at most 10000 candidates per sweep, `LIKE '%"expiration"%'` | storage_write.c | 10000 or more not-yet-expired events carrying the tag come first, so the same 10000 are re-read every sweep and expired rows behind them are never deleted (COUNT keeps counting them) | ✗ **bug**: resume by seq |
+| **NIP-40 purge**: collect at most 10000 candidates per sweep, `LIKE '%"expiration"%'` | storage_write.c | 10000 or more not-yet-expired events carrying the tag come first, so the same 10000 are re-read every sweep and expired rows behind them are never deleted (COUNT keeps counting them) | ✗ **bug** (test_nip40), fixed. The design itself was then replaced: the `event_expiry(seq, at)` index; the sweep reads due rows only |
+| **Two expiry parsers**: C on insert (`event_expiration`), SQL for the one-time backfill of an old database (`NGDB_EXPIRY_FILL_SQL`) | event_tags.c, storage_internal.h | the parsers disagree on a shape (escapes, 18/19 digits, non-string, several tags) | test_nip40: 17 shapes, C rows == SQL rows |
 | **Writer batch policy** (`NG_BATCH_MAX` 4096, one transaction per wakeup) | ngb_writer.c | OK before commit (must never happen); batch with a duplicate | test_durability, test_nips; bench WAL frames/event |
 | **Interned hex64 authors** | nostrogotho.c | release / intern race across threads | TSan tier |
 
