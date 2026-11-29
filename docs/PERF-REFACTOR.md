@@ -149,6 +149,14 @@ Conformance (relay-tester): 39/39 required with the default lazy NIP-42
 (4 AUTH tests skipped), 43/43 with `nip42 = 2`. Test suite 44/44, C unit
 tests 15/15, strict build 0 warnings.
 
+Full gate N on fbdd6f2: gcc suite + strict clean, clang strict 0
+warnings, cppcheck clean, TSan suite 44/44 with 0 reports, ASan/UBSan 0
+reports but one test failure: test_consistency left 2 expired notes after
+its 75 s window. Cause (pre-existing, timing-dependent): the NIP-40 purge
+deleted rows while its own SELECT on the same connection was still walking
+the table, which SQLite may answer by skipping rows. Fixed in 1b94566
+(collect the ids, then delete); not yet re-run under the full gate.
+
 ## 6. What is left
 
 * Memory: the remaining ~300 B/conn is the uSockets socket (48 B) +
