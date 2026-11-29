@@ -107,9 +107,16 @@ static void test_limits_and_info(void) {
     CHECK(ng_config_set(&c, "created_at_upper_limit", "0") == NG_OK && c.info.created_at_upper_limit == 0);
     CHECK(c.limits.search == 1 && ng_config_set(&c, "search", "0") == NG_OK && c.limits.search == 0);
     CHECK(ng_config_set(&c, "search", "2") == NG_E_RANGE);
-    ng_limits_t l = c.limits; l.max_limit = 100; l.default_limit = 200;
-    ng_limits_apply(&l); CHECK(ng_limits.default_limit == 100);    /* default never above max */
-    ng_limits_defaults(&l); ng_limits_apply(&l);
+    /* publish clamps: default_limit <= max_limit, max_event_size <= max_message_length */
+    d = c; d.limits.max_limit = 100; d.limits.default_limit = 200;
+    d.limits.max_message_length = 4096; d.limits.max_event_size = 8192;
+    CHECK(ng_config_publish(&d) && ng_lim()->default_limit == 100 && ng_lim()->max_limit == 100);
+    CHECK(ng_lim()->max_event_size == 4096 && d.limits.default_limit == 200);  /* caller's copy untouched */
+    /* reload keeps the startup-only keys and reports them */
+    ng_config_t n = d; n.workers = d.workers + 1; n.limits.max_limit = 50; n.info.min_pow_difficulty = 9;
+    CHECK(ng_config_keep_startup(&n, ng_cfg()) && n.workers == d.workers && n.limits.max_limit == 50);
+    n = d; n.limits.max_limit = 50; CHECK(!ng_config_keep_startup(&n, ng_cfg()));
+    ng_config_defaults(&d); CHECK(ng_config_publish(&d) && ng_lim()->max_limit == d.limits.max_limit);
 }
 
 static void test_acquire(void) {

@@ -24,7 +24,7 @@
 #include "nips/nip42.h"
 #include "platform/ng_atomic.h"
 
-/* Protocol limits: ng_limits (ng_config.h, nostrogotho.conf). */
+/* Protocol limits: ng_lim() (ng_config.h, nostrogotho.conf). */
 
 /* ============================================================================
  * NIP PLUGIN ARCHITECTURE
@@ -108,10 +108,6 @@ typedef struct {
 static subscription_t *shard_subs[RELAY_MAX_SHARDS];
 static shard_index_t *shard_idx[RELAY_MAX_SHARDS];
 static storage_context_t *storage_ctx;
-static int min_pow_difficulty;
-static time_t created_at_lower_limit;
-static time_t created_at_upper_limit;
-static char service_url[256];
 static bool debug_logging;
 static relay_publish_fn publisher;
 static relay_admit_fn admission;
@@ -879,18 +875,18 @@ static const char *collect_filters(json_value_t *values, size_t count, filter_t 
     filter_t *filters = NULL;
     size_t got = 0, authors = 0;
     if (n == 0) why = "invalid: no filters";
-    else if (n > (size_t) ng_limits.max_filters) why = "error: too many filters (see NIP-11 limitation)";
+    else if (n > (size_t) ng_lim()->max_filters) why = "error: too many filters (see NIP-11 limitation)";
     else if (!(filters = (filter_t *) calloc(n, sizeof(*filters)))) why = "error: server unavailable";
     for (size_t i = 0; !why && i < n; i++) {
         if (list[i].type != JSON_TYPE_OBJECT) { why = "invalid: filters must be objects"; break; }
         if (!json_parse_filter_why(list[i].value.string_val, &filters[got], &why)) break;
-        if (!ng_limits.search && filters[got].search) {
+        if (!ng_lim()->search && filters[got].search) {
             why = "unsupported: search (NIP-50) is disabled on this relay";
             got++;
             break;
         }
         authors += filters[got++].authors_count;
-        if (authors > (size_t) ng_limits.max_req_authors) why = "error: too many authors in one request (see NIP-11 limitation)";
+        if (authors > (size_t) ng_lim()->max_req_authors) why = "error: too many authors in one request (see NIP-11 limitation)";
     }
     if (inner_count) json_array_free(inner, inner_count);
     if (why) { if (filters) release_filters(filters, got); return why; }
@@ -909,7 +905,7 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
     const char *sub = json_array_get_string(values, count, 1);
     filter_t *filters = NULL;
     size_t filter_count = 0;
-    if (!sub || !*sub || strlen(sub) > (size_t) ng_limits.max_subid_length) {
+    if (!sub || !*sub || strlen(sub) > (size_t) ng_lim()->max_subid_length) {
         nip_plugin_send_status(connection, "CLOSED", sub, false, "invalid: subscription id must be 1 to max_subid_length characters"); return;
     }
     if (!ip_allow(connection, RL_REQ_IP)) {
@@ -935,7 +931,7 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
     }
     int others = 0;
     for (subscription_t *s = (subscription_t *) connection->subs; s; s = s->conn_next) if (strcmp(s->id, sub) != 0) others++;
-    if (others >= ng_limits.max_subscriptions) {
+    if (others >= ng_lim()->max_subscriptions) {
         release_filters(filters, filter_count);
         nip_plugin_send_status(connection, "CLOSED", sub, false, "error: too many subscriptions"); return;
     }
@@ -977,7 +973,7 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
 
 nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t *event) {
     if (storage_ctx && storage_ctx->put_seq) storage_ctx->put_seq(0);
-    nip01_process_result_t r = nip01_dispatch_event(conn, event, storage_ctx, service_url);
+    nip01_process_result_t r = nip01_dispatch_event(conn, event, storage_ctx, ng_info()->relay_url);
     r.seq = storage_ctx && storage_ctx->put_seq ? storage_ctx->put_seq(0) : 0;   /* the row this event was stored as */
     return r;
 }
@@ -1087,8 +1083,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     bool guarded = !(event.kind >= 20000 && event.kind < 30000);
 
     /* CPU-bound, stateless: id hash, schnorr signature, size, timestamps. */
-    nip01_process_result_t result = nip01_precheck_event(&event, ng_limits.max_content_length,
-        created_at_lower_limit, created_at_upper_limit, min_pow_difficulty);
+    nip01_process_result_t result = nip01_precheck_event(&event);
     /* Per pubkey only once the signature proved the author (a forger must
      * not be able to spend someone else's budget). */
     if (result.accepted && !rl_allow(RL_EVENT_PUBKEY, event.pubkey, 64)) {
@@ -1146,7 +1141,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
 void relay_core_on_message(relay_conn_t *connection, char *payload, size_t len) {
     json_value_t values[MAX_JSON_ARRAY_ELEMENTS] = {{0}};
     size_t count; const char *method;
-    if (len > ng_limits.max_message_length) { nip_plugin_send_status(connection, "NOTICE", NULL, false, "error: message too large"); return; }
+    if (len > ng_lim()->max_message_length) { nip_plugin_send_status(connection, "NOTICE", NULL, false, "error: message too large"); return; }
     log_message(connection, "recv: %s", payload);
     count = json_array_parse(payload, values, MAX_JSON_ARRAY_ELEMENTS);
     method = json_array_get_string(values, count, 0);
@@ -1189,7 +1184,7 @@ void relay_core_on_close(relay_conn_t *connection) {
     connection->core_open = 0;
 }
 
-const char *relay_core_info_document(void) {
+char *relay_core_info_document(void) {
     for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next) {
         if (plugin->info_document) return plugin->info_document(plugin->ctx);
     }
@@ -1210,36 +1205,14 @@ void relay_core_run_timers(void) {
     }
 }
 
-void relay_core_configure(storage_context_t *storage, const char *relay_url, int min_pow,
-                          time_t lower_limit, time_t upper_limit) {
+void relay_core_configure(storage_context_t *storage) {
     {
         const char *v = getenv("NG_DEDUPE_RECENT");
         static bool dedupe_ready;
         if (!dedupe_ready) { dedupe_init(v ? (size_t) strtoull(v, NULL, 10) : 131072); dedupe_ready = true; }
     }
-    storage_ctx = storage; min_pow_difficulty = min_pow < 0 ? 0 : min_pow;
-    snprintf(service_url, sizeof(service_url), "%s", relay_url ? relay_url : "");
-    created_at_lower_limit = lower_limit < 0 ? 0 : lower_limit;
-    created_at_upper_limit = upper_limit < 0 ? 0 : upper_limit;
-
-    relay_config_t config;
-    memset(&config, 0, sizeof(config));
-    config.service_url = service_url;
-    config.storage = storage;
-    config.max_message_length = (int) ng_limits.max_message_length;
-    config.max_subscriptions = ng_limits.max_subscriptions;
-    config.max_filters = ng_limits.max_filters;
-    config.max_subid_length = ng_limits.max_subid_length;
-    config.max_event_tags = ng_limits.max_event_tags;
-    config.max_content_length = (int) ng_limits.max_content_length;
-    config.min_pow_difficulty = min_pow_difficulty;
-    config.max_limit = ng_limits.max_limit;
-    config.default_limit = ng_limits.default_limit;
-    config.created_at_lower_limit = created_at_lower_limit;
-    config.created_at_upper_limit = created_at_upper_limit;
-    config.auth_required = false;
-    config.restricted_writes = ng_relay_info.nip43 && ng_relay_info.members_only;
-    nip_plugins_init(&config);
+    storage_ctx = storage;
+    nip_plugins_init(storage);
 }
 
 void relay_core_shutdown(void) {
@@ -1253,11 +1226,3 @@ void relay_core_shutdown(void) {
         free(shard_idx[i]); shard_idx[i] = NULL;
     }
 }
-
-/* server.h compatibility (shared by every backend). */
-#include "server.h"
-void server_configure(storage_context_t *storage, const char *relay_url, int min_pow,
-                      time_t lower_limit, time_t upper_limit) {
-    relay_core_configure(storage, relay_url, min_pow, lower_limit, upper_limit);
-}
-void server_set_debug(bool enabled) { relay_core_set_debug(enabled); }

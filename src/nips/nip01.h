@@ -86,16 +86,11 @@ typedef nip01_process_result_t (*nip01_event_listener_t)(
 
 /* Event processing in two steps (relay_core runs precheck on the worker,
  * dispatch on the writer):
- *   nip01_precheck_event  - size, created_at window and PoW limits
+ *   nip01_precheck_event  - sizes, id/sig and the created_at window (ng_cfg())
  *   nip01_dispatch_event  - every plugin whose declared kind ranges cover
  *                           the kind; default NIP-01 store and broadcast
  * Both return a nip01_process_result_t (decision and OK message). */
-nip01_process_result_t nip01_precheck_event(
-    const event_t *event,
-    size_t max_content_length,
-    time_t created_at_lower_limit,
-    time_t created_at_upper_limit,
-    int min_pow_difficulty);
+nip01_process_result_t nip01_precheck_event(const event_t *event);
 
 nip01_process_result_t nip01_dispatch_event(
     relay_conn_t *connection,

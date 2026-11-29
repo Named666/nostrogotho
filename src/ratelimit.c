@@ -21,18 +21,26 @@ typedef struct {
     ng_atomic_ullong *tat;      /* 2 * RL_SLOTS theoretical arrival times */
 } rl_bucket_t;
 
-static rl_bucket_t classes[RL_CLASSES];
-static uint64_t seed[2];
-
-static unsigned char (*ban_pk)[32];
-static size_t ban_pk_n;
-static unsigned char (*ban_ip)[16];
-static size_t ban_ip_n;
 /* trusted proxies: 16-byte ip_entry form + prefix bits (on the 4- or
  * 16-byte address); a short list, scanned linearly. */
 typedef struct { unsigned char e[16]; unsigned bits; } rl_net_t;
-static rl_net_t *trust;
-static size_t trust_n;
+
+/* One configuration: built whole by rl_configure, then published. Readers
+ * load it once per call; a replaced state stays allocated (a reader may
+ * still hold it) until rl_shutdown. A reconfigure that keeps a class's
+ * rate and burst keeps its bucket table (and the clients' budgets). */
+typedef struct rl_state {
+    rl_bucket_t classes[RL_CLASSES];
+    bool own_tat[RL_CLASSES];   /* this state allocated classes[c].tat */
+    uint64_t seed[2];
+    unsigned char (*ban_pk)[32]; size_t ban_pk_n;
+    unsigned char (*ban_ip)[16]; size_t ban_ip_n;
+    rl_net_t *trust; size_t trust_n;
+    struct rl_state *prev;      /* replaced states, freed by rl_shutdown */
+} rl_state_t;
+
+static ng_atomic_ptr current;   /* rl_state_t *, NULL: nothing configured */
+static const rl_state_t *state(void) { return (const rl_state_t *) ng_atomic_load_explicit(&current, NG_MO_ACQUIRE); }
 
 static uint64_t mono_ns(void) {
     struct timespec t;
@@ -49,7 +57,8 @@ static uint64_t hash(const void *key, size_t len, uint64_t s) {
     return h;
 }
 
-bool rl_enabled(rl_class_t c) { return c < RL_CLASSES && classes[c].tat != NULL; }
+static bool enabled(const rl_state_t *S, rl_class_t c) { return S && c < RL_CLASSES && S->classes[c].tat != NULL; }
+bool rl_enabled(rl_class_t c) { return enabled(state(), c); }
 
 /* GCRA step on one bucket. commit=false: only test. */
 static bool gcra(ng_atomic_ullong *slot, const rl_bucket_t *b, uint64_t now, bool commit) {
@@ -67,10 +76,11 @@ static bool gcra(ng_atomic_ullong *slot, const rl_bucket_t *b, uint64_t now, boo
 }
 
 bool rl_allow_at(rl_class_t c, const void *key, size_t len, uint64_t now) {
-    if (!rl_enabled(c)) return true;
-    const rl_bucket_t *b = &classes[c];
-    ng_atomic_ullong *s0 = &b->tat[hash(key, len, seed[0]) & (RL_SLOTS - 1)];
-    ng_atomic_ullong *s1 = &b->tat[RL_SLOTS + (hash(key, len, seed[1]) & (RL_SLOTS - 1))];
+    const rl_state_t *S = state();
+    if (!enabled(S, c)) return true;
+    const rl_bucket_t *b = &S->classes[c];
+    ng_atomic_ullong *s0 = &b->tat[hash(key, len, S->seed[0]) & (RL_SLOTS - 1)];
+    ng_atomic_ullong *s1 = &b->tat[RL_SLOTS + (hash(key, len, S->seed[1]) & (RL_SLOTS - 1))];
     if (!gcra(s0, b, now, false) && !gcra(s1, b, now, false)) return false;
     (void) gcra(s0, b, now, true);
     (void) gcra(s1, b, now, true);
@@ -127,7 +137,8 @@ static int cmp32(const void *a, const void *b) { return memcmp(a, b, 32); }
 static int cmp16(const void *a, const void *b) { return memcmp(a, b, 16); }
 
 bool rl_pubkey_banned(const char *hex) {
-    if (!ban_pk_n || !hex) return false;
+    const rl_state_t *S = state();
+    if (!S || !S->ban_pk_n || !hex) return false;
     unsigned char k[32];
     for (int i = 0; i < 32; i++) {
         unsigned v = 0;
@@ -140,7 +151,7 @@ bool rl_pubkey_banned(const char *hex) {
         }
         k[i] = (unsigned char) v;
     }
-    return bsearch(k, ban_pk, ban_pk_n, 32, cmp32) != NULL;
+    return bsearch(k, S->ban_pk, S->ban_pk_n, 32, cmp32) != NULL;
 }
 
 int rl_parse_peer(const char *peer, unsigned char out[16]) {
@@ -151,10 +162,11 @@ int rl_parse_peer(const char *peer, unsigned char out[16]) {
 }
 
 bool rl_ip_banned(const unsigned char ip[16], int len) {
-    if (!ban_ip_n || !len) return false;
+    const rl_state_t *S = state();
+    if (!S || !S->ban_ip_n || !len) return false;
     unsigned char e[16];
     ip_entry(ip, len == 4, e);
-    return bsearch(e, ban_ip, ban_ip_n, 16, cmp16) != NULL;
+    return bsearch(e, S->ban_ip, S->ban_ip_n, 16, cmp16) != NULL;
 }
 
 
@@ -173,17 +185,19 @@ static bool net_match(const rl_net_t *n, const unsigned char e[16]) {
     return true;
 }
 
-static bool entry_trusted(const unsigned char e[16]) {
-    for (size_t i = 0; i < trust_n; i++) if (net_match(&trust[i], e)) return true;
+static bool entry_trusted(const rl_state_t *S, const unsigned char e[16]) {
+    for (size_t i = 0; S && i < S->trust_n; i++) if (net_match(&S->trust[i], e)) return true;
     return false;
 }
 
-bool rl_trusted_proxy(const char *addr) {
+static bool trusted_proxy(const rl_state_t *S, const char *addr) {
     unsigned char a[16], e[16]; bool v4;
-    if (!trust_n || !addr || !parse_ip(addr, a, &v4)) return false;
+    if (!S || !S->trust_n || !addr || !parse_ip(addr, a, &v4)) return false;
     ip_entry(a, v4, e);
-    return entry_trusted(e);
+    return entry_trusted(S, e);
 }
+
+bool rl_trusted_proxy(const char *addr) { return trusted_proxy(state(), addr); }
 
 /* s[0..n) trimmed of spaces/tabs; parse into a (ip_entry form) + v4. */
 static bool parse_token(const char *s, size_t n, unsigned char a[16], unsigned char e[16], bool *v4) {
@@ -223,7 +237,8 @@ bool rl_client_ip(const char *peer, const char *headers, size_t headers_len, cha
     char saved[80];
     snprintf(saved, sizeof saved, "%s", peer ? peer : "");
     snprintf(out, cap, "%s", saved);
-    if (!headers || !headers_len || !rl_trusted_proxy(saved)) return false;
+    const rl_state_t *S = state();
+    if (!headers || !headers_len || !trusted_proxy(S, saved)) return false;
     const char *hend = headers + headers_len;
     /* X-Forwarded-For: walk the entries right to left across all its
      * header lines (later lines were appended by nearer proxies). */
@@ -242,7 +257,7 @@ bool rl_client_ip(const char *peer, const char *headers, size_t headers_len, cha
                 if (!blank) goto done;
             } else {
                 memcpy(best, a, 16); best_v4 = v4; have = true;
-                if (!entry_trusted(e)) goto done;
+                if (!entry_trusted(S, e)) goto done;
             }
             q = c > v ? c - 1 : v;
         }
@@ -343,11 +358,14 @@ static void dedup_sorted(vec_t *v) {
     v->n = k;
 }
 
+static void state_free(rl_state_t *S) {
+    for (int c = 0; c < RL_CLASSES; c++) if (S->own_tat[c]) free(S->classes[c].tat);
+    free(S->ban_pk); free(S->ban_ip); free(S->trust); free(S);
+}
+
 void rl_shutdown(void) {
-    for (int c = 0; c < RL_CLASSES; c++) { free(classes[c].tat); classes[c].tat = NULL; }
-    free(ban_pk); ban_pk = NULL; ban_pk_n = 0;
-    free(ban_ip); ban_ip = NULL; ban_ip_n = 0;
-    free(trust); trust = NULL; trust_n = 0;
+    rl_state_t *S = (rl_state_t *) ng_atomic_exchange(&current, NULL);
+    while (S) { rl_state_t *p = S->prev; state_free(S); S = p; }
 }
 
 /* "addr" or "addr/bits" -> rl_net_t (vec width sizeof(rl_net_t)). */
@@ -378,33 +396,44 @@ ng_status_t rl_configure(const rl_config_t *cfg, unsigned *bad_line) {
     unsigned dummy;
     if (!bad_line) bad_line = &dummy;
     *bad_line = 0;
-    rl_shutdown();
-    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-    if (fd < 0 || read(fd, seed, sizeof seed) != (ssize_t) sizeof seed) {
-        seed[0] = (uint64_t) time(NULL) ^ ((uint64_t) getpid() << 32); seed[1] = ~seed[0] * 0x9e3779b97f4a7c15ull;
+    rl_state_t *old = (rl_state_t *) ng_atomic_load(&current);
+    rl_state_t *S = (rl_state_t *) calloc(1, sizeof(*S));
+    if (!S) return NG_E_NOMEM;
+    if (old) memcpy(S->seed, old->seed, sizeof S->seed);
+    else {
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd < 0 || read(fd, S->seed, sizeof S->seed) != (ssize_t) sizeof S->seed) {
+            S->seed[0] = (uint64_t) time(NULL) ^ ((uint64_t) getpid() << 32); S->seed[1] = ~S->seed[0] * 0x9e3779b97f4a7c15ull;
+        }
+        if (fd >= 0) close(fd);
     }
-    if (fd >= 0) close(fd);
-    for (int c = 0; c < RL_CLASSES; c++) {
+    ng_status_t st = NG_OK;
+    for (int c = 0; c < RL_CLASSES && st == NG_OK; c++) {
         if (cfg->per_min[c] <= 0) continue;
         int burst = cfg->burst[c] > 0 ? cfg->burst[c] : 1;
-        classes[c].interval_ns = 60000000000ull / (unsigned long long) cfg->per_min[c];
-        classes[c].window_ns = classes[c].interval_ns * (unsigned long long) burst;
-        classes[c].tat = (ng_atomic_ullong *) calloc(2u * RL_SLOTS, sizeof(ng_atomic_ullong));
-        if (!classes[c].tat) { rl_shutdown(); return NG_E_NOMEM; }
+        rl_bucket_t *b = &S->classes[c];
+        b->interval_ns = 60000000000ull / (unsigned long long) cfg->per_min[c];
+        b->window_ns = b->interval_ns * (unsigned long long) burst;
+        if (old && old->classes[c].tat && old->classes[c].interval_ns == b->interval_ns &&
+            old->classes[c].window_ns == b->window_ns) { b->tat = old->classes[c].tat; continue; }
+        b->tat = (ng_atomic_ullong *) calloc(2u * RL_SLOTS, sizeof(ng_atomic_ullong));
+        S->own_tat[c] = b->tat != NULL;
+        if (!b->tat) st = NG_E_NOMEM;
     }
-    vec_t pk = { NULL, 0, 0, 32 }, ip = { NULL, 0, 0, 16 };
-    ng_status_t st = add_list(&pk, cfg->banned_pubkeys, add_pubkey);
+    vec_t pk = { NULL, 0, 0, 32 }, ip = { NULL, 0, 0, 16 }, tn = { NULL, 0, 0, sizeof(rl_net_t) };
+    if (st == NG_OK) st = add_list(&pk, cfg->banned_pubkeys, add_pubkey);
     if (st == NG_OK) st = add_list(&ip, cfg->banned_ips, add_ip);
     if (st == NG_OK && cfg->ban_file && *cfg->ban_file) st = load_file(cfg->ban_file, &pk, &ip, bad_line);
-    vec_t tn = { NULL, 0, 0, sizeof(rl_net_t) };
     if (st == NG_OK)
         st = add_list(&tn, cfg->trusted_proxies ? cfg->trusted_proxies : RL_TRUSTED_PROXIES_DEFAULT, add_net);
-    if (st != NG_OK) { free(pk.p); free(ip.p); free(tn.p); rl_shutdown(); return st; }
-    trust = (rl_net_t *) (void *) tn.p; trust_n = tn.n;
     if (pk.n) qsort(pk.p, pk.n, 32, cmp32);
     if (ip.n) qsort(ip.p, ip.n, 16, cmp16);
     dedup_sorted(&pk); dedup_sorted(&ip);
-    ban_pk = (unsigned char (*)[32]) pk.p; ban_pk_n = pk.n;
-    ban_ip = (unsigned char (*)[16]) ip.p; ban_ip_n = ip.n;
+    S->ban_pk = (unsigned char (*)[32]) pk.p; S->ban_pk_n = pk.n;
+    S->ban_ip = (unsigned char (*)[16]) ip.p; S->ban_ip_n = ip.n;
+    S->trust = (rl_net_t *) (void *) tn.p; S->trust_n = tn.n;
+    if (st != NG_OK) { state_free(S); return st; }    /* the running state stays */
+    S->prev = old;
+    ng_atomic_store_explicit(&current, (void *) S, NG_MO_RELEASE);
     return NG_OK;
 }

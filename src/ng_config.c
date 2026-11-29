@@ -7,13 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-ng_limits_t ng_limits = {
-    (size_t) 5 << 20, (size_t) 512 << 10, (size_t) 256 << 10, 5000,
-    100, 20, 100, 500, 500, 5000, 10000, 1, "epaqtdhk", 2000, "memory", 0, 300, 16, 30,
-    0, 4, 500000, 60, 60000
-};
-
-void ng_limits_defaults(ng_limits_t *l) {
+static void limits_defaults(ng_limits_t *l) {
     l->max_message_length = (size_t) 5 << 20;
     l->max_event_size = (size_t) 512 << 10;
     l->max_content_length = (size_t) 256 << 10;
@@ -40,19 +34,7 @@ void ng_limits_defaults(ng_limits_t *l) {
     l->sync_frame_limit = 60000;
 }
 
-void ng_limits_apply(const ng_limits_t *l) {
-    ng_limits = *l;
-    if (ng_limits.default_limit > ng_limits.max_limit) ng_limits.default_limit = ng_limits.max_limit;
-    if (ng_limits.max_event_size > ng_limits.max_message_length) ng_limits.max_event_size = ng_limits.max_message_length;
-}
-
-ng_relay_info_t ng_relay_info = {
-    .software = NG_SOFTWARE_URL, .version = NG_VERSION, .created_at_upper_limit = 900,
-    .group_max_age = 3600, .nip42 = 1
-};
-
-void ng_relay_info_defaults(ng_relay_info_t *info) {
-    memset(info, 0, sizeof(*info));
+static void info_defaults(ng_relay_info_t *info) {
     snprintf(info->name, sizeof(info->name), "%s", "nostrogotho");
     snprintf(info->software, sizeof(info->software), "%s", NG_SOFTWARE_URL);
     snprintf(info->version, sizeof(info->version), "%s", NG_VERSION);
@@ -61,7 +43,51 @@ void ng_relay_info_defaults(ng_relay_info_t *info) {
     info->nip42 = 1;
 }
 
-void ng_relay_info_apply(const ng_relay_info_t *info) { ng_relay_info = *info; }
+/* The defaults until main() publishes the loaded config (and in tests). */
+static ng_config_t boot;
+ng_atomic_ptr ng_config_cur;
+__attribute__((constructor)) static void config_boot(void) {
+    ng_config_defaults(&boot);
+    ng_atomic_init(&ng_config_cur, &boot);
+}
+
+/* Every published snapshot stays reachable from here: never freed, since a
+ * reader may hold any of them (one per reload; reloads are rare). */
+static ng_config_t **published;
+static size_t n_published;
+
+bool ng_config_publish(const ng_config_t *cfg) {
+    ng_config_t *next = (ng_config_t *) malloc(sizeof(*next));
+    ng_config_t **r = (ng_config_t **) realloc(published, (n_published + 1) * sizeof(*r));
+    if (r) published = r;
+    if (!next || !r) { free(next); return false; }
+    *next = *cfg;
+    ng_limits_t *l = &next->limits;
+    if (l->default_limit > l->max_limit) l->default_limit = l->max_limit;
+    if (l->max_event_size > l->max_message_length) l->max_event_size = l->max_message_length;
+    published[n_published++] = next;
+    ng_atomic_store_explicit(&ng_config_cur, (void *) next, NG_MO_RELEASE);
+    return true;
+}
+
+/* Copy one startup-only field from cur into next; note a difference. */
+#define KEEP(f) do { if (memcmp(&next->f, &cur->f, sizeof(next->f))) changed = true; \
+                     memcpy(&next->f, &cur->f, sizeof(next->f)); } while (0)
+
+bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
+    bool changed = false;
+    KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(listen_backlog);
+    KEEP(conn_outbound_max); KEEP(total_outbound_max); KEEP(worker_queue_max);
+    KEEP(writer_queue_max); KEEP(conn_pending_max); KEEP(read_pause); KEEP(stats_log_secs);
+    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire);
+    KEEP(limits.max_message_length); KEEP(limits.search); KEEP(limits.tag_index_letters);
+    KEEP(limits.tag_index_max_per_event); KEEP(limits.tag_index); KEEP(limits.tag_index_memory_mb);
+    KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
+    KEEP(info.relay_url); KEEP(info.self); KEEP(info.secret_key_file); KEEP(info.nip43);
+    KEEP(info.software); KEEP(info.version);
+    return changed;
+}
+#undef KEEP
 
 void ng_config_defaults(ng_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
@@ -71,8 +97,9 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->worker_queue_max = (size_t) 16 << 20;
     cfg->writer_queue_max = 65536;
     cfg->conn_pending_max = 1024;
-    ng_limits_defaults(&cfg->limits);
-    ng_relay_info_defaults(&cfg->info);
+    cfg->config_reload = 1;
+    limits_defaults(&cfg->limits);
+    info_defaults(&cfg->info);
     cfg->policy.event_ip_burst = 60;
     cfg->policy.event_pubkey_burst = 30;
     cfg->policy.req_ip_burst = 60;
@@ -238,6 +265,7 @@ static const cfg_key_t keys[] = {
     { "read_pause",         K_INT,     0, 1024,                        F(read_pause) },
     { "stats_log_secs",     K_INT,     0, 86400,                       F(stats_log_secs) },
     { "metrics",            K_INT,     0, 1,                           F(metrics) },
+    { "config_reload",      K_INT,     0, 1,                           F(config_reload) },
     { "max_message_length", K_SIZE,    (size_t) 64 << 10, (size_t) 64 << 20,  F(limits.max_message_length) },
     { "max_event_size",     K_SIZE,    (size_t) 4 << 10,  (size_t) 4 << 20,   F(limits.max_event_size) },
     { "max_content_length", K_SIZE,    1,                 (size_t) 4 << 20,   F(limits.max_content_length) },

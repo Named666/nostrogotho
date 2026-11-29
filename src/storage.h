@@ -284,7 +284,7 @@ typedef struct storage_context {
      *               (NIP-67 "more"); false when every filter was exhausted.
      * 
      * Returns: NG_OK; NG_E_TOOBIG when the request exceeds the complexity
-     * limits (ng_limits, SQ_MAX_*); NG_E_IO on a database error. Rows of
+     * limits (ng_lim(), SQ_MAX_*); NG_E_IO on a database error. Rows of
      * earlier filters may already have been streamed on failure.
      * 
      * Behavior:

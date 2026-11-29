@@ -14,6 +14,9 @@
 #include "projector.h"
 #include "qcache.h"
 #include "segment.h"
+#include "relay_core.h"
+#include <sys/stat.h>
+#include <time.h>
 
 static storage_context_t storage_ctx = {0};
 
@@ -27,31 +30,41 @@ static bool parse_int(const char *text, int *value) {
     return true;
 }
 
-/* Runtime config (config.h), loaded before opening any database; the
- * result is handed to storage (durability) and the server (everything else). */
-static ng_config_t cfg;
+/* ---------------------------------------------------------- config ----
+ * Startup: read_config (defaults, file, overrides) -> apply_startup (the
+ * settings read once) -> apply_policy -> ng_config_publish. A reload
+ * (config_watch: file change or SIGHUP) runs the same read, keeps the
+ * startup-only settings, applies the policy and publishes the new snapshot;
+ * connections and subscriptions are untouched. */
+static ng_config_t cfg;                 /* the startup config (main thread) */
+static const char *config_path = "nostrogotho.conf";
+static bool config_required;
+/* Environment / command-line values override the file, on every read. */
+static const char *over_url;
+static int over_pow = -1, over_lower = -1, over_upper = -1;
 
-static bool load_config(const char *path, bool required) {
+static bool read_config(ng_config_t *c) {
     ng_config_error_t err;
-    ng_config_defaults(&cfg);
-    ng_status_t st = ng_config_load(&cfg, path, required, &err);
-    if (st == NG_E_IO && err.line == 0) { perror(path); return false; }
+    ng_config_defaults(c);
+    ng_status_t st = ng_config_load(c, config_path, config_required, &err);
+    if (st == NG_E_IO && err.line == 0) { perror(config_path); return false; }
     if (st != NG_OK) {
         fprintf(stderr, "%s:%u: invalid config line%s%s%s: %s (see nostrogotho.conf for keys and values)\n",
-                path, err.line, err.key[0] ? " (key '" : "", err.key, err.key[0] ? "')" : "",
+                config_path, err.line, err.key[0] ? " (key '" : "", err.key, err.key[0] ? "')" : "",
                 ng_status_str(st));
         return false;
     }
+    ng_relay_info_t *info = &c->info;
+    if (over_url) snprintf(info->relay_url, sizeof(info->relay_url), "%s", over_url);
+    if (over_pow >= 0) info->min_pow_difficulty = over_pow;
+    if (over_lower >= 0) info->created_at_lower_limit = over_lower;
+    if (over_upper >= 0) info->created_at_upper_limit = over_upper;
     return true;
 }
 
-/* Environment / command-line values override the config file. */
-static bool apply_config(const char *service_url, int min_pow, int lower_limit, int upper_limit) {
+/* The settings read once, at startup (ng_config_keep_startup lists them). */
+static bool apply_startup(void) {
     ng_relay_info_t *info = &cfg.info;
-    if (service_url) snprintf(info->relay_url, sizeof(info->relay_url), "%s", service_url);
-    if (min_pow >= 0) info->min_pow_difficulty = min_pow;
-    if (lower_limit >= 0) info->created_at_lower_limit = lower_limit;
-    if (upper_limit >= 0) info->created_at_upper_limit = upper_limit;
     storage_set_sync_full(cfg.db_sync == NG_DB_SYNC_FULL);
     storage_set_max_mb(cfg.db_max_mb);
     storage_set_search(cfg.limits.search != 0);
@@ -78,9 +91,6 @@ static bool apply_config(const char *service_url, int min_pow, int lower_limit, 
                 ng_status_str(acq));
         return false;
     }
-    ng_limits_apply(&cfg.limits);
-    ng_relay_info_apply(info);
-    server_set_config(&cfg);
     if (!info->nip42 && info->nip43)
         fprintf(stderr, "warning: nip43 = 1 without nip42 = 1: NIP-43 join/leave requests are protected (\"-\") "
                         "events, which need AUTH, so no one can join\n");
@@ -112,13 +122,12 @@ static bool load_relay_key(void) {
         return false;
     }
     snprintf(info->self, sizeof(info->self), "%s", pk);
-    ng_relay_info_apply(info);
     return true;
 }
 
-/* Rate limits and bans (ratelimit.h). */
-static bool apply_policy(void) {
-    const ng_policy_t *p = &cfg.policy;
+/* Rate limits and bans (ratelimit.h): at startup and on every reload (the
+ * ban_file is re-read). On error the running policy stays. */
+static bool apply_policy(const ng_policy_t *p) {
     rl_config_t rc;
     memset(&rc, 0, sizeof(rc));
     rc.per_min[RL_EVENT_IP] = p->event_ip_per_min;         rc.burst[RL_EVENT_IP] = p->event_ip_burst;
@@ -142,6 +151,70 @@ static void sigint_handler(int sig) {
     server_stop();
 }
 
+/* One reload (the watcher thread): an invalid file or policy is rejected
+ * whole and the running config stays. */
+static void reload_config(void) {
+    static ng_config_t next;            /* the watcher thread's scratch */
+    if (!read_config(&next) || !apply_policy(&next.policy)) {
+        fprintf(stderr, "config reload: %s rejected, the running config stays\n", config_path);
+        return;
+    }
+    const ng_config_t *cur = ng_cfg();
+    if (!next.info.self[0]) memcpy(next.info.self, cur->info.self, sizeof next.info.self); /* from the key */
+    bool restart = ng_config_keep_startup(&next, cur);
+    if (memcmp(&next, cur, sizeof next) == 0 && !restart) return;
+    if (!ng_config_publish(&next)) { fprintf(stderr, "config reload: out of memory, the running config stays\n"); return; }
+    fprintf(stderr, "config reload: applied %s%s\n", config_path,
+            restart ? " (changed startup-only keys take effect at the next start)" : "");
+}
+
+/* Reload on SIGHUP, and (config_reload = 1) when the file's mtime, size or
+ * inode changes: checked once a second, a stat(2) each time. */
+static ng_atomic_bool watch_hup, watch_stop;
+static pthread_t watch_th;
+static bool watch_started;
+
+static void sighup_handler(int sig) { (void) sig; ng_atomic_store(&watch_hup, true); }
+
+static bool same_file(const struct stat *a, const struct stat *b) {
+    return a->st_mtim.tv_sec == b->st_mtim.tv_sec && a->st_mtim.tv_nsec == b->st_mtim.tv_nsec &&
+           a->st_size == b->st_size && a->st_ino == b->st_ino;
+}
+
+static void *config_watch(void *arg) {
+    (void) arg;
+    struct stat last;
+    bool had = stat(config_path, &last) == 0;
+    const bool poll = ng_cfg()->config_reload != 0;
+    for (unsigned tick = 1; !ng_atomic_load(&watch_stop); tick++) {
+        struct timespec ts = { 0, 100 * 1000000L };
+        nanosleep(&ts, NULL);
+        bool hup = ng_atomic_exchange(&watch_hup, false), changed = false;
+        if (poll && tick % 10 == 0) {
+            struct stat st;
+            bool has = stat(config_path, &st) == 0;
+            changed = has != had || (has && !same_file(&st, &last));
+            had = has;
+            if (has) last = st;
+        }
+        if (hup || changed) reload_config();
+    }
+    return NULL;
+}
+
+static void watch_start(void) {
+    signal(SIGHUP, sighup_handler);
+    watch_started = pthread_create(&watch_th, NULL, config_watch, NULL) == 0;
+    if (!watch_started) fprintf(stderr, "warning: config reload watcher did not start\n");
+}
+
+static void watch_join(void) {
+    if (!watch_started) return;
+    ng_atomic_store(&watch_stop, true);
+    pthread_join(watch_th, NULL);
+    watch_started = false;
+}
+
 static bool init_storage(const char *db_path) {
     if (!crypto_init()) {
         fprintf(stderr, "Failed to initialize crypto\n");
@@ -161,6 +234,7 @@ static bool init_storage(const char *db_path) {
 }
 
 static void cleanup(void) {
+    watch_join();
     if (storage_ctx.deinit) {
         storage_ctx.deinit();
     }
@@ -171,8 +245,6 @@ static void cleanup(void) {
 int main(int argc, const char **argv) {
     const char *db_path = getenv("DATABASE_URL");
     const char *service_url = getenv("SERVICE_URL");
-    const char *config_path = "nostrogotho.conf";
-    bool config_required = false;
     int port = 7447;
     int min_pow = -1, lower_limit = -1, upper_limit = -1;     /* -1: from the config */
     const char *seg_export = NULL, *seg_verify = NULL, *seg_import = NULL, *seg_shard = NULL, *seg_expect = NULL;
@@ -199,7 +271,7 @@ int main(int argc, const char **argv) {
         } else if (strcmp(argv[i], "-service-url") == 0 && i + 1 < argc) {
             service_url = argv[++i];
         } else if (strcmp(argv[i], "--debug") == 0) {
-            server_set_debug(true);
+            relay_core_set_debug(true);
         } else if (strcmp(argv[i], "-min-pow") == 0 && i + 1 < argc) {
             if (!parse_int(argv[++i], &min_pow) || min_pow < 0) return 1;
         } else if (strcmp(argv[i], "-created-at-lower-limit") == 0 && i + 1 < argc) {
@@ -304,9 +376,10 @@ int main(int argc, const char **argv) {
     }
     if (seg_import) segment_import_request(seg_import, seg_expect);
 
-    if (!load_config(config_path, config_required)) return 1;
-    if (!apply_config(service_url && *service_url ? service_url : NULL, min_pow, lower_limit, upper_limit)) return 1;
-    if (!apply_policy()) return 1;
+    over_url = service_url && *service_url ? service_url : NULL;
+    over_pow = min_pow; over_lower = lower_limit; over_upper = upper_limit;
+    if (!read_config(&cfg) || !apply_startup() || !apply_policy(&cfg.policy)) return 1;
+    if (!ng_config_publish(&cfg)) return 1;
 
     /* Every thread started from here on inherits SIGINT/SIGTERM blocked;
      * ngws_server_run unblocks them in this thread once its loop threads
@@ -321,9 +394,10 @@ int main(int argc, const char **argv) {
         return 1;
     }
 
-    server_configure(&storage_ctx, ng_relay_info.relay_url, ng_relay_info.min_pow_difficulty,
-                     (time_t) ng_relay_info.created_at_lower_limit, (time_t) ng_relay_info.created_at_upper_limit);
+    if (!ng_config_publish(&cfg)) { cleanup(); return 1; }   /* with relay_self from the key */
+    relay_core_configure(&storage_ctx);
     if (!acquire_prepare(&cfg.acquire)) { cleanup(); return 1; }
+    watch_start();
     const bool result = server_run(port);
     cleanup();
     return result ? 0 : 1;

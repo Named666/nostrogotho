@@ -580,9 +580,9 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
     if (!nip_event_has_tag(ev, "h", NULL)) return true;
     const char *relay_pk = crypto_relay_pubkey();
     if (relay_pk && !strcmp(ev->pubkey, relay_pk)) return true;
-    if (ng_relay_info.group_max_age > 0 && ev->created_at < time(NULL) - ng_relay_info.group_max_age) {
+    if (ng_info()->group_max_age > 0 && ev->created_at < time(NULL) - ng_info()->group_max_age) {
         snprintf(reason, rs, "invalid: late publication; events to a group must be at most %d s old",
-                 ng_relay_info.group_max_age);
+                 ng_info()->group_max_age);
         return false;
     }
     prev_t pv = { true, 0 };
@@ -669,9 +669,9 @@ static void restore_ts(const event_t *ev, void *arg) {
     free(gid);
 }
 
-static void init(const relay_config_t *config, void *ctx) {
+static void init(storage_context_t *storage, void *ctx) {
     (void) ctx;
-    store = config->storage;
+    store = storage;
     enabled = crypto_relay_pubkey() != NULL && store && store->scan_kinds && store->delete_by_tag;
     if (!enabled) return;
     static const int kinds[] = { 9007, 9000, 9001, 9002, 9008, 9009, 9010 };

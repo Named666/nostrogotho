@@ -1,11 +1,10 @@
-#include <string.h>
-#include <stdlib.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "crypto.h"
+#include "ng_config.h"
 #include "nip_event.h"
 #include "nip_plugin.h"
-#include <stdio.h>
-#include <stdlib.h>
 
 /* ============================================================================
  * NIP-13: Proof of Work
@@ -20,12 +19,10 @@
  * target difficulty is something all honest miners should be ok with").
  *
  * Enforcement is a plugin publish-policy hook (same architecture as NIP-40):
- * when the relay is configured with min_pow_difficulty > 0, every EVENT must
+ * when the running config has min_pow_difficulty > 0, every EVENT must
  * present at least that many leading zero bits before it is dispatched.
  * Removing nip13.c from the build removes PoW enforcement with it.
  * ============================================================================ */
-
-static int nip13_min_difficulty;
 
 /* nip13_committed_target - Return the nonce tag's committed target difficulty,
  * or 0 when the event does not commit to one. */
@@ -61,21 +58,17 @@ static int nip13_committed_target(const event_t *event) {
  * were.
  * ============================================================================ */
 
-static void nip13_plugin_init(const relay_config_t *config, void *ctx) {
-    (void) ctx;
-    nip13_min_difficulty = config->min_pow_difficulty;
-}
-
 static bool nip13_accept_publish(relay_conn_t *connection,
                                  const event_t *event,
                                  char *reason, size_t reason_size,
                                  void *ctx) {
     (void) connection;
     (void) ctx;
-    if (nip13_min_difficulty <= 0) return true;
+    const int min_difficulty = ng_info()->min_pow_difficulty;
+    if (min_difficulty <= 0) return true;
 
     int committed = nip13_committed_target(event);
-    int required = committed > nip13_min_difficulty ? committed : nip13_min_difficulty;
+    int required = committed > min_difficulty ? committed : min_difficulty;
     int bits = count_leading_zero_bits(event->id);
     if (bits >= required) return true;
 
@@ -85,7 +78,6 @@ static bool nip13_accept_publish(relay_conn_t *connection,
 
 static nip_plugin_t nip13_plugin = {
     .name = "nip13",
-    .init = nip13_plugin_init,
     .accept_publish = nip13_accept_publish,
 };
 

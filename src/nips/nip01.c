@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdarg.h>
 
 /* ============================================================================
  * NIP-01: Basic Protocol Flow, Events and Signatures
@@ -45,74 +46,41 @@ static bool plugin_listens_for(const nip_plugin_t *plugin, int kind) {
     return false;
 }
 
-/* Stateless, CPU-bound checks (id/sig, size, timestamps). Safe to
- * run on any worker thread; never touches storage. */
-nip01_process_result_t nip01_precheck_event(
-    const event_t *event,
-    size_t max_content_length,
-    time_t created_at_lower_limit,
-    time_t created_at_upper_limit,
-    int min_pow_difficulty) {
+/* A rejection with a formatted OK message. */
+static nip01_process_result_t rejectf(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static nip01_process_result_t rejectf(const char *fmt, ...) {
+    nip01_process_result_t r = {0};
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(r.response_msg, sizeof(r.response_msg), fmt, ap);
+    va_end(ap);
+    return r;
+}
 
-    (void) min_pow_difficulty; /* PoW is enforced by the nip13 plugin hook. */
-    nip01_process_result_t result = {0};
-    
-    if (!event) {
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg),
-                "error: invalid event");
-        return result;
-    }
-    
-    /* Step 1: size caps (cheap, before any hashing). */
-    if (max_content_length > 0 && event->content_len > max_content_length) {
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg),
-                "invalid: content is longer than %zu bytes", max_content_length);
-        return result;
-    }
-    if (json_serialized_event_size(event) > ng_limits.max_event_size) {
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg),
-                "invalid: event is larger than %zu bytes", ng_limits.max_event_size);
-        return result;
-    }
-
-    if (json_event_tag_count(event) > (size_t) ng_limits.max_event_tags) {
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg),
-                "invalid: more than %d tags", ng_limits.max_event_tags);
-        return result;
-    }
-
-    /* Step 2: Validate event (ID, signature) */
+/* Stateless, CPU-bound checks (sizes, id/sig, created_at window) against
+ * the running limits. Safe on any worker thread; never touches storage.
+ * PoW is the nip13 plugin's accept_publish hook. */
+nip01_process_result_t nip01_precheck_event(const event_t *event) {
+    const ng_config_t *cfg = ng_cfg();
+    const ng_limits_t *lim = &cfg->limits;
+    if (!event) return rejectf("error: invalid event");
+    if (lim->max_content_length > 0 && event->content_len > lim->max_content_length)
+        return rejectf("invalid: content is longer than %zu bytes", lim->max_content_length);
+    if (json_serialized_event_size(event) > lim->max_event_size)
+        return rejectf("invalid: event is larger than %zu bytes", lim->max_event_size);
+    if (json_event_tag_count(event) > (size_t) lim->max_event_tags)
+        return rejectf("invalid: more than %d tags", lim->max_event_tags);
     switch (check_event_status(event)) {
     case CHECK_EVENT_OK: break;
-    case CHECK_EVENT_BAD_ID:
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg), "invalid: event id does not match the event hash");
-        return result;
-    case CHECK_EVENT_BAD_SIG:
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg), "invalid: bad signature");
-        return result;
-    default:
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg), "invalid: malformed event");
-        return result;
+    case CHECK_EVENT_BAD_ID: return rejectf("invalid: event id does not match the event hash");
+    case CHECK_EVENT_BAD_SIG: return rejectf("invalid: bad signature");
+    default: return rejectf("invalid: malformed event");
     }
-    
-    /* Step 3: Check timestamp limits */
-    time_t now = time(NULL);
-    if ((created_at_lower_limit && event->created_at < now - created_at_lower_limit) ||
-        (created_at_upper_limit && event->created_at > now + created_at_upper_limit)) {
-        result.accepted = false;
-        snprintf(result.response_msg, sizeof(result.response_msg),
-                "invalid: created_at is out of the acceptable range");
-        return result;
-    }
-    result.accepted = true;
-    return result;
+    const time_t now = time(NULL), lo = cfg->info.created_at_lower_limit, hi = cfg->info.created_at_upper_limit;
+    if ((lo && event->created_at < now - lo) || (hi && event->created_at > now + hi))
+        return rejectf("invalid: created_at is out of the acceptable range");
+    nip01_process_result_t ok = {0};
+    ok.accepted = true;
+    return ok;
 }
 
 /* Kind dispatch (may read/write storage). With the uSockets backend this runs

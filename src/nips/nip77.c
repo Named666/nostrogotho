@@ -79,7 +79,7 @@ static void slot_free(sync_slot_t *s, unsigned long long gen) {
 /* Claim a free slot (or reclaim one idle past sync_idle_secs): BUSY, its
  * generation in *gen; -1 when every slot is in use. */
 static int slot_claim(unsigned long long *gen) {
-    int n = ng_limits.sync_max_sessions < SYNC_SLOTS_MAX ? ng_limits.sync_max_sessions : SYNC_SLOTS_MAX;
+    int n = ng_lim()->sync_max_sessions < SYNC_SLOTS_MAX ? ng_lim()->sync_max_sessions : SYNC_SLOTS_MAX;
     for (int i = 0; i < n; i++) {
         unsigned long long w = ng_atomic_load(&slots[i].word);
         if (W_ST(w) == S_FREE && cas_strong(&slots[i], w, W(W_GEN(w), S_BUSY))) { *gen = W_GEN(w); return i; }
@@ -87,7 +87,7 @@ static int slot_claim(unsigned long long *gen) {
     long long now = (long long) time(NULL);
     for (int i = 0; i < n; i++) {
         unsigned long long w = ng_atomic_load(&slots[i].word);
-        if (W_ST(w) != S_IDLE || now - ng_atomic_load(&slots[i].last) < ng_limits.sync_idle_secs) continue;
+        if (W_ST(w) != S_IDLE || now - ng_atomic_load(&slots[i].last) < ng_lim()->sync_idle_secs) continue;
         if (!cas_strong(&slots[i], w, W(W_GEN(w), S_BUSY))) continue;
         neg_storage_free(&slots[i].st);              /* the old owner sees the new generation */
         *gen = W_GEN(w) + 1;
@@ -190,9 +190,9 @@ static bool step(relay_conn_t *c, const char *sub, sync_slot_t *s, const char *h
 static void neg_open(relay_conn_t *c, json_value_t *v, size_t count) {
     const char *sub = json_array_get_string(v, count, 1);
     const char *hex = json_array_get_string(v, count, 3);
-    if (!sub || !*sub || strlen(sub) > (size_t) ng_limits.max_subid_length) { send_err(c, sub ? sub : "", "invalid: subscription id must be 1 to max_subid_length characters"); return; }
+    if (!sub || !*sub || strlen(sub) > (size_t) ng_lim()->max_subid_length) { send_err(c, sub ? sub : "", "invalid: subscription id must be 1 to max_subid_length characters"); return; }
     if (count != 4 || v[2].type != JSON_TYPE_OBJECT || !hex) { send_err(c, sub, "invalid: expected [\"NEG-OPEN\", <sub>, <filter>, <hex message>]"); return; }
-    if (!ng_limits.sync_enabled) { send_err(c, sub, "blocked: negentropy sync is disabled on this relay"); return; }
+    if (!ng_lim()->sync_enabled) { send_err(c, sub, "blocked: negentropy sync is disabled on this relay"); return; }
     sync_conn_t *sc = conn_state(c, true);
     if (!sc) { send_err(c, sub, "error: out of memory"); return; }
     int i = find_sub(sc, sub);
@@ -205,11 +205,11 @@ static void neg_open(relay_conn_t *c, json_value_t *v, size_t count) {
     sync_slot_t *s = &slots[si];
     neg_storage_init(&s->st);
     scan_ctx_t x = { &s->st, false };
-    const char *why = relay_core_scan(c, v[2].value.string_val, (size_t) ng_limits.sync_max_items, scan_add, &x);
+    const char *why = relay_core_scan(c, v[2].value.string_val, (size_t) ng_lim()->sync_max_items, scan_add, &x);
     if (!why && x.oom) why = "error: out of memory";
     if (why) { slot_free(s, gen); send_err(c, sub, why); return; }
     neg_storage_seal(&s->st);
-    uint64_t fl = (uint64_t) ng_limits.sync_frame_limit;
+    uint64_t fl = (uint64_t) ng_lim()->sync_frame_limit;
     if (fl && fl < 4096) fl = 4096;                  /* the protocol minimum */
     if (!neg_init(&s->ne, &s->st, fl, &why)) { slot_free(s, gen); send_err(c, sub, "error: sync unavailable"); return; }
     if (!(sc->sub[i] = string_dup(sub))) { slot_free(s, gen); send_err(c, sub, "error: out of memory"); return; }

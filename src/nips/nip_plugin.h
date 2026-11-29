@@ -37,30 +37,15 @@
  *                                so plugin globals need their own locking
  *                                or per-connection slots (relay_conn_*_slot)
  *   kind on_event handlers, timer the single writer thread (storage writes)
- *   info_document                main thread, once, before serving
- * Ownership: hook arguments are borrowed for the call; build_count returns
- * a malloc'd string the core frees.
+ *   info_document                any loop thread (an HTTP request); returns
+ *                                a malloc'd string the core frees
+ * Ownership: hook arguments are borrowed for the call; build_count and
+ * info_document return malloc'd strings the core frees.
+ * Configuration: hooks read the running config with ng_cfg() / ng_lim() /
+ * ng_info() (ng_config.h) when they need it, never a copy taken at init:
+ * a reload replaces it while connections stay open.
  * ============================================================================
  */
-
-/* Runtime relay configuration handed to every plugin's init() hook. */
-typedef struct {
-    const char *service_url;
-    storage_context_t *storage;
-    int max_message_length;
-    int max_subscriptions;
-    int max_filters;
-    int max_subid_length;
-    int max_event_tags;
-    int max_content_length;
-    int min_pow_difficulty;
-    int max_limit;
-    int default_limit;
-    time_t created_at_lower_limit;
-    time_t created_at_upper_limit;
-    bool auth_required;
-    bool restricted_writes;     /* writes limited (e.g. ban lists, NIP-43) */
-} relay_config_t;
 
 /* Maximum number of event-kind ranges a single plugin may listen for. */
 #define NIP_PLUGIN_MAX_KIND_RANGES 4
@@ -93,8 +78,10 @@ typedef struct nip_plugin {
      * wins; if every matching listener rejects, the event is rejected. */
     nip01_event_listener_t on_event;
 
-    /* Called once during server_configure() with the relay's runtime config. */
-    void (*init)(const relay_config_t *config, void *ctx);
+    /* Called once before serving (relay_core_configure) with the storage
+     * backend. Settings are read where they are used, from ng_cfg(): a
+     * config reload then reaches the plugin without a hook. */
+    void (*init)(storage_context_t *storage, void *ctx);
 
     /* Connection lifecycle (e.g. NIP-42 sends its AUTH challenge here). */
     void (*on_connect)(relay_conn_t *connection, void *ctx);
@@ -140,8 +127,9 @@ typedef struct nip_plugin {
     void (*timer)(storage_context_t *storage, void *ctx);
     unsigned timer_interval_ms;
 
-    /* NIP-11 relay information document (HTTP, Accept: application/nostr+json). */
-    const char *(*info_document)(void *ctx);
+    /* NIP-11 relay information document (HTTP, Accept: application/nostr+json),
+     * rendered from the running config; malloc'd, the caller frees. */
+    char *(*info_document)(void *ctx);
 
     struct nip_plugin *next;
 } nip_plugin_t;
@@ -153,8 +141,8 @@ void nip_plugin_register(nip_plugin_t *plugin);
 /* Head of the registration list (in registration order). */
 nip_plugin_t *nip_plugins(void);
 
-/* Invoke every plugin's init() hook. Called by server_configure(). */
-void nip_plugins_init(const relay_config_t *config);
+/* Invoke every plugin's init() hook. Called by relay_core_configure(). */
+void nip_plugins_init(storage_context_t *storage);
 
 /* Convenience senders plugins may use instead of hand-rolling JSON. */
 void nip_plugin_send_json(relay_conn_t *connection, const char *json);

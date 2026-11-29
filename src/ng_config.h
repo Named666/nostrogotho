@@ -20,6 +20,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "ng_status.h"
+#include "platform/ng_atomic.h"
 
 #define NG_MAX_IO_LOOPS 64      /* io_threads upper bound */
 #define NG_MAX_WORKERS  64      /* workers upper bound (== RELAY_MAX_SHARDS) */
@@ -165,12 +166,6 @@ bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
 #define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
 #define NG_VERSION      "0.2.0"
 
-/* The process-wide limits: compiled-in defaults until ng_limits_apply()
- * runs at startup (before any thread starts); read-only afterwards. */
-extern ng_limits_t ng_limits;
-void ng_limits_defaults(ng_limits_t *l);
-void ng_limits_apply(const ng_limits_t *l);
-
 typedef struct {
     ng_db_sync_t db_sync;       /* db_sync: full (default) | normal */
     int db_max_mb;              /* db_max_mb: database size cap in MiB (0 = unlimited); past it EVENT -> OK false "error: storage full" */
@@ -185,6 +180,7 @@ typedef struct {
     int read_pause;             /* read_pause: over budget, queue up to N per conn and pause reads (0: shed) */
     int stats_log_secs;         /* stats_log_secs: log a live "stats:" line every N s (0 = off) */
     int metrics;                /* metrics: 1 = serve Prometheus text at GET /metrics (default 0) */
+    int config_reload;          /* config_reload: 1 = re-read the file when it changes (default); SIGHUP always */
     ng_limits_t limits;         /* protocol limits (see ng_limits_t) */
     ng_relay_info_t info;       /* identity and policy (see ng_relay_info_t) */
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */
@@ -192,10 +188,29 @@ typedef struct {
     int projections;            /* projections: social projections without acquire (1); acquire = 1 implies on */
 } ng_config_t;
 
-/* Process-wide relay info, like ng_limits: set once at startup. */
-extern ng_relay_info_t ng_relay_info;
-void ng_relay_info_defaults(ng_relay_info_t *info);
-void ng_relay_info_apply(const ng_relay_info_t *info);
+/* The running configuration: one immutable snapshot. ng_config_publish()
+ * replaces it whole (at startup, then on every reload); readers load it once
+ * per operation with ng_cfg() / ng_lim() / ng_info() and never write
+ * through it. Defaults until the first publish. */
+extern ng_atomic_ptr ng_config_cur;
+static inline const ng_config_t *ng_cfg(void) {
+    return (const ng_config_t *) ng_atomic_load_explicit(&ng_config_cur, NG_MO_ACQUIRE);
+}
+static inline const ng_limits_t *ng_lim(void) { return &ng_cfg()->limits; }
+static inline const ng_relay_info_t *ng_info(void) { return &ng_cfg()->info; }
+
+/* Copy *cfg, apply the cross-key rules (default_limit <= max_limit,
+ * max_event_size <= max_message_length) and make the copy current. A
+ * replaced snapshot is never freed (a reader may still hold it; reloads
+ * are rare). Call from one thread at a time. false on OOM (the current one
+ * stays). */
+bool ng_config_publish(const ng_config_t *cfg);
+
+/* Settings read once at startup (threads, budgets, storage, indexes,
+ * acquire, identity keys): copy them from cur into next so a reload keeps
+ * the running values. true if any of them differed (the reload reports
+ * that a restart is needed for those). */
+bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur);
 
 /* Fill *cfg with the defaults (db_sync full, 4M / 1G / 16M budgets,
  * writer queue 65536, 1024 pending per connection, everything else auto). */

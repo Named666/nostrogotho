@@ -84,7 +84,7 @@ static void remove_member(const char *pk) {
 static bool code_ok(const char *code) {
     if (!code || !*code) return false;
     size_t n = strlen(code);
-    for (const char *p = ng_relay_info.invite_codes; *p;) {
+    for (const char *p = ng_info()->invite_codes; *p;) {
         while (*p == ',' || *p == ' ') p++;
         const char *e = p;
         while (*e && *e != ',') e++;
@@ -153,7 +153,7 @@ static nip01_process_result_t on_event(relay_conn_t *c, const event_t *ev, stora
         else if (!emit(8000, ev->pubkey) || !emit(13534, NULL)) r = nip_plugin_reject("error: could not publish the member list");
         else {
             char msg[300];
-            const char *url = ng_relay_info.relay_url[0] ? ng_relay_info.relay_url : (relay_url ? relay_url : "this relay");
+            const char *url = ng_info()->relay_url[0] ? ng_info()->relay_url : (relay_url ? relay_url : "this relay");
             snprintf(msg, sizeof msg, "info: welcome to %s!", url);
             r = ok_quiet(msg);
         }
@@ -181,8 +181,8 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
         snprintf(reason, rs, "blocked: relay membership events are published by this relay only");
         return false;
     }
-    if (!ng_relay_info.members_only || ev->kind == 28934 || ev->kind == 28936) return true;
-    if (ng_relay_info.pubkey[0] && !strcmp(ev->pubkey, ng_relay_info.pubkey)) return true;
+    if (!ng_info()->members_only || ev->kind == 28934 || ev->kind == 28936) return true;
+    if (ng_info()->pubkey[0] && !strcmp(ev->pubkey, ng_info()->pubkey)) return true;
     pthread_rwlock_rdlock(&lock);
     bool ok = is_member(ev->pubkey);
     pthread_rwlock_unlock(&lock);
@@ -208,12 +208,11 @@ static void load_list(const event_t *ev, void *arg) {
     }
 }
 
-static void init(const relay_config_t *config, void *ctx) {
+static void init(storage_context_t *store, void *ctx) {
     (void) ctx;
-    storage_context_t *store = config->storage;
     const char *self = crypto_relay_pubkey();
-    enabled = ng_relay_info.nip43 && self && store && store->scan_kinds;
-    if (ng_relay_info.nip43 && !self) fprintf(stderr, "nip43: needs relay_secret_key_file; disabled\n");
+    enabled = ng_info()->nip43 && self && store && store->scan_kinds;
+    if (ng_info()->nip43 && !self) fprintf(stderr, "nip43: needs relay_secret_key_file; disabled\n");
     if (!enabled) return;
     static const int kinds[] = { 13534 };
     load_t l = { self };

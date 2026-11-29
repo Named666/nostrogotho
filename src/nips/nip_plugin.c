@@ -8,7 +8,7 @@
  *
  * A simple intrusive linked list. Registration happens from per-module
  * constructors, which run before main() on MinGW/GCC, so by the time
- * server_configure() runs the full set of compiled-in plugins is known.
+ * relay_core_configure() runs the full set of compiled-in plugins is known.
  *
  * nip_plugin_register() is the single registration entry point: it links the
  * plugin into the registry AND wires any declared kinds into the NIP-01
@@ -28,9 +28,9 @@ nip_plugin_t *nip_plugins(void) {
     return registry;
 }
 
-void nip_plugins_init(const relay_config_t *config) {
+void nip_plugins_init(storage_context_t *storage) {
     for (nip_plugin_t *plugin = registry; plugin; plugin = plugin->next) {
-        if (plugin->init) plugin->init(config, plugin->ctx);
+        if (plugin->init) plugin->init(storage, plugin->ctx);
     }
 }
 

@@ -18,7 +18,7 @@ The key idea: **one plugin, one registration call, one constructor**. A plugin d
 The fastest way to create a new plugin is to copy the scaffold:
 
 ```bash
-cp src/nips/nip_template.c src/nips/nipxx.c
+cp docs/nip_template.c src/nips/nipxx.c
 ```
 
 Then rename every `nip_xx_` / `nipXX` symbol to your NIP number, fill in the hooks you need, and rebuild. The build tool globs `src/nips/*.c`, so the file is compiled in automatically — no edits to the build script or `server.c` are needed.
@@ -38,14 +38,14 @@ Create a new file in `src/nips/` with the naming convention `nipXX.c` (e.g., `ni
 
 // Per-plugin state (instead of file-scope static globals)
 typedef struct {
-    const char *service_url;
+    storage_context_t *storage;
 } nipxx_state_t;
 
 static nipxx_state_t nipxx_state;
 
 // Kind listener: called for every event whose kind is in plugin.kinds[]
 static nip01_process_result_t nipxx_on_event(
-    struct mg_connection *connection,
+    relay_conn_t *connection,
     const event_t *event,
     storage_context_t *storage,
     const char *relay_url) {
@@ -57,10 +57,12 @@ static nip01_process_result_t nipxx_on_event(
     return nip_plugin_store_and_broadcast(storage, event);
 }
 
-// Plugin initialization function
-void nipxx_init(const relay_config_t *config, void *ctx) {
+// Called once at startup. Read settings live in the hooks with ng_cfg(),
+// ng_lim() and ng_info() (ng_config.h): the config file reloads while the
+// relay runs, so do not copy settings here.
+static void nipxx_init(storage_context_t *storage, void *ctx) {
     nipxx_state_t *state = (nipxx_state_t *) ctx;
-    state->service_url = config->service_url;
+    state->storage = storage;
 }
 
 // Plugin registration structure — the ONLY registration call needed
@@ -150,7 +152,7 @@ Kind listeners follow this signature:
 
 ```c
 nip01_process_result_t nipxx_on_event(
-    struct mg_connection *connection,
+    relay_conn_t *connection,
     const event_t *event,
     storage_context_t *storage,
     const char *relay_url);
@@ -178,7 +180,7 @@ Instead of hand-rolling the `nip01_process_result_t` struct, use the helpers fro
 
 ```c
 nip01_process_result_t nipxx_on_event(
-    struct mg_connection *connection,
+    relay_conn_t *connection,
     const event_t *event,
     storage_context_t *storage,
     const char *relay_url) {
@@ -213,7 +215,7 @@ __attribute__((constructor)) static void nipxx_register_at_startup(void) {
 }
 ```
 
-This is the **only** registration call a plugin needs. It runs before `main()` on MinGW/GCC, so the full plugin set is known by the time `server_configure()` runs.
+This is the **only** registration call a plugin needs. It runs before `main()` on MinGW/GCC, so the full plugin set is known by the time `relay_core_configure()` runs.
 
 ## Best Practices
 

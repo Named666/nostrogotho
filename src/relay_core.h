@@ -35,8 +35,9 @@
 
 #define RELAY_MAX_SHARDS 64
 
-void relay_core_configure(storage_context_t *storage, const char *relay_url,
-                          int min_pow, time_t lower_limit, time_t upper_limit);
+/* Before serving (main thread): the storage backend, then every plugin's
+ * init. Everything else comes from the running config (ng_cfg()). */
+void relay_core_configure(storage_context_t *storage);
 void relay_core_set_debug(bool enabled);
 
 void relay_core_on_open(relay_conn_t *conn);
@@ -44,8 +45,9 @@ void relay_core_on_open(relay_conn_t *conn);
 void relay_core_on_message(relay_conn_t *conn, char *payload, size_t len);
 void relay_core_on_close(relay_conn_t *conn);
 
-/* NIP-11 document (from the first plugin providing one) or NULL. */
-const char *relay_core_info_document(void);
+/* NIP-11 document from the first plugin providing one, rendered from the
+ * running config (malloc'd, the caller frees), or NULL. Any thread. */
+char *relay_core_info_document(void);
 
 /* Protocol counters since start (for the /metrics endpoint). */
 typedef struct {

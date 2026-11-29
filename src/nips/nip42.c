@@ -127,11 +127,9 @@ const char *nip42_authenticate(relay_conn_t *connection, const event_t *event,
  *   - on_connect / on_disconnect: challenge state per connection
  *   - on_message: consumes ["AUTH", <signed event>] messages
  *   - accept_publish: enforces the "-" (auth-required) tag policy
- * The relay URL (for the "relay" tag check) is captured from the shared
- * relay configuration during init().
+ * The relay URL (for the "relay" tag check) is relay_url of the running
+ * config.
  * ============================================================================ */
-
-static char nip42_service_url[256];
 
 /* NIP-42 (config nip42). 1 (default, as strfry and khatru): the challenge
  * is sent when something needs it - a refused restricted REQ/COUNT
@@ -141,14 +139,8 @@ static char nip42_service_url[256];
  * 0: off - AUTH is answered with a NOTICE, NIP-11 does not list 42, and
  * whatever needs an authenticated pubkey is refused with "restricted:" (a
  * client cannot fix it by authenticating) instead of "auth-required:". */
-bool nip42_enabled(void) { return ng_relay_info.nip42 != 0; }
+bool nip42_enabled(void) { return ng_info()->nip42 != 0; }
 const char *nip42_deny_prefix(void) { return nip42_enabled() ? "auth-required" : "restricted"; }
-
-static void nip42_plugin_init(const relay_config_t *config, void *ctx) {
-    (void) ctx;
-    snprintf(nip42_service_url, sizeof(nip42_service_url), "%s",
-             config->service_url ? config->service_url : "");
-}
 
 /* Sends this connection's challenge, creating it on first need; an open
  * (unanswered) challenge is re-sent unchanged so an AUTH already in flight
@@ -253,7 +245,7 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
         nip42_send_challenge(connection);              /* lazy mode: none was issued yet */
         why = "invalid: no challenge was issued yet; use the one just sent";
     } else {
-        why = nip42_authenticate(connection, &event, nip42_service_url, now);
+        why = nip42_authenticate(connection, &event, ng_info()->relay_url, now);
     }
     nip_plugin_send_status(connection, "OK", event.id, why == NULL, why ? why : "");
     event_release(&event);
@@ -263,7 +255,7 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
 static void nip42_plugin_on_connect(relay_conn_t *connection, void *ctx) {
     (void) ctx;
     char challenge[17];
-    if (ng_relay_info.nip42 != 2 || !nip42_open(connection, challenge)) return;
+    if (ng_info()->nip42 != 2 || !nip42_open(connection, challenge)) return;
     json_builder_t builder;
     json_builder_start(&builder);
     json_builder_append_string(&builder, "AUTH");
@@ -282,7 +274,6 @@ static void nip42_plugin_on_disconnect(relay_conn_t *connection, void *ctx) {
 
 static nip_plugin_t nip42_plugin = {
     .name = "nip42",
-    .init = nip42_plugin_init,
     .on_connect = nip42_plugin_on_connect,
     .on_disconnect = nip42_plugin_on_disconnect,
     .on_message = nip42_plugin_on_message,

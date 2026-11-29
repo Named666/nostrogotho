@@ -899,7 +899,7 @@ static void on_text(sess_t *s, const char *m, size_t n) {
 /* ------------------------------------------------------------ frames --- */
 static bool frames_feed(sess_t *s) {
     size_t off = 0;
-    size_t maxmsg = ng_limits.max_message_length;
+    size_t maxmsg = ng_lim()->max_message_length;
     while (off < s->rlen) {
         ws_frame_t f;
         ng_status_t r = ws_parse_header(s->rbuf + off, s->rlen - off, &f);

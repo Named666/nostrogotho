@@ -12,13 +12,11 @@
  * NIP-11: Relay Information Document
  *
  * The supported_nips list is derived from the NIPs actually wired into the
- * server, the identity fields from nostrogotho.conf (ng_relay_info) and the
- * limitation block from the runtime limits handed to init(). Keeping protocol claims next to their implementations
- * prevents the document from drifting out of sync with the code.
+ * server and every field from the running config (ng_cfg()), rendered per
+ * request (NIP-11 requests are rare), so a config reload shows at once.
+ * Keeping protocol claims next to their implementations prevents the
+ * document from drifting out of sync with the code.
  * ============================================================================ */
-
-/* Rendered once by init() (main thread, before serving); read-only after. */
-static char *information_document;
 
 /* NIPs implemented and wired into the request path:
  *   01 basic protocol, 09 deletion, 11 this document, 13 PoW,
@@ -57,8 +55,10 @@ static void key_list(json_builder_t *b, const char *key, const char *csv) {
     json_builder_end_array(b);
 }
 
-static char *render(const relay_config_t *c) {
-    const ng_relay_info_t *info = &ng_relay_info;
+char *nip11_render(void) {
+    const ng_config_t *cfg = ng_cfg();
+    const ng_relay_info_t *info = &cfg->info;
+    const ng_limits_t *lim = &cfg->limits;
     json_builder_t b;
     json_builder_start(&b);
     json_builder_start_object(&b);
@@ -72,10 +72,10 @@ static char *render(const relay_config_t *c) {
     json_builder_object_key(&b, "supported_nips");
     json_builder_start_array(&b);
     for (size_t i = 0; i < SUPPORTED_NIPS_COUNT; i++)
-        if ((supported_nips[i] != 50 || ng_limits.search) && (supported_nips[i] != 29 || crypto_relay_pubkey()) &&
-            (supported_nips[i] != 43 || (ng_relay_info.nip43 && ng_relay_info.nip42 && crypto_relay_pubkey())) &&
-            ((supported_nips[i] != 42 && supported_nips[i] != 17 && supported_nips[i] != 59) || ng_relay_info.nip42) &&
-            (supported_nips[i] != 77 || ng_limits.sync_enabled))
+        if ((supported_nips[i] != 50 || lim->search) && (supported_nips[i] != 29 || crypto_relay_pubkey()) &&
+            (supported_nips[i] != 43 || (info->nip43 && info->nip42 && crypto_relay_pubkey())) &&
+            ((supported_nips[i] != 42 && supported_nips[i] != 17 && supported_nips[i] != 59) || info->nip42) &&
+            (supported_nips[i] != 77 || lim->sync_enabled))
             json_builder_append_number(&b, supported_nips[i]);
     json_builder_end_array(&b);
     key_str(&b, "software", info->software);
@@ -88,20 +88,20 @@ static char *render(const relay_config_t *c) {
     key_list(&b, "language_tags", info->language_tags);
     key_list(&b, "tags", info->tags);
     json_builder_object_start_nested(&b, "limitation");
-    json_builder_object_key_number(&b, "max_message_length", c->max_message_length);
-    json_builder_object_key_number(&b, "max_subscriptions", c->max_subscriptions);
-    json_builder_object_key_number(&b, "max_filters", c->max_filters);
-    json_builder_object_key_number(&b, "max_limit", c->max_limit);
-    json_builder_object_key_number(&b, "max_subid_length", c->max_subid_length);
-    json_builder_object_key_number(&b, "max_event_tags", c->max_event_tags);
-    json_builder_object_key_number(&b, "max_content_length", c->max_content_length);
-    json_builder_object_key_number(&b, "min_pow_difficulty", c->min_pow_difficulty);
-    json_builder_object_key_bool(&b, "auth_required", c->auth_required);
+    json_builder_object_key_number(&b, "max_message_length", (long long) lim->max_message_length);
+    json_builder_object_key_number(&b, "max_subscriptions", lim->max_subscriptions);
+    json_builder_object_key_number(&b, "max_filters", lim->max_filters);
+    json_builder_object_key_number(&b, "max_limit", lim->max_limit);
+    json_builder_object_key_number(&b, "max_subid_length", lim->max_subid_length);
+    json_builder_object_key_number(&b, "max_event_tags", lim->max_event_tags);
+    json_builder_object_key_number(&b, "max_content_length", (long long) lim->max_content_length);
+    json_builder_object_key_number(&b, "min_pow_difficulty", info->min_pow_difficulty);
+    json_builder_object_key_bool(&b, "auth_required", false);
     json_builder_object_key_bool(&b, "payment_required", false);
-    json_builder_object_key_bool(&b, "restricted_writes", c->restricted_writes);
-    json_builder_object_key_number(&b, "created_at_lower_limit", (long long) c->created_at_lower_limit);
-    json_builder_object_key_number(&b, "created_at_upper_limit", (long long) c->created_at_upper_limit);
-    json_builder_object_key_number(&b, "default_limit", c->default_limit);
+    json_builder_object_key_bool(&b, "restricted_writes", info->nip43 && info->members_only);
+    json_builder_object_key_number(&b, "created_at_lower_limit", info->created_at_lower_limit);
+    json_builder_object_key_number(&b, "created_at_upper_limit", info->created_at_upper_limit);
+    json_builder_object_key_number(&b, "default_limit", lim->default_limit);
     json_builder_end_object(&b);
     json_builder_end_object(&b);
     const char *j = json_builder_finish(&b);         /* [{...}]: the builder wraps an array */
@@ -112,32 +112,18 @@ static char *render(const relay_config_t *c) {
     return out;
 }
 
-const char *nip11_information_document(void) {
-    return information_document ? information_document : "{}";
-}
-
 /* ============================================================================
- * Plugin registration
- *
- * NIP-11 consumes the relay's runtime configuration (populated by
- * server_configure() via the shared init hook) and serves the rendered
- * information document on HTTP requests with an appropriate Accept header.
+ * Plugin registration: the core serves this document on HTTP requests with
+ * an Accept: application/nostr+json header.
  * ============================================================================ */
 
-static void nip11_plugin_init(const relay_config_t *config, void *ctx) {
+static char *nip11_plugin_info_document(void *ctx) {
     (void) ctx;
-    free(information_document);
-    information_document = render(config);
-}
-
-static const char *nip11_plugin_info_document(void *ctx) {
-    (void) ctx;
-    return nip11_information_document();
+    return nip11_render();
 }
 
 static nip_plugin_t nip11_plugin = {
     .name = "nip11",
-    .init = nip11_plugin_init,
     .info_document = nip11_plugin_info_document,
 };
 

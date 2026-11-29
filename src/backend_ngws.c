@@ -72,19 +72,17 @@ NG_STATIC_ASSERT(NG_MAX_WORKERS == RELAY_MAX_SHARDS, workers_are_shards);
 NG_STATIC_ASSERT(RELAY_MAX_SHARDS <= 64 && NG_MAX_IO_LOOPS <= 64, masks_fit_64_bits);
 
 /* ------------------------------------------------------- runtime options --
- * Copied from the parsed config (server_set_config) before server_run();
- * read-only afterwards, so every thread may read it without
- * synchronization. NG_IO_THREADS / NG_WORKERS (environment) still override
- * the thread counts for benchmark scripts. */
+ * The startup-only settings (threads, budgets): copied from the running
+ * config when server_run starts and read-only afterwards, so every thread
+ * reads them without synchronization (a reload never changes these).
+ * NG_IO_THREADS / NG_WORKERS (environment) still override the thread
+ * counts for benchmark scripts. */
 static ng_config_t opt;
-static bool opt_set;                    /* else ng_config_defaults() */
 
 /* ---------------------------------------------------------------- state -- */
 static ngws_server_t *srv;              /* set once in server_run */
 static int n_shards = 1;                /* workers running; immutable while loops run */
 static ng_atomic_ullong next_conn_id = { 1 };   /* round-robin shard assignment */
-static char *info_doc;                  /* NIP-11 document, immutable while loops run */
-static size_t info_doc_len;
 static ng_atomic_llong stat_open_conns;
 static ng_atomic_ullong stat_shed_loop, stat_shed_core, stat_read_paused;
 static int n_io_loops;
@@ -201,7 +199,8 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
         }
         h = eol + 1;
     }
-    if (nostr_json && info_doc) ngws_http_respond(s, "200 OK", cors, "application/nostr+json", info_doc, info_doc_len);
+    char *doc = nostr_json ? relay_core_info_document() : NULL;   /* the running config, rendered now */
+    if (doc) { ngws_http_respond(s, "200 OK", cors, "application/nostr+json", doc, strlen(doc)); free(doc); }
     else {
         static const char msg[] = "nostrogotho relay: connect with a Nostr client (WebSocket)\n";
         ngws_http_respond(s, "200 OK", cors, "text/plain", msg, sizeof(msg) - 1);
@@ -311,7 +310,6 @@ static void on_close(ngws_socket_t *ws, int code) {
 }
 
 /* ----------------------------------------------------------------- run --- */
-void server_set_config(const ng_config_t *cfg) { opt = *cfg; opt_set = true; }
 
 /* stats_log_secs: one live line with the counters otherwise printed only at
  * shutdown (overload, response cache, on-demand fetch). Checkpoint thread. */
@@ -346,15 +344,13 @@ static long usable_cpus(void) {
 
 bool server_run(int port) {
     if (!relay_core_storage() || port < 1 || port > 65535) return false;
-    if (!opt_set) { ng_config_defaults(&opt); opt_set = true; }
+    opt = *ng_cfg();
     long ncpu = usable_cpus();
     int n_loops = env_int("NG_IO_THREADS", opt.io_threads ? opt.io_threads : IO_THREADS_AUTO(ncpu));
     int n_workers = env_int("NG_WORKERS", opt.workers ? opt.workers : (int) ncpu);
     if (n_loops > NG_MAX_IO_LOOPS) n_loops = NG_MAX_IO_LOOPS;
     if (n_workers > RELAY_MAX_SHARDS) n_workers = RELAY_MAX_SHARDS;
 
-    const char *doc = relay_core_info_document();
-    if (doc) { info_doc = strdup(doc); info_doc_len = info_doc ? strlen(info_doc) : 0; }
     signal(SIGPIPE, SIG_IGN);
     relay_core_set_publisher(ngb_writer_publish);
     if (acquire_fetch_enabled()) relay_core_set_fetcher(acquire_fetch);
@@ -373,7 +369,7 @@ bool server_run(int port) {
         ngws_config_t cfg; memset(&cfg, 0, sizeof(cfg));
         cfg.port = port;
         cfg.loops = n_loops;
-        cfg.max_payload = ng_limits.max_message_length;
+        cfg.max_payload = ng_lim()->max_message_length;
         cfg.max_backpressure = opt.conn_outbound_max;
         cfg.max_total_backlog = opt.total_outbound_max;
         cfg.listen_backlog = opt.listen_backlog;

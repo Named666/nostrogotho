@@ -139,8 +139,8 @@ char *qcache_key(const filter_t *f, size_t n, char mode, int hll_offset, size_t 
             }
             free(t);
         }
-        int lim = !x->limit_set ? ng_limits.default_limit
-                : x->limit < ng_limits.max_limit ? x->limit : ng_limits.max_limit;
+        int lim = !x->limit_set ? ng_lim()->default_limit
+                : x->limit < ng_lim()->max_limit ? x->limit : ng_lim()->max_limit;
         kb_num(&k, 's', (long long) x->since);
         kb_num(&k, 'u', (long long) x->until);
         kb_num(&k, 'l', lim);

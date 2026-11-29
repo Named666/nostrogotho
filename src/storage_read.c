@@ -79,7 +79,7 @@ event_t *ngdb_get_event_by_id(const char *id) {
     return ev;
 }
 
-/* Per-REQ complexity policy: ng_limits (max_filters, max_filter_items,
+/* Per-REQ complexity policy: ng_lim() (max_filters, max_filter_items,
  * max_req_authors, max_limit, default_limit), enforced by the protocol
  * layer when the REQ is parsed and re-checked here (defense in depth);
  * each filter compiles to one statement. */
@@ -446,7 +446,7 @@ static bool followers_target(const filter_t *f, uint8_t pk[32]) {
         f->kinds_count != 1 || f->kinds[0] != 3 || f->tags_count != 1) return false;
     const tag_t *t = &f->tags[0];
     if (t->count != 2 || !t->elements[0] || strcmp(t->elements[0], "p") != 0 || !t->elements[1] ||
-        strlen(t->elements[1]) != 64 || (size_t) ng_limits.max_event_tags > PJ_MAX_FOLLOWS) return false;
+        strlen(t->elements[1]) != 64 || (size_t) ng_lim()->max_event_tags > PJ_MAX_FOLLOWS) return false;
     for (int i = 0; i < 32; i++) {
         int v = 0;
         for (int k = 0; k < 2; k++) {
@@ -520,11 +520,11 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
     bool more = false;
     if (out_more) *out_more = false;
     if (do_count && out_count) *out_count = 0;
-    const size_t max_items = (size_t) ng_limits.max_filter_items;
-    if (filters_count > (size_t) ng_limits.max_filters) return NG_E_TOOBIG;
+    const size_t max_items = (size_t) ng_lim()->max_filter_items;
+    if (filters_count > (size_t) ng_lim()->max_filters) return NG_E_TOOBIG;
     size_t total_authors = 0;
     for (size_t f = 0; f < filters_count; f++) total_authors += filters[f].authors_count;
-    if (total_authors > (size_t) ng_limits.max_req_authors) return NG_E_TOOBIG;
+    if (total_authors > (size_t) ng_lim()->max_req_authors) return NG_E_TOOBIG;
 
     bool any_tags = false;
     for (size_t f = 0; f < filters_count; f++) any_tags |= filters[f].tags_count > 0;
@@ -546,8 +546,8 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
             total_count += n;
             continue;
         }
-        int limit = !filter->limit_set ? ng_limits.default_limit
-                  : filter->limit < ng_limits.max_limit ? filter->limit : ng_limits.max_limit;
+        int limit = !filter->limit_set ? ng_lim()->default_limit
+                  : filter->limit < ng_lim()->max_limit ? filter->limit : ng_lim()->max_limit;
         if (scan_mode) limit = scan_limit;
 
         char rname[32];
@@ -660,7 +660,7 @@ ng_status_t ngdb_scan_records(const filter_t *filter, size_t cap, send_records_c
  * offset + 1 on, plus one; each register keeps its maximum. */
 ng_status_t ngdb_count_hll(const filter_t *filter, int offset, int *out_count, uint8_t hll[256]) {
     if (!ngdb_conn || !filter || offset < 0 || offset > 30 || !out_count || !hll) return NG_E_INVALID;
-    const size_t max_items = (size_t) ng_limits.max_filter_items;
+    const size_t max_items = (size_t) ng_lim()->max_filter_items;
     if (filter->ids_count > max_items || filter->authors_count > max_items ||
         filter->kinds_count > max_items || filter->tags_count > max_items) return NG_E_TOOBIG;
     memset(hll, 0, 256);

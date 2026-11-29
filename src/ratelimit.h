@@ -12,8 +12,11 @@
  * nostrogotho.conf and the optional ban_file; lookups are lock-free binary
  * searches. IPv6 addresses are limited per /64.
  *
- * Threading: rl_configure runs single-threaded at startup; everything else
- * is safe from any thread.
+ * Threading: rl_configure from one thread at a time (startup, config
+ * reload); it builds a new state and publishes it whole, so every other
+ * call is safe from any thread, also during a reconfigure. A failed
+ * rl_configure leaves the running state unchanged. rl_shutdown only after
+ * every other thread stopped.
  */
 #ifndef RATELIMIT_H_
 #define RATELIMIT_H_

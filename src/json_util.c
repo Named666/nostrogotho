@@ -785,16 +785,16 @@ bool json_parse_filter_why(const char *json_str, filter_t *filter, const char **
         if (listy && (value.len < 2 || value.buf[0] != '[')) {
             *why = "invalid: filter values must be arrays";
             ok = false;
-        } else if (listy && jl_count(value) > (size_t) ng_limits.max_filter_items) {
+        } else if (listy && jl_count(value) > (size_t) ng_lim()->max_filter_items) {
             *why = "error: too many values in one filter field (see NIP-11 limitation)";
             ok = false;
         } else if (strcmp(field, "ids") == 0) {
             release_strings(filter->ids, filter->ids_count, false);     /* a repeated key: last wins */
-            ok = parse_string_array(value, &filter->ids, &filter->ids_count, (size_t) ng_limits.max_filter_items, true, false);
+            ok = parse_string_array(value, &filter->ids, &filter->ids_count, (size_t) ng_lim()->max_filter_items, true, false);
             if (!ok) *why = "invalid: ids must be 64-character lowercase hex";
         } else if (strcmp(field, "authors") == 0) {
             release_strings(filter->authors, filter->authors_count, filter->authors_interned);
-            ok = parse_string_array(value, &filter->authors, &filter->authors_count, (size_t) ng_limits.max_filter_items, true, true);
+            ok = parse_string_array(value, &filter->authors, &filter->authors_count, (size_t) ng_lim()->max_filter_items, true, true);
             filter->authors_interned = ok;
             if (!ok) *why = "invalid: authors must be 64-character lowercase hex";
         } else if (strcmp(field, "kinds") == 0) {
@@ -805,7 +805,7 @@ bool json_parse_filter_why(const char *json_str, filter_t *filter, const char **
                 char *number_text, *end = NULL;
                 long kind;
                 int *resized;
-                if (array_key.buf != NULL || filter->kinds_count >= (size_t) ng_limits.max_filter_items) { ok = false; break; }
+                if (array_key.buf != NULL || filter->kinds_count >= (size_t) ng_lim()->max_filter_items) { ok = false; break; }
                 number_text = copy_json_value(array_value.buf, array_value.buf + array_value.len);
                 if (!number_text) { ok = false; break; }
                 kind = strtol(number_text, &end, 10);

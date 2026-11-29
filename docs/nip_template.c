@@ -1,8 +1,10 @@
 /* ============================================================================
- * NIP-XX Template — copy this file to create a new NIP plugin.
+ * NIP-XX Template — copy this file to src/nips/ to create a new NIP plugin.
+ * (It lives in docs/ so it is never linked: a registered template would
+ * handle kind 1.) tools/strict_check.sh still compiles it.
  *
  * A plugin is a self-contained module in src/nips/. It links itself into the
- * relay purely by being compiled: the build tool globs src/nips/*.c, and the
+ * relay purely by being compiled: the build compiles every .c in src/nips/, and the
  * __attribute__((constructor)) below registers the plugin at startup.
  *
  * To create a new NIP:
@@ -16,9 +18,9 @@
  * ============================================================================
  */
 
-#include "nip_plugin.h"
-#include "nip01.h"
-#include "nip_event.h"
+#include "nips/nip_plugin.h"
+#include "nips/nip01.h"
+#include "nips/nip_event.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -32,8 +34,8 @@
  */
 
 typedef struct {
-    const char *service_url;   /* captured from relay_config_t in init() */
-    int some_counter;          /* example state */
+    storage_context_t *storage; /* captured in init() */
+    int some_counter;           /* example state */
 } nip_xx_state_t;
 
 static nip_xx_state_t nip_xx_state;
@@ -77,10 +79,12 @@ static nip01_process_result_t nip_xx_on_event(
  * ============================================================================
  */
 
-/* Called once during server_configure() with the relay's runtime config. */
-static void nip_xx_init(const relay_config_t *config, void *ctx) {
+/* Called once at startup (relay_core_configure). Read settings live with
+ * ng_cfg() / ng_lim() / ng_info() in the hooks instead of copying them
+ * here: the config file reloads while the relay runs. */
+static void nip_xx_init(storage_context_t *storage, void *ctx) {
     nip_xx_state_t *state = (nip_xx_state_t *) ctx;
-    state->service_url = config->service_url;
+    state->storage = storage;
 }
 
 /* Connection opened / closed (e.g. NIP-42 sends its AUTH challenge here). */
@@ -164,8 +168,9 @@ static void nip_xx_timer(storage_context_t *storage, void *ctx) {
     (void) ctx;
 }
 
-/* NIP-11 relay information document (HTTP, Accept: application/nostr+json). */
-static const char *nip_xx_info_document(void *ctx) {
+/* NIP-11 relay information document (HTTP, Accept: application/nostr+json):
+ * malloc'd JSON (the caller frees it), or NULL for none. */
+static char *nip_xx_info_document(void *ctx) {
     (void) ctx;
     return NULL;
 }
@@ -184,7 +189,7 @@ static nip_plugin_t nip_xx_plugin = {
     .ctx = &nip_xx_state,
     .kinds = {
         NIP_PLUGIN_KIND(1),        /* listen for a single kind */
-        /* { 10000, 19999 },       /* or a range of kinds */
+        /* { 10000, 19999 },          or a range of kinds */
     },
     .kinds_count = 1,
     .on_event = nip_xx_on_event,

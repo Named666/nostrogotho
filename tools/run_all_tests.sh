@@ -17,6 +17,7 @@ run test_ws timeout 20 $PY test_ws.py
 kill -INT $P; wait $P 2>/dev/null; rm -f $DB*
 run dedupe env PY=$PY tools/run_dedupe_tests.sh ${1:-main}
 run config env RELAY_BIN=$B $PY tests/test_config.py
+run reload env RELAY_BIN=$B $PY tests/test_reload.py
 run nip13 env RELAY_BIN=$B $PY test_nip13.py
 run listen_backlog env RELAY_BIN=$B $PY tests/test_listen_backlog.py
 [ -f tests/test_overload.py ] && run overload env RELAY_BIN=$B $PY tests/test_overload.py

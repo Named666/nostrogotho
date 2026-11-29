@@ -19,7 +19,7 @@
 #define MAX_PUBKEY_SIZE 64      /* Public key (hex) */
 #define MAX_SIG_SIZE 128        /* Schnorr signature (hex) */
 #define MAX_TAG_ELEMENTS 256    /* Maximum elements in a single tag */
-/* Content, tag and event sizes are relay limits: ng_limits (ng_config.h). */
+/* Content, tag and event sizes are relay limits: ng_lim() (ng_config.h). */
 
 /* ============================================================================
  * event_t - Represents a single Nostr event

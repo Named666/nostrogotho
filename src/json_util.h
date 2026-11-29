@@ -305,7 +305,7 @@ void json_serialize_event(const event_t *event, json_builder_t *builder);
  * (excluding the enclosing ["EVENT", sub, ...] wrapper).
  *
  * Callers can use this to reject, before storing or broadcasting, any event
- * whose serialization exceeds the max_event_size limit (ng_limits).
+ * whose serialization exceeds the max_event_size limit (ng_lim()).
  */
 size_t json_serialized_event_size(const event_t *event);
 
