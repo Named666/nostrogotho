@@ -157,6 +157,15 @@ deleted rows while its own SELECT on the same connection was still walking
 the table, which SQLite may answer by skipping rows. Fixed in 1b94566
 (collect the ids, then delete); not yet re-run under the full gate.
 
+Gate O (21480d7) found a real bug in the idle trim: under ASan the relay
+crashed in glibc `malloc_trim` (sanitizers replace malloc, glibc's arenas
+stay uninitialised). Fixed in 6777bf3 (no trim in sanitizer builds) and
+5341fcb (runtime check: trim only when the bound `malloc` is glibc's
+`__libc_malloc`, so a preloaded jemalloc / mimalloc turns it off; verified
+with libjemalloc.so.2 → 0 trims, glibc → ~0.05 ms per trim). Gate P on
+6777bf3: every stage clean (gcc + clang strict 0 warnings, cppcheck, suite,
+ASan/UBSan suite + C tests with 0 reports, TSan suite with 0 reports).
+
 ## 6. What is left
 
 * Memory: the remaining ~300 B/conn is the uSockets socket (48 B) +
