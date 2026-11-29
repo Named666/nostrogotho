@@ -50,10 +50,6 @@ bool rl_enabled(rl_class_t c);
 bool rl_allow_at(rl_class_t c, const void *key, size_t len, uint64_t now_ns);
 bool rl_allow(rl_class_t c, const void *key, size_t len);
 
-/* The rate-limit key of a peer "ip:port" / "[v6]:port" / bare ip: 4 bytes
- * (IPv4) or the /64 prefix (IPv6). Returns its length, 0 if unparsable. */
-size_t rl_peer_key(const char *peer, unsigned char out[16]);
-
 /* The client address of a connection for rate limits and bans. When the
  * TCP peer is a trusted proxy, take the rightmost X-Forwarded-For entry
  * that is not itself a trusted proxy (all of them trusted: the leftmost;
@@ -66,6 +62,11 @@ bool rl_client_ip(const char *peer, const char *headers, size_t headers_len, cha
 bool rl_trusted_proxy(const char *addr);
 
 bool rl_pubkey_banned(const char *hex64);
-bool rl_peer_banned(const char *peer);
+/* Connections keep the parsed address, not the string. rl_parse_peer of
+ * "ip:port" / "[v6]:port" / bare ip -> 0 (unparsable), 4 (IPv4 in
+ * out[0..4), also for ::ffff:a.b.c.d) or 16 (IPv6);
+ * the rate-limit key is out[0..4) / out[0..8) (/64). */
+int rl_parse_peer(const char *peer, unsigned char out[16]);
+bool rl_ip_banned(const unsigned char ip[16], int len);
 
 #endif /* RATELIMIT_H_ */

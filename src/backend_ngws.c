@@ -82,7 +82,7 @@ static bool opt_set;                    /* else ng_config_defaults() */
 /* ---------------------------------------------------------------- state -- */
 static ngws_server_t *srv;              /* set once in server_run */
 static int n_shards = 1;                /* workers running; immutable while loops run */
-static ng_atomic_ullong next_conn_id = { 1 };
+static ng_atomic_ullong next_conn_id = { 1 };   /* round-robin shard assignment */
 static char *info_doc;                  /* NIP-11 document, immutable while loops run */
 static size_t info_doc_len;
 static ng_atomic_llong stat_open_conns;
@@ -103,7 +103,7 @@ bool ngb_admit(relay_conn_t *rc, relay_admit_kind_t kind, const char **why) {
     ng_conn_t *c = ngb_conn(rc);
     size_t total = ngb_outbox_pending_bytes() + (srv ? ngws_server_backlog_bytes(srv) : 0);
     bool ok = total < opt.total_outbound_max / 10 * 9;   /* 90%: shedding (75%, ngws) did not keep up */
-    if (ok && ng_atomic_load_explicit(&c->out_buffered, NG_MO_RELAXED) > opt.conn_outbound_max / 2) {
+    if (ok && (size_t) ng_atomic_load_explicit(&c->out_buffered, NG_MO_RELAXED) > (size_t) opt.conn_outbound_max / 2) {
         ok = false; *why = "error: output backlog too large, read faster";   /* slow reader */
     } else if (!ok) *why = NGB_OVERLOAD_MSG;
     if (ok && kind == RELAY_ADMIT_EVENT && ngb_writer_depth() >= opt.writer_queue_max) {
@@ -211,18 +211,17 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
 static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
     ng_conn_t *c = (ng_conn_t *) calloc(1, sizeof(*c));
     if (!c) { ngws_terminate(ws); return; }
-    c->base.id = ng_atomic_fetch_add(&next_conn_id, 1);
     c->base.ops = &ngb_conn_ops;
-    c->base.backend = c;
-    c->base.shard = (int) (c->base.id % (uint64_t) n_shards);
+    c->base.shard = (uint16_t) (ng_atomic_fetch_add(&next_conn_id, 1ULL) % (unsigned long long) n_shards);
     ng_atomic_init(&c->base.refs, 1);            /* held by the socket */
-    c->loop = ngws_socket_loop(ws);
+    c->base.lidx = (uint8_t) ngws_loop_index(ngws_socket_loop(ws));
     c->ws = ws;
-    char tcp_peer[sizeof(c->base.peer)];
+    char tcp_peer[64], peer[64];
     ngws_remote_address(ws, tcp_peer, sizeof(tcp_peer));
     /* Behind a trusted reverse proxy: the forwarded client address, so
      * per-IP rate limits, IP bans and logs see the client, not the proxy. */
-    rl_client_ip(tcp_peer, req ? req->headers : NULL, req ? req->headers_len : 0, c->base.peer, sizeof(c->base.peer));
+    rl_client_ip(tcp_peer, req ? req->headers : NULL, req ? req->headers_len : 0, peer, sizeof(peer));
+    c->base.ip_len = (uint8_t) rl_parse_peer(peer, c->base.ip);
     *(ng_conn_t **) ngws_user(ws) = c;
     ng_atomic_fetch_add(&stat_open_conns, 1);
     if (!ngb_queue_open(c)) {                    /* no protocol state: refuse */
@@ -234,7 +233,7 @@ static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
 
 static void on_drain(ngws_socket_t *ws) {
     ng_conn_t *c = *(ng_conn_t **) ngws_user(ws);
-    if (c) ng_atomic_store_explicit(&c->out_buffered, ngws_buffered(ws), NG_MO_RELAXED);
+    if (c) ng_atomic_store_explicit(&c->out_buffered, (int) ngws_buffered(ws), NG_MO_RELAXED);
 }
 
 /* ------------------------------------------------- read pause / resume --

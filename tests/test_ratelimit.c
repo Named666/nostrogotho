@@ -36,14 +36,20 @@ static void test_bucket(void) {
     rl_shutdown();
 }
 
+static bool peer_banned(const char *peer) {
+    unsigned char a[16];
+    int n = rl_parse_peer(peer, a);
+    return rl_ip_banned(a, n);
+}
+
 static void test_peer_key(void) {
     unsigned char a[16], b[16];
-    CHECK(rl_peer_key("10.1.2.3:4567", a) == 4 && a[0] == 10 && a[3] == 3);
-    CHECK(rl_peer_key("10.1.2.3", b) == 4 && !memcmp(a, b, 4));
-    CHECK(rl_peer_key("::ffff:10.1.2.3:99", b) == 4 && !memcmp(a, b, 4));
-    CHECK(rl_peer_key("2001:db8:1:2:aaaa::1:443", a) == 8);
-    CHECK(rl_peer_key("[2001:db8:1:2:bbbb::9]:443", b) == 8 && !memcmp(a, b, 8));   /* same /64 */
-    CHECK(rl_peer_key("nonsense", a) == 0 && rl_peer_key("", a) == 0);
+    CHECK(rl_parse_peer("10.1.2.3:4567", a) == 4 && a[0] == 10 && a[3] == 3);
+    CHECK(rl_parse_peer("10.1.2.3", b) == 4 && !memcmp(a, b, 4));
+    CHECK(rl_parse_peer("::ffff:10.1.2.3:99", b) == 4 && !memcmp(a, b, 4));
+    CHECK(rl_parse_peer("2001:db8:1:2:aaaa::1:443", a) == 16);
+    CHECK(rl_parse_peer("[2001:db8:1:2:bbbb::9]:443", b) == 16 && !memcmp(a, b, 8));   /* same /64 key */
+    CHECK(rl_parse_peer("nonsense", a) == 0 && rl_parse_peer("", a) == 0);
 }
 
 static void test_bans(void) {
@@ -62,9 +68,9 @@ static void test_bans(void) {
     CHECK(rl_configure(&c, NULL) == NG_OK);
     CHECK(rl_pubkey_banned(pk) && rl_pubkey_banned(pk2));
     CHECK(!rl_pubkey_banned("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"));
-    CHECK(rl_peer_banned("198.51.100.2:5555") && rl_peer_banned("192.0.2.7:1"));
-    CHECK(rl_peer_banned("[2001:db8::5]:80") && !rl_peer_banned("[2001:db8::6]:80"));
-    CHECK(!rl_peer_banned("198.51.100.3:5555"));
+    CHECK(peer_banned("198.51.100.2:5555") && peer_banned("192.0.2.7:1"));
+    CHECK(peer_banned("[2001:db8::5]:80") && !peer_banned("[2001:db8::6]:80"));
+    CHECK(!peer_banned("198.51.100.3:5555"));
     f = fopen(path, "w"); if (f) { fprintf(f, "ip 1.2.3.4\nuser nobody\n"); fclose(f); }
     unsigned line = 0;
     CHECK(rl_configure(&c, &line) == NG_E_INVALID && line == 2);
@@ -123,9 +129,9 @@ static void test_forwarded(void) {
     CHECK(!rl_trusted_proxy("127.0.0.1:1") && rl_trusted_proxy("10.200.3.4:1") && !rl_trusted_proxy("11.0.0.1:1"));
     CHECK(rl_trusted_proxy("[2001:db8:ffff:12::1]:9") && !rl_trusted_proxy("[2001:db8:fffe::1]:9"));
     CHECK(!cip("127.0.0.1:1", H("X-Forwarded-For: 198.51.100.1"), o));
-    CHECK(cip("10.9.9.9:1", H("X-Forwarded-For: 198.51.100.1, 10.1.1.1"), o) && rl_peer_banned(o));
+    CHECK(cip("10.9.9.9:1", H("X-Forwarded-For: 198.51.100.1, 10.1.1.1"), o) && peer_banned(o));
     unsigned char k1[16], k2[16];
-    CHECK(rl_peer_key(o, k1) == 4 && rl_peer_key("198.51.100.1:77", k2) == 4 && !memcmp(k1, k2, 4));
+    CHECK(rl_parse_peer(o, k1) == 4 && rl_parse_peer("198.51.100.1:77", k2) == 4 && !memcmp(k1, k2, 4));
     c.trusted_proxies = "";                               /* none */
     CHECK(rl_configure(&c, NULL) == NG_OK && !rl_trusted_proxy("127.0.0.1:1") &&
           !cip("127.0.0.1:1", H("X-Forwarded-For: 198.51.100.1"), o));

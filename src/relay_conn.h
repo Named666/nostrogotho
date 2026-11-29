@@ -31,7 +31,7 @@
 
 typedef struct relay_conn relay_conn_t;
 
-#define RELAY_CONN_MAX_SLOTS 8
+#define RELAY_CONN_MAX_SLOTS 2   /* plugins with per-connection state: nip42, nip77 */
 
 /* Immutable, refcounted serialized event object ("{...}") shared by every
  * delivery of one broadcast: serialized once, framed per subscription with a

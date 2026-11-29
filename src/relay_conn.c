@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include "platform/ng_alloc.h"
 #include <string.h>
+#include <arpa/inet.h>
+#include "platform/ng_platform.h"
 
 static ng_atomic_int next_slot;
 
@@ -14,7 +16,13 @@ void relay_conn_close(relay_conn_t *conn) {
     if (conn && !ng_atomic_load(&conn->closed)) conn->ops->close(conn);
 }
 
-const char *relay_conn_peer(const relay_conn_t *conn) { return conn ? conn->peer : ""; }
+const char *relay_conn_peer(const relay_conn_t *conn) {    /* logs only */
+    static NG_THREAD_LOCAL char buf[INET6_ADDRSTRLEN];
+    if (!conn) return "";
+    if (!conn->ip_len) return conn->ops && conn->ops->name ? conn->ops->name : "";
+    if (!inet_ntop(conn->ip_len == 4 ? AF_INET : AF_INET6, conn->ip, buf, sizeof buf)) return "";
+    return buf;
+}
 
 int relay_conn_slot_alloc(void) {
     int s = ng_atomic_fetch_add(&next_slot, 1);

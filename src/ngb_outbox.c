@@ -86,6 +86,8 @@ NG_STATIC_ASSERT(NG_MAX_IO_LOOPS <= 64, dirty_mask_fits);
 static bool fault_armed;
 static ng_atomic_size fault_left;
 
+ngws_loop_t *ngb_conn_loop(const ng_conn_t *c) { return ngws_server_loop(srv, c->base.lidx); }
+
 void ngb_outbox_set_server(ngws_server_t *s) {
     srv = s;
     const char *f = getenv("NG_FAULT_OUTBOX_OOM");
@@ -142,7 +144,7 @@ static void run_outtask(ngws_task_t *tk, ngws_loop_t *loop) {
                 }
             }
             if (c->ws) {                    /* mirror for admission; write only on change (shared line) */
-                size_t b = ngws_buffered(ws);
+                int b = (int) ngws_buffered(ws);           /* <= max_backpressure (< 2 GiB) */
                 if (ng_atomic_load_explicit(&c->out_buffered, NG_MO_RELAXED) != b)
                     ng_atomic_store_explicit(&c->out_buffered, b, NG_MO_RELAXED);
             }
@@ -184,7 +186,7 @@ static void outbox_flush(void) {
  * then drop the reference taken by conn_fail. */
 static void conn_fail_task(ngws_task_t *t, ngws_loop_t *loop) {
     (void) loop;
-    ng_conn_t *c = (ng_conn_t *) (void *) ((char *) t - offsetof(ng_conn_t, fail_task));
+    ng_conn_t *c = (ng_conn_t *) (void *) ((char *) t - offsetof(ng_conn_t, task));
     if (c->ws) ngws_close(c->ws, 1011, "server out of memory");   /* terminates if it cannot queue */
     relay_conn_unref(&c->base);
 }
@@ -193,18 +195,18 @@ static void conn_fail_task(ngws_task_t *t, ngws_loop_t *loop) {
  * refused) and close it from its loop. Allocation-free; first caller wins. */
 static void conn_fail(ng_conn_t *c) {
     if (ng_atomic_exchange(&c->failed, 1)) return;
-    fprintf(stderr, "outbox: out of memory queueing output for connection %llu; closing it\n",
-            (unsigned long long) c->base.id);
+    fprintf(stderr, "outbox: out of memory queueing output for a connection from %s; closing it\n",
+            relay_conn_peer(&c->base));
     relay_conn_retain(&c->base);
-    c->fail_task.run = conn_fail_task;
-    ngws_loop_post(c->loop, &c->fail_task);
+    c->task.run = conn_fail_task;        /* holds a reference: runs before destroy reuses task */
+    ngws_loop_post(ngb_conn_loop(c), &c->task);
 }
 
 /* Append a record of len payload bytes for c; returns the payload area, or
  * NULL when the record cannot be queued (c failed earlier, allocation
  * failure, size overflow) -- c is then closed by conn_fail. */
 static char *outbox_reserve(ng_conn_t *c, uint32_t kind, size_t len, relay_body_t *body) {
-    int li = ngws_loop_index(c->loop);
+    int li = c->base.lidx;
     outbox_t *ob = &tl_outbox[li];
     if (NG_UNLIKELY(ng_atomic_load_explicit(&c->failed, NG_MO_RELAXED))) return NULL;
     if (NG_UNLIKELY(fault_armed) && fault_fire()) goto fail;
@@ -262,15 +264,15 @@ static void ngb_close(relay_conn_t *rc) {
 /* Last reference dropped: free on the connection's own loop (see header). */
 static void conn_free_task(ngws_task_t *t, ngws_loop_t *loop) {
     (void) loop;
-    free((char *) t - offsetof(ng_conn_t, free_task));
+    free((char *) t - offsetof(ng_conn_t, task));
 }
 static void ngb_destroy(relay_conn_t *rc) {
     ng_conn_t *c = ngb_conn(rc);
-    c->free_task.run = conn_free_task;
-    ngws_loop_post(c->loop, &c->free_task);
+    c->task.run = conn_free_task;
+    ngws_loop_post(ngb_conn_loop(c), &c->task);
 }
 
-const relay_backend_ops_t ngb_conn_ops = { ngb_send, ngb_close, ngb_destroy, ngb_send_event };
+const relay_backend_ops_t ngb_conn_ops = { "ws", ngb_send, ngb_close, ngb_destroy, ngb_send_event };
 
 /* -------------------------------------------------------- deferred unref - */
 void ngb_unref_later(relay_conn_t *rc) {

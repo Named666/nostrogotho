@@ -116,12 +116,6 @@ mapped:   /* ::ffff:a.b.c.d is IPv4 */
     return true;
 }
 
-size_t rl_peer_key(const char *peer, unsigned char out[16]) {
-    bool v4;
-    if (!peer || !parse_ip(peer, out, &v4)) return 0;
-    return v4 ? 4 : 8;
-}
-
 /* Ban entries are 16 bytes: IPv4 as 4 bytes + 12 zero, tagged by byte 15
  * = 4 so it cannot equal an IPv6 address with the same leading bytes. */
 static void ip_entry(const unsigned char a[16], bool v4, unsigned char e[16]) {
@@ -149,13 +143,20 @@ bool rl_pubkey_banned(const char *hex) {
     return bsearch(k, ban_pk, ban_pk_n, 32, cmp32) != NULL;
 }
 
-bool rl_peer_banned(const char *peer) {
-    if (!ban_ip_n || !peer) return false;
-    unsigned char a[16], e[16]; bool v4;
-    if (!parse_ip(peer, a, &v4)) return false;
-    ip_entry(a, v4, e);
+int rl_parse_peer(const char *peer, unsigned char out[16]) {
+    bool v4;
+    memset(out, 0, 16);
+    if (!peer || !parse_ip(peer, out, &v4)) return 0;
+    return v4 ? 4 : 16;
+}
+
+bool rl_ip_banned(const unsigned char ip[16], int len) {
+    if (!ban_ip_n || !len) return false;
+    unsigned char e[16];
+    ip_entry(ip, len == 4, e);
     return bsearch(e, ban_ip, ban_ip_n, 16, cmp16) != NULL;
 }
+
 
 /* ---- trusted proxies / forwarded client address --------------------- */
 

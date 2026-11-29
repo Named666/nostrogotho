@@ -460,20 +460,17 @@ static void vc_send(relay_conn_t *rc, const char *json, size_t len) {
 }
 static void vc_close(relay_conn_t *rc) { ng_atomic_store(&rc->closed, true); }
 static void vc_destroy(relay_conn_t *rc) { free(rc); }
-static const relay_backend_ops_t vc_ops = { vc_send, vc_close, vc_destroy, NULL };
+static const relay_backend_ops_t vc_ops = { "acquire", vc_send, vc_close, vc_destroy, NULL };
 
-static uint64_t vc_next_id = (uint64_t) 1 << 62;    /* apart from socket connection ids */
 
 static vconn_t *vc_open(int si) {
     vconn_t *v = (vconn_t *) calloc(1, sizeof(*v));
     if (!v) return NULL;
     v->sess = si;
     v->relay_id = sess[si].relay_id;
-    v->c.base.id = vc_next_id++;
     v->c.base.ops = &vc_ops;
-    v->c.base.shard = si % ngb_workers_count();
+    v->c.base.shard = (uint16_t) (si % ngb_workers_count());
     ng_atomic_init(&v->c.base.refs, 1);             /* ours, handed to the close job */
-    snprintf(v->c.base.peer, sizeof(v->c.base.peer), "acquire:%d", si);
     if (!ngb_queue_open_direct(&v->c)) { free(v); return NULL; }
     return v;
 }

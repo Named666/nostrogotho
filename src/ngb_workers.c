@@ -109,7 +109,7 @@ bool ngb_queue_open(ng_conn_t *c) {
     job_t *j = job_new(J_OPEN, c, 0);
     if (!j) return false;
     relay_conn_retain(&c->base);
-    loop_queue_job(c->loop, c->base.shard, j);
+    loop_queue_job(ngb_conn_loop(c), c->base.shard, j);
     return true;
 }
 
@@ -119,13 +119,13 @@ bool ngb_queue_message(ng_conn_t *c, const char *msg, size_t len) {
     ng_atomic_fetch_add_explicit(&c->pending, 1, NG_MO_RELAXED);
     memcpy(j->payload, msg, len); j->payload[len] = '\0'; j->len = len;
     relay_conn_retain(&c->base);
-    loop_queue_job(c->loop, c->base.shard, j);
+    loop_queue_job(ngb_conn_loop(c), c->base.shard, j);
     return true;
 }
 
 void ngb_queue_close(ng_conn_t *c) {
     job_t *j = job_new(J_CLOSE, c, 0);              /* inherits the socket's ref */
-    if (j) loop_queue_job(c->loop, c->base.shard, j);
+    if (j) loop_queue_job(ngb_conn_loop(c), c->base.shard, j);
     else relay_conn_unref(&c->base);
 }
 
@@ -227,10 +227,10 @@ static void run_job(worker_t *wk, job_t *j) {
     switch (j->type) {
     case J_OPEN: relay_core_on_open(rc); ngb_unref_later(rc); break;
     case J_MSG:
-        if (rc->core && !ng_atomic_load(&rc->closed)) relay_core_on_message(rc, j->payload, j->len);
+        if (rc->core_open && !ng_atomic_load(&rc->closed)) relay_core_on_message(rc, j->payload, j->len);
         ng_atomic_fetch_sub_explicit(&j->conn->pending, 1, NG_MO_RELAXED);
         ngb_unref_later(rc); break;
-    case J_CLOSE: if (rc->core) relay_core_on_close(rc); ngb_unref_later(rc); break;
+    case J_CLOSE: if (rc->core_open) relay_core_on_close(rc); ngb_unref_later(rc); break;
     case J_BSET:
         for (int i = 0; i < j->bset->n; i++) {
             relay_core_broadcast_shard(wk->idx, j->bset->b[i]);

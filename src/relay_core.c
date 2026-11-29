@@ -72,17 +72,12 @@ typedef struct subscription {
     struct subscription *conn_next;               /* per-connection list */
 } subscription_t;
 
-typedef struct {
-    subscription_t *subs;
-    int count;
-    unsigned char ipkey[16];   /* rate-limit key of the peer (ratelimit.h) */
-    size_t ipkey_len;          /* 0: unknown peer, never IP-limited */
-} core_conn_t;
 
 /* One unit of rate class c for this connection's peer IP. */
 static bool ip_allow(relay_conn_t *connection, rl_class_t c) {
-    const core_conn_t *cc = (const core_conn_t *) connection->core;
-    return !rl_enabled(c) || !cc || !cc->ipkey_len || rl_allow(c, cc->ipkey, cc->ipkey_len);
+    /* key: the IPv4 address, or the IPv6 /64 */
+    return !rl_enabled(c) || !connection->core_open || !connection->ip_len ||
+           rl_allow(c, connection->ip, connection->ip_len == 4 ? 4 : 8);
 }
 
 /* Per-shard subscription index (strfry's ActiveMonitors, as a hash). Each
@@ -209,7 +204,7 @@ static void log_message(relay_conn_t *connection, const char *fmt, ...) {
     fflush(stdout);
 }
 
-static core_conn_t *core_of(relay_conn_t *conn) { return (core_conn_t *) conn->core; }
+
 
 /* ------------------------------------------------------------ index ---- */
 static uint64_t key_hash(char type, const char *s, size_t n) {
@@ -443,16 +438,14 @@ static void shard_unlink(int shard, subscription_t *s) {
 
 /* Remove subscriptions of `connection` (all, or only `id`). */
 static void remove_subscriptions(relay_conn_t *connection, const char *id) {
-    core_conn_t *cc = core_of(connection);
-    if (!cc) return;
-    subscription_t **link = &cc->subs;
+    if (!connection->core_open) return;
+    subscription_t **link = (subscription_t **) &connection->subs;
     while (*link) {
         subscription_t *s = *link;
         if (!id || strcmp(s->id, id) == 0) {
             *link = s->conn_next;
             shard_unlink(connection->shard, s);
             subscription_free(s);
-            cc->count--;
         } else link = &s->conn_next;
     }
 }
@@ -940,9 +933,8 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
         release_filters(filters, filter_count);
         return;
     }
-    core_conn_t *cc = core_of(connection);
     int others = 0;
-    for (subscription_t *s = cc->subs; s; s = s->conn_next) if (strcmp(s->id, sub) != 0) others++;
+    for (subscription_t *s = (subscription_t *) connection->subs; s; s = s->conn_next) if (strcmp(s->id, sub) != 0) others++;
     if (others >= ng_limits.max_subscriptions) {
         release_filters(filters, filter_count);
         nip_plugin_send_status(connection, "CLOSED", sub, false, "error: too many subscriptions"); return;
@@ -974,7 +966,7 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
         subscription_free(s);                    /* owns filters now */
         nip_plugin_send_status(connection, "CLOSED", sub, false, "error: server unavailable"); return;
     }
-    s->conn_next = cc->subs; cc->subs = s; cc->count++;
+    s->conn_next = (subscription_t *) connection->subs; connection->subs = s;
     s->shard_next = shard_subs[shard];
     if (s->shard_next) s->shard_next->shard_prev = s;
     shard_subs[shard] = s;
@@ -1175,20 +1167,14 @@ void relay_core_on_message(relay_conn_t *connection, char *payload, size_t len) 
 }
 
 void relay_core_on_open(relay_conn_t *connection) {
-    connection->core = calloc(1, sizeof(core_conn_t));
-    if (!connection->core) {             /* cannot serve it: say so and close */
-        nip_plugin_send_status(connection, "NOTICE", NULL, false, "error: server unavailable");
-        relay_conn_close(connection);
-        return;
-    }
-    core_conn_t *cc = (core_conn_t *) connection->core;
-    cc->ipkey_len = rl_peer_key(connection->peer, cc->ipkey);
+    connection->subs = NULL;
+    connection->core_open = 1;
     log_message(connection, "client connected (websocket open)");
     for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next) {
         if (plugin->on_connect) plugin->on_connect(connection, plugin->ctx);
     }
     /* After on_connect so every plugin sees the usual connect/disconnect pair. */
-    if (rl_peer_banned(connection->peer)) {
+    if (rl_ip_banned(connection->ip, connection->ip_len)) {
         nip_plugin_send_status(connection, "NOTICE", NULL, false, "blocked: your IP is banned from this relay");
         relay_conn_close(connection);
     }
@@ -1200,8 +1186,7 @@ void relay_core_on_close(relay_conn_t *connection) {
     for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next) {
         if (plugin->on_disconnect) plugin->on_disconnect(connection, plugin->ctx);
     }
-    free(connection->core);
-    connection->core = NULL;
+    connection->core_open = 0;
 }
 
 const char *relay_core_info_document(void) {

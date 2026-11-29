@@ -339,7 +339,7 @@ static void ic_send(relay_conn_t *rc, const char *json, size_t len) {
 }
 static void ic_close(relay_conn_t *rc) { ng_atomic_store(&rc->closed, true); }
 static void ic_destroy(relay_conn_t *rc) { free(rc); }
-static const relay_backend_ops_t ic_ops = { ic_send, ic_close, ic_destroy, NULL };
+static const relay_backend_ops_t ic_ops = { "import", ic_send, ic_close, ic_destroy, NULL };
 
 static bool imp_feed(const char *json, size_t len, void *arg) {
     (void) arg;
@@ -442,11 +442,9 @@ static bool imp_begin(const char *dir, const char *expect, bool jsonl) {
     imp_jsonl = jsonl;
     imp_conn_t *c = (imp_conn_t *) calloc(1, sizeof *c);
     if (!c) return false;
-    c->c.base.id = ((uint64_t) 1 << 62) - 1;
     c->c.base.ops = &ic_ops;
     c->c.base.shard = 0;
     ng_atomic_init(&c->c.base.refs, 1);
-    snprintf(c->c.base.peer, sizeof(c->c.base.peer), jsonl ? "import" : "segment");
     if (!ngb_queue_open_direct(&c->c)) { free(c); return false; }
     imp_c = c;
     ng_atomic_store(&imp_stop, false);
