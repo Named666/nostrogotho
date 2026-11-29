@@ -684,8 +684,15 @@ static void init(storage_context_t *storage, void *ctx) {
     pthread_rwlock_unlock(&lock);
 }
 
+/* Group events: delivery depends on group state (membership, flags). */
+static bool cache_unsafe(const event_t *ev, void *ctx) {
+    (void) ctx;
+    return is_meta_kind(ev->kind) || nip_event_has_tag(ev, "h", NULL);
+}
+
 static nip_plugin_t nip29_plugin = {
     .name = "nip29",
+    .cache_unsafe = cache_unsafe,
     .kinds = { { 9000, 9022 } },                 /* 9000-9020 moderation, 9021/9022 join/leave */
     .kinds_count = 1,
     .on_event = on_event,

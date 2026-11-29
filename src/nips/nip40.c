@@ -112,8 +112,14 @@ static void nip40_plugin_timer(storage_context_t *storage, void *ctx) {
     nip40_garbage_collect(storage);
 }
 
+static bool nip40_cache_unsafe(const event_t *event, void *ctx) {
+    (void) ctx;
+    return nip_event_has_tag(event, "expiration", NULL);   /* delivery depends on the time */
+}
+
 static nip_plugin_t nip40_plugin = {
     .name = "nip40",
+    .cache_unsafe = nip40_cache_unsafe,
     .accept_publish = nip40_accept_publish,
     .can_deliver = nip40_can_deliver,
     .timer = nip40_plugin_timer,

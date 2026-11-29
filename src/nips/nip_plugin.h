@@ -102,6 +102,14 @@ typedef struct nip_plugin {
     bool (*can_deliver)(const event_t *event, relay_conn_t *connection,
                         void *ctx);
 
+    /* Response cache (qcache.h) safety. cache_unsafe: delivery of this
+     * event depends on more than an anonymous viewer (time, group state,
+     * recipients), so a reply holding it is not cached. personalized: replies
+     * to this connection may differ from an anonymous viewer's (e.g. NIP-42
+     * authenticated), so its queries bypass the cache. */
+    bool (*cache_unsafe)(const event_t *event, void *ctx);
+    bool (*personalized)(relay_conn_t *connection, void *ctx);
+
     /* Query policy for REQ (is_count false) and COUNT, before any stored
      * event is read. May narrow filters (e.g. hide_gift_wraps). Return
      * false and fill `reason` (NIP-01 prefix) to answer CLOSED. */

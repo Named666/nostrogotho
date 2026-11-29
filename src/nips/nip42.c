@@ -272,8 +272,14 @@ static void nip42_plugin_on_disconnect(relay_conn_t *connection, void *ctx) {
     nip42_close(connection);
 }
 
+static bool nip42_plugin_personalized(relay_conn_t *connection, void *ctx) {
+    (void) ctx;
+    return nip42_authenticated_pubkey(connection) != NULL;
+}
+
 static nip_plugin_t nip42_plugin = {
     .name = "nip42",
+    .personalized = nip42_plugin_personalized,
     .on_connect = nip42_plugin_on_connect,
     .on_disconnect = nip42_plugin_on_disconnect,
     .on_message = nip42_plugin_on_message,

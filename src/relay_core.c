@@ -21,7 +21,6 @@
 #include "ng_config.h"
 #include "ratelimit.h"
 #include "qcache.h"
-#include "nips/nip42.h"
 #include "platform/ng_atomic.h"
 
 /* Protocol limits: ng_lim() (ng_config.h, nostrogotho.conf). */
@@ -522,6 +521,18 @@ static bool plugins_can_deliver(const event_t *event, relay_conn_t *connection) 
     return true;
 }
 
+static bool plugins_cache_unsafe(const event_t *event) {
+    for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        if (plugin->cache_unsafe && plugin->cache_unsafe(event, plugin->ctx)) return true;
+    return false;
+}
+
+static bool plugins_personalized(relay_conn_t *connection) {
+    for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        if (plugin->personalized && plugin->personalized(connection, plugin->ctx)) return true;
+    return false;
+}
+
 relay_bcast_t *relay_bcast_new(event_t *ev) {
     relay_bcast_t *b = (relay_bcast_t *) calloc(1, sizeof(*b));
     if (!b) { event_release(ev); return NULL; }   /* ev is consumed either way */
@@ -603,16 +614,9 @@ void relay_core_broadcast_shard(int shard, const relay_bcast_t *b) {
     }
 }
 
-/* Delivery of these depends on time or group state, not only on the
- * (anonymous) viewer: a reply holding one is not cached. */
-static bool cache_unsafe_event(const event_t *ev) {
-    if (ev->kind == 4 || ev->kind == 1059 || ev->kind == 21059 || (ev->kind >= 39000 && ev->kind <= 39003)) return true;
-    return nip_event_has_tag(ev, "expiration", NULL) || nip_event_has_tag(ev, "h", NULL);
-}
-
 static void capture(const char *json, size_t n, const event_t *event) {
     /* json = ["EVENT",<sub>,{...}]: the body is {...} */
-    if (cache_unsafe_event(event) || n < cap_prefix + 2) { cap_ok = false; return; }
+    if (plugins_cache_unsafe(event) || n < cap_prefix + 2) { cap_ok = false; return; }
     if (cap_n == cap_cap) {
         size_t nc = cap_cap ? cap_cap * 2 : 16;
         relay_body_t **v = (relay_body_t **) realloc(cap_v, nc * sizeof(*v));
@@ -680,7 +684,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
     qc_result_t qr = QC_BYPASS;
     char sub_json[2 * 1024 + 8];
     size_t sub_len = 0;
-    if (qcache_enabled() && !nip42_authenticated_pubkey(connection)) {
+    if (qcache_enabled() && !plugins_personalized(connection)) {
         size_t klen = 0;
         char *key = qcache_key(filters, count, do_count ? (use_hll ? 'H' : 'C') : 'R', use_hll ? hll_offset : -1, &klen);
         if (key && !do_count) {

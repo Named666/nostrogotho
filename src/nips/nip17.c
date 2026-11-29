@@ -124,8 +124,14 @@ static bool nip17_plugin_accept_publish(relay_conn_t *connection, const event_t 
     return false;
 }
 
+static bool nip17_plugin_cache_unsafe(const event_t *event, void *ctx) {
+    (void) ctx;
+    return nip17_restricted_kind(event->kind);       /* recipients only */
+}
+
 static nip_plugin_t nip17_plugin = {
     .name = "nip17",
+    .cache_unsafe = nip17_plugin_cache_unsafe,
     .accept_publish = nip17_plugin_accept_publish,
     .can_deliver = nip17_plugin_can_deliver,
     .accept_query = nip17_plugin_accept_query,

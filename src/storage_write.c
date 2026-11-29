@@ -787,14 +787,14 @@ bool ngdb_scan_kinds(const int *kinds, size_t n, void (*cb)(const event_t *ev, v
  *
  * Deletes every stored row whose `tags` column carries an
  * ["expiration","<timestamp>"] tag with a timestamp <= now. Expired events
- * are never served (matches_filter() in server.c drops them) and never
- * accepted on publication (nip01_precheck_event), but without this sweep the
- * rows would accumulate indefinitely in the database.
+ * are never served (the NIP-40 plugin's can_deliver withholds them) and never
+ * accepted on publication (its accept_publish), but without this sweep the
+ * rows would accumulate indefinitely in the database. (The one NIP-specific
+ * routine in storage: the NIP-40 plugin's timer drives it.)
  *
- * The bundled SQLite build has no JSON1 functions, so we can't use
- * json_extract(). Instead we narrow the candidate set cheaply in SQL with a
- * LIKE on the tags column and a created_at bound, then load each candidate
- * with ngdb_get_event_by_id() and confirm expiry via nip40_event_is_expired().
+ * The candidate set is narrowed cheaply in SQL with a LIKE on the tags
+ * column and a created_at bound, then each candidate is loaded with
+ * ngdb_get_event_by_id() and confirmed via nip40_event_is_expired().
  * Re-checking in C keeps the decision exact (a bare JSON substring could
  * otherwise match inside content or another tag's element, and a LIKE on
  * created_at alone is only a heuristic, not proof the row has expired).
