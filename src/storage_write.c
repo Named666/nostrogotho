@@ -791,34 +791,45 @@ bool ngdb_scan_kinds(const int *kinds, size_t n, void (*cb)(const event_t *ev, v
  */
 bool ngdb_purge_expired(time_t now, size_t *deleted) {
     sqlite3_stmt *select;
+    if (deleted) *deleted = 0;
     if (!ngdb_conn) return false;
-    if (!prepare("SELECT lower(hex(id)) FROM event WHERE tags LIKE '%\"expiration\"%' AND created_at <= ?", &select))
+    if (!prepare("SELECT id FROM event WHERE tags LIKE '%\"expiration\"%' AND created_at <= ?", &select))
         return false;
     sqlite3_bind_int64(select, 1, (sqlite3_int64) now);
 
-    size_t n = 0;
+    /* Collect the candidates first, then delete: deleting rows of the table
+     * an unfinished SELECT on the same connection is walking may make that
+     * SELECT skip rows (SQLite leaves it undefined), which left expired
+     * events behind until the next sweep. */
+    enum { MAX_PURGE = 10000 };
+    unsigned char (*ids)[32] = (unsigned char (*)[32]) malloc((size_t) MAX_PURGE * 32);
+    if (!ids) { sqlite3_finalize(select); return false; }
+    size_t nc = 0;
     bool ok = true;
-    int rc, iterations = 0;
-    const int MAX_PURGE_ITERATIONS = 10000;
-    while (iterations < MAX_PURGE_ITERATIONS && (rc = sqlite3_step(select)) == SQLITE_ROW) {
-        const char *id = (const char *) sqlite3_column_text(select, 0);
-        /* ngdb_get_event_by_id() prepares its own statement, so the candidate
-         * step is safe to interleave with it here. */
-        event_t *ev = id ? ngdb_get_event_by_id(id) : NULL;
-        if (ev) {
-            size_t d = 0;
-            if (nip40_event_is_expired(ev)) {
-                if (ngdb_delete_record_by_id_and_pubkey(ev->id, ev->pubkey, &d)) n += d;
-                else ok = false;
-            }
-            event_free(ev);
-        }
-        iterations++;
+    int rc;
+    while (nc < MAX_PURGE && (rc = sqlite3_step(select)) == SQLITE_ROW) {
+        if (sqlite3_column_bytes(select, 0) == 32) memcpy(ids[nc++], sqlite3_column_blob(select, 0), 32);
     }
-    if (iterations >= MAX_PURGE_ITERATIONS)
-        fprintf(stderr, "Purge hit iteration limit (%d), some events may remain expired\n", MAX_PURGE_ITERATIONS);
+    if (nc >= MAX_PURGE)
+        fprintf(stderr, "Purge hit its limit (%d), some events may remain expired\n", (int) MAX_PURGE);
     else if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); ok = false; }
     sqlite3_finalize(select);
+
+    size_t n = 0;
+    for (size_t i = 0; i < nc; i++) {
+        char hex[65];
+        for (int j = 0; j < 32; j++) { static const char hx[] = "0123456789abcdef"; hex[2 * j] = hx[ids[i][j] >> 4]; hex[2 * j + 1] = hx[ids[i][j] & 15]; }
+        hex[64] = '\0';
+        event_t *ev = ngdb_get_event_by_id(hex);
+        if (!ev) continue;
+        size_t d = 0;
+        if (nip40_event_is_expired(ev)) {
+            if (ngdb_delete_record_by_id_and_pubkey(ev->id, ev->pubkey, &d)) n += d;
+            else ok = false;
+        }
+        event_free(ev);
+    }
+    free(ids);
     if (deleted) *deleted = n;
     return ok;
 }
