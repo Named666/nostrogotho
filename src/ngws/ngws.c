@@ -15,6 +15,19 @@
 #define NGWS_SANITIZED 0
 #endif
 
+#include <stdlib.h>
+#ifdef __GLIBC__
+/* glibc's own entry point (malloc is an alias of it). Weak: absent -> no trim. */
+extern void *__libc_malloc(size_t n) __attribute__((weak));
+/* Runtime check that glibc malloc is the allocator: a preloaded allocator
+ * (jemalloc, mimalloc, a sanitizer) interposes malloc, so the address the
+ * dynamic linker binds for malloc is no longer glibc's. */
+static bool glibc_malloc_active(void) {
+    void *(*volatile m)(size_t) = malloc;
+    return !NGWS_SANITIZED && __libc_malloc && m == __libc_malloc;
+}
+#endif
+
 #include <arpa/inet.h>
 #ifdef __GLIBC__
 #include <malloc.h>
@@ -302,10 +315,10 @@ ngws_server_t *ngws_server_create(const ngws_config_t *cfg) {
         mallopt(M_MMAP_THRESHOLD, (int) (srv->cfg.max_payload + (1u << 20) < (1u << 30) ? srv->cfg.max_payload + (1u << 20) : (1u << 30)));
         mallopt(M_TRIM_THRESHOLD, 256 << 20);
         /* malloc_trim walks glibc's arenas: only when glibc malloc is the
-         * allocator, i.e. not under a sanitizer, which replaces malloc and
-         * leaves those arenas uninitialised (malloc_trim then crashes).
-         * With another allocator preloaded set NGWS_NO_MALLOPT=1. */
-        srv->trim = !NGWS_SANITIZED;
+         * allocator. A sanitizer or a preloaded allocator replaces malloc
+         * and can leave those arenas uninitialised (malloc_trim then
+         * crashes); NGWS_NO_MALLOPT=1 also turns it off. */
+        srv->trim = glibc_malloc_active();
     } }
 #endif
     { const char *c = getenv("NGWS_CORK"); srv->uncork = !(c && strcmp(c, "1") == 0); }
