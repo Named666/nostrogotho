@@ -14,7 +14,7 @@
  * removes it — no edits to this build script or to server.c are needed.
  * ============================================================================ */
 
-static bool append_nips(Cmd *cmd)
+static bool append_nips(File_Paths *out)
 {
     const char *nips_dir = SRC_FOLDER"nips/";
     File_Paths nips = {0};
@@ -26,7 +26,7 @@ static bool append_nips(Cmd *cmd)
         const char *name = path_name(nips.items[i]);
         size_t len = strlen(name);
         if (len > 2 && strcmp(name + len - 2, ".c") == 0) {
-            nob_cmd_append(cmd, nob_temp_sprintf("%s%s", nips_dir, name));
+            nob_da_append(out, nob_temp_sprintf("%s%s", nips_dir, name));
         }
     }
     free(nips.items);
@@ -138,24 +138,96 @@ static const char *const CORE_VENDOR[] = {
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c",
 };
 
-/* Compile n vendored sources to objects under dir and append the objects
- * to out. pgo: also apply the NG_PGO flags (bench server variant). */
-static bool vendor_objects(const char *dir, const char *const *srcs, size_t n, bool pgo, Cmd *out)
+/* ---- incremental, parallel compilation ----------------------------------
+ * Every translation unit goes to its own object under an object directory
+ * whose name carries a hash of the exact compile flags (so changing NG_OPT,
+ * NG_SAN or a define never reuses a stale object). An object is rebuilt only
+ * when it is older than its source or than any header listed in its
+ * gcc -MMD dependency file. Up to NG_JOBS (default nproc) compiles run at
+ * once. The link always runs (with -flto it is where the code is optimised). */
+static size_t build_jobs(void)
+{
+    const char *j = getenv("NG_JOBS");
+    long n = j && *j ? strtol(j, NULL, 10) : nob_nprocs();
+    return n > 0 ? (size_t) n : 1;
+}
+
+/* FNV-1a over the flag words: names the object directory for these flags. */
+static const char *flags_dir(const char *base, const Cmd *flags)
+{
+    unsigned long long h = 1469598103934665603ull;
+    for (size_t i = 0; i < flags->count; i++)
+        for (const char *c = flags->items[i]; ; c++) { h = (h ^ (unsigned char) *c) * 1099511628211ull; if (!*c) break; }
+    return nob_temp_sprintf("%s_%08llx", base, h & 0xffffffffull);
+}
+
+/* Inputs of obj from its .d file (gcc -MMD), or just src when there is none. */
+static int obj_stale(const char *obj, const char *dep, const char *src)
+{
+    String_Builder sb = {0};
+    if (!nob_file_exists(obj) || !nob_file_exists(dep) || !nob_read_entire_file(dep, &sb)) { free(sb.items); return 1; }
+    File_Paths in = {0};
+    nob_da_append(&in, src);
+    char *d = sb.items; size_t n = sb.count;
+    size_t i = 0;
+    while (i < n && d[i] != ':') i++;               /* skip "obj:" */
+    for (i++; i < n; ) {
+        while (i < n && (d[i] == ' ' || d[i] == '\\' || d[i] == '\n' || d[i] == '\r' || d[i] == '\t')) i++;
+        size_t b = i;
+        while (i < n && d[i] != ' ' && d[i] != '\n' && d[i] != '\r' && d[i] != '\t' && !(d[i] == '\\' && i + 1 < n && d[i + 1] == '\n')) i++;
+        if (i > b) nob_da_append(&in, nob_temp_sprintf("%.*s", (int) (i - b), d + b));
+    }
+    int r = nob_needs_rebuild(obj, in.items, in.count);
+    free(in.items); free(sb.items);
+    return r;
+}
+
+/* Compile srcs (each with the flags in base, plus -MMD) into objects under
+ * dir, in parallel, and append the objects to out. */
+static bool compile_objects(const char *dir, const Cmd *base, const char *const *srcs, size_t n, Cmd *out)
 {
     if (!nob_mkdir_if_not_exists(dir)) return false;
+    Nob_Procs procs = {0};
     Cmd cmd = {0};
     for (size_t i = 0; i < n; i++) {
-        const char *base = path_name(srcs[i]);
-        const char *obj = nob_temp_sprintf("%s/%.*s.o", dir, (int) (strlen(base) - 2), base);
-        cmd.count = 0;
-        vendor_flags(&cmd);
-        if (pgo) pgo_flags(&cmd);
-        nob_cmd_append(&cmd, "-c", srcs[i], "-o", obj);
-        if (!cmd_run(&cmd)) return false;
+        String_Builder name = {0};
+        for (const char *c = srcs[i]; *c; c++) nob_da_append(&name, *c == '/' ? '_' : *c);
+        const char *obj = nob_temp_sprintf("%s/%.*s.o", dir, (int) name.count - 2, name.items);
+        const char *dep = nob_temp_sprintf("%s/%.*s.d", dir, (int) name.count - 2, name.items);
+        free(name.items);
         nob_cmd_append(out, obj);
+        if (!obj_stale(obj, dep, srcs[i])) continue;
+        cmd.count = 0;
+        nob_da_append_many(&cmd, base->items, base->count);
+        nob_cmd_append(&cmd, "-MMD", "-MF", dep, "-c", srcs[i], "-o", obj);
+        if (!nob_cmd_run(&cmd, .async = &procs, .max_procs = build_jobs())) return false;
     }
-    free(cmd.items);
-    return true;
+    bool ok = nob_procs_flush(&procs);
+    free(cmd.items); free(procs.items);
+    return ok;
+}
+
+/* Compile n vendored sources under dir (vendor flags; pgo: also the NG_PGO
+ * flags) and append the objects to out. */
+static bool vendor_objects(const char *dir, const char *const *srcs, size_t n, bool pgo, Cmd *out)
+{
+    Cmd flags = {0};
+    vendor_flags(&flags);
+    if (pgo) pgo_flags(&flags);
+    bool ok = compile_objects(flags_dir(dir, &flags), &flags, srcs, n, out);
+    free(flags.items);
+    return ok;
+}
+
+/* First-party sources: common (strict) flags. */
+static bool project_objects(const char *dir, bool pgo, const char *const *srcs, size_t n, Cmd *out)
+{
+    Cmd flags = {0};
+    common_flags(&flags);
+    if (pgo) pgo_flags(&flags);
+    bool ok = compile_objects(flags_dir(dir, &flags), &flags, srcs, n, out);
+    free(flags.items);
+    return ok;
 }
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
@@ -167,6 +239,10 @@ static bool vendor_objects(const char *dir, const char *const *srcs, size_t n, b
 static const char *const BEARSSL_VENDOR[] = { BEARSSL_SOURCES };
 static bool bearssl_lib(const char *dir, Cmd *out)
 {
+    Cmd vf = {0};
+    vendor_flags(&vf);
+    dir = flags_dir(dir, &vf);         /* objects for exactly these flags */
+    free(vf.items);
     const char *bdir = nob_temp_sprintf("%s/bearssl", dir);
     const char *lib = nob_temp_sprintf("%s/libbearssl.a", dir);
     if (!nob_mkdir_if_not_exists(dir) || !nob_mkdir_if_not_exists(bdir)) return false;
@@ -196,54 +272,85 @@ static bool bearssl_lib(const char *dir, Cmd *out)
     return true;
 }
 
+/* The link line: compiler + optimisation flags (LTO runs here) + objects. */
+static void link_start(Cmd *cmd, const char *output)
+{
+    cmd->count = 0;
+    nob_cc(cmd);
+    opt_flags(cmd);
+    nob_cc_output(cmd, output);
+}
+
+/* Run the link unless output is newer than every object in objs (a flag
+ * change gives new object paths, hence new objects, hence a relink). */
+static bool link_run(Cmd *cmd, const char *output, const Cmd *objs)
+{
+    if (nob_needs_rebuild(output, objs->items, objs->count) == 0) { cmd->count = 0; return true; }
+    return cmd_run(cmd);
+}
+
 int main(void)
 {
-    Cmd cmd = {0};
+    Cmd cmd = {0}, objs = {0};
     const char *san = getenv("NG_SAN");
     const char *suffix = san && *san ? nob_temp_sprintf("_%s", san) : "";
-    const char *pgo = getenv("NG_PGO");
     const char *objdir = nob_temp_sprintf(BUILD_FOLDER"obj%s", suffix);
-    const char *pgodir = nob_temp_sprintf(BUILD_FOLDER"obj%s_pgo%s", suffix, pgo && *pgo ? pgo : "none");
+    const char *pgodir = nob_temp_sprintf(BUILD_FOLDER"obj%s_pgo", suffix);
+    static const char *const core_sources[] = { CORE_SOURCES, NGWS_SOURCES };
 
     /* build/main: the relay (ngws on uSockets, pure C, no TLS).
      * NG_TOOLS_ONLY=1 skips it (fast rebuilds of the bench tools). */
     const char *tools_only = getenv("NG_TOOLS_ONLY");
     if (!(tools_only && strcmp(tools_only, "1") == 0)) {
-        common_flags(&cmd);
-        nob_cc_output(&cmd, nob_temp_sprintf(BUILD_FOLDER"main%s", suffix));
-        nob_cc_inputs(&cmd, CORE_SOURCES, NGWS_SOURCES);
-        if (!append_nips(&cmd)) return 1;
-        if (!vendor_objects(objdir, CORE_VENDOR, COUNT(CORE_VENDOR), false, &cmd)) return 1;
-        if (!vendor_objects(objdir, US_VENDOR, COUNT(US_VENDOR), false, &cmd)) return 1;
-        if (!bearssl_lib(objdir, &cmd)) return 1;
+        File_Paths nips = {0};
+        if (!append_nips(&nips)) return 1;
+        if (!project_objects(objdir, false, core_sources, COUNT(core_sources), &objs)) return 1;
+        if (!project_objects(objdir, false, nips.items, nips.count, &objs)) return 1;
+        if (!vendor_objects(objdir, CORE_VENDOR, COUNT(CORE_VENDOR), false, &objs)) return 1;
+        if (!vendor_objects(objdir, US_VENDOR, COUNT(US_VENDOR), false, &objs)) return 1;
+        if (!bearssl_lib(objdir, &objs)) return 1;
+        link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"main%s", suffix));
+        nob_da_append_many(&cmd, objs.items, objs.count);
         nob_cmd_append(&cmd, "-lpthread", "-lm", "-ldl");
-        if (!cmd_run(&cmd)) return 1;
+        if (!link_run(&cmd, nob_temp_sprintf(BUILD_FOLDER"main%s", suffix), &objs)) return 1;
     }
 
     /* tools: ngws benchmark server and the ngload load generator */
-    common_flags(&cmd);
+    static const char *const bench_sources[] = { "tools/ngws_bench_server.c", NGWS_SOURCES };
+    objs.count = 0;
+    if (!project_objects(pgodir, true, bench_sources, COUNT(bench_sources), &objs)) return 1;
+    if (!vendor_objects(pgodir, US_VENDOR, COUNT(US_VENDOR), true, &objs)) return 1;
+    link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngws_bench_server%s", suffix));
     pgo_flags(&cmd);
-    nob_cc_output(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngws_bench_server%s", suffix));
-    nob_cc_inputs(&cmd, "tools/ngws_bench_server.c", NGWS_SOURCES);
-    if (!vendor_objects(pgodir, US_VENDOR, COUNT(US_VENDOR), true, &cmd)) return 1;
+    nob_da_append_many(&cmd, objs.items, objs.count);
     nob_cmd_append(&cmd, "-lpthread");
-    if (!cmd_run(&cmd)) return 1;
+    if (!link_run(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngws_bench_server%s", suffix), &objs)) return 1;
 
-    common_flags(&cmd);
-    nob_cc_output(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngload%s", suffix));
-    nob_cc_inputs(&cmd, "tools/ngload.c");
+    static const char *const ngload_sources[] = { "tools/ngload.c" };
+    objs.count = 0;
+    if (!project_objects(objdir, false, ngload_sources, 1, &objs)) return 1;
+    link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngload%s", suffix));
+    nob_da_append_many(&cmd, objs.items, objs.count);
     nob_cmd_append(&cmd, "-lpthread", "-lm");
-    if (!cmd_run(&cmd)) return 1;
+    if (!link_run(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngload%s", suffix), &objs)) return 1;
 
     /* negentropy line-protocol harness (tests/test_negentropy.py, the
-     * hoytech/negentropy reference harness protocol) */
-    common_flags(&cmd);
-    nob_cc_output(&cmd, nob_temp_sprintf(BUILD_FOLDER"neg_harness%s", suffix));
-    nob_cc_inputs(&cmd, "tools/neg_harness.c", SRC_FOLDER"negentropy.c", SRC_FOLDER"crypto.c",
-                  SRC_FOLDER"json_lite.c", SRC_FOLDER"schnorr_batch.c",
-                  THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c",
-                  THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c");
+     * hoytech/negentropy reference harness protocol); reuses the relay's
+     * objects for the shared sources */
+    static const char *const neg_sources[] = {
+        "tools/neg_harness.c", SRC_FOLDER"negentropy.c", SRC_FOLDER"crypto.c",
+        SRC_FOLDER"json_lite.c", SRC_FOLDER"schnorr_batch.c",
+    };
+    static const char *const neg_vendor[] = {
+        THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c",
+        THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c",
+    };
+    objs.count = 0;
+    if (!project_objects(objdir, false, neg_sources, COUNT(neg_sources), &objs)) return 1;
+    if (!vendor_objects(objdir, neg_vendor, COUNT(neg_vendor), false, &objs)) return 1;
+    link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"neg_harness%s", suffix));
+    nob_da_append_many(&cmd, objs.items, objs.count);
     nob_cmd_append(&cmd, "-lpthread");
-    if (!cmd_run(&cmd)) return 1;
+    if (!link_run(&cmd, nob_temp_sprintf(BUILD_FOLDER"neg_harness%s", suffix), &objs)) return 1;
     return 0;
 }
