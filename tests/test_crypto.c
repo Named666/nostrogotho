@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "crypto.h"
+#include "hex.h"
 
 /* Test count_leading_zero_bits with valid hex */
 static void test_count_leading_zero_bits(void) {
@@ -67,8 +68,25 @@ static void test_relay_sign(void) {
     crypto_deinit();
 }
 
+/* hex_digit_ci (table) vs the plain definition for all 256 bytes; the
+ * strict hex_digit agrees on everything but 'A'-'F'. */
+static int test_hex_digits(void) {
+    int bad = 0;
+    for (int c = 0; c < 256; c++) {
+        int want = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (hex_digit_ci((char) c) != want) bad++;
+        if (hex_digit((char) c) != (c >= 'A' && c <= 'F' ? -1 : want)) bad++;
+    }
+    uint8_t a[4], b[4]; size_t n;
+    if (!hex_to_bytes("00fFaA09", 8, a, 4, &n) || !hex_decode("00ffaa09", 4, b) || memcmp(a, b, 4)) bad++;
+    if (hex_to_bytes("0g", 2, a, 4, &n) || hex_to_bytes("abc", 3, a, 4, &n) || hex_decode("0A", 1, a)) bad++;
+    printf("%s: hex digit tables (%d mismatches)\n", bad ? "FAIL" : "PASS", bad);
+    return bad;
+}
+
 int main(void) {
     printf("Running crypto tests...\n");
+    if (test_hex_digits()) return 1;
     test_count_leading_zero_bits();
     test_signature_verify();
     test_relay_sign();

@@ -1,8 +1,10 @@
 #ifndef NG_HEX_H
 #define NG_HEX_H
 /* Lowercase hex, the encoding of ids, pubkeys and signatures (NIP-01).
- * Strict: 'A'-'F' is not a hex digit here. (hex_to_bytes in crypto.h also
- * takes uppercase; JSON \uXXXX escapes are decoded in json_lite.c.) */
+ * Strict: 'A'-'F' is not a hex digit here. hex_digit_ci also takes
+ * uppercase; it backs hex_to_bytes (crypto.h), whose callers either got
+ * already-validated lowercase input or accept operator-written hex
+ * (ratelimit ban lists). JSON \uXXXX escapes are decoded in json_lite.c. */
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -10,6 +12,16 @@
 /* 0..15 for '0'-'9' / 'a'-'f', else -1. */
 static inline int hex_digit(char c) {
     return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+}
+
+/* 0..15 for '0'-'9' / 'a'-'f' / 'A'-'F', else -1 (one table load). */
+static inline int hex_digit_ci(char c) {
+    static const signed char t[256] = {
+        ['0'] = 1, ['1'] = 2, ['2'] = 3, ['3'] = 4, ['4'] = 5, ['5'] = 6, ['6'] = 7, ['7'] = 8, ['8'] = 9, ['9'] = 10,
+        ['a'] = 11, ['b'] = 12, ['c'] = 13, ['d'] = 14, ['e'] = 15, ['f'] = 16,
+        ['A'] = 11, ['B'] = 12, ['C'] = 13, ['D'] = 14, ['E'] = 15, ['F'] = 16,
+    };
+    return t[(unsigned char) c] - 1;               /* stored +1 so the zero fill means "not hex" */
 }
 
 /* s[0..n) is all lowercase hex digits. */

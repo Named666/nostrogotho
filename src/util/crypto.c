@@ -267,24 +267,6 @@ void crypto_thread_cleanup(void) {
  * Helper Functions
  * ============================================================================ */
 
-/* hex_value - Convert a single hex character to numeric value
- * 
- * Converts '0'-'9', 'a'-'f', 'A'-'F' to 0-15.
- * 
- * Args: c - character to convert
- * Returns: 0-15 on valid hex digit, -1 if not hex
- */
-/* 0-15 for a hex digit, -1 otherwise: one load instead of three range tests. */
-#define HV_ROW(b) -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1
-static const int8_t hex_lut[256] = {
-    HV_ROW(0), HV_ROW(1), HV_ROW(2),
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, -1, -1, -1, -1, -1, -1,
-    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, HV_ROW(5),
-    -1, 10, 11, 12, 13, 14, 15, -1, -1, -1, -1, -1, -1, -1, -1, -1, HV_ROW(7),
-    HV_ROW(8), HV_ROW(9), HV_ROW(a), HV_ROW(b), HV_ROW(c), HV_ROW(d), HV_ROW(e), HV_ROW(f),
-};
-#undef HV_ROW
-static inline int hex_value(char c) { return hex_lut[(unsigned char) c]; }
 
 /* json_escape_string - Escape a string for use in JSON
  *
@@ -419,7 +401,7 @@ bool hex_to_bytes(const char *hex, size_t hex_len, uint8_t *bytes,
     }
     
     for (size_t i = 0; i < byte_count; i++) {
-        int hi = hex_value(hex[i * 2]), lo = hex_value(hex[i * 2 + 1]);
+        int hi = hex_digit_ci(hex[i * 2]), lo = hex_digit_ci(hex[i * 2 + 1]);
         if ((hi | lo) < 0) return false;
         bytes[i] = (uint8_t)((hi << 4) | lo);
     }
@@ -821,13 +803,13 @@ int count_leading_zero_bits(const char *hex) {
     
     /* Validate that all characters are valid hex digits */
     for (const char *p = hex; *p; p++) {
-        if (hex_value(*p) < 0) return 0;  /* Invalid hex, return 0 */
+        if (hex_digit_ci(*p) < 0) return 0;  /* Invalid hex, return 0 */
     }
     
     int count = 0;
     
     for (const char *p = hex; *p; p++) {
-        int nibble = hex_value(*p);
+        int nibble = hex_digit_ci(*p);
         
         if (nibble == 0) {
             count += 4;
