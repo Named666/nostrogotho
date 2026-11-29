@@ -216,7 +216,6 @@ void aq_tls_cleanup(void) {
     free(tas); tas = NULL; n_tas = cap_tas = 0;
 }
 
-size_t aq_tls_anchor_count(void) { return n_tas; }
 size_t aq_tls_conn_bytes(void) { return sizeof(aq_tls_t); }
 size_t aq_tls_handshake_bytes(void) { return sizeof(aq_x509_t); }
 

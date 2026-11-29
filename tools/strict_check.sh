@@ -7,7 +7,7 @@ cd "$(dirname "$0")/.."
 STD=${1:-gnu99}
 CC=${CC:-cc}   # e.g. CC="zig cc" for clang
 W="-Wall -Wextra -Wpedantic -Wconversion -Wshadow -Wstrict-prototypes -Wmissing-prototypes"
-D="-D_GNU_SOURCE -DSECP256K1_STATIC -DLIBUS_NO_SSL -DENABLE_MODULE_ECDH=1 -DENABLE_MODULE_EXTRAKEYS=1 -DENABLE_MODULE_SCHNORRSIG=1 -DENABLE_MODULE_MUSIG=1 -DENABLE_MODULE_ELLSWIFT=1 -DENABLE_MODULE_SILENTPAYMENTS=1 -DENABLE_MODULE_RECOVERY=1 -DECMULT_WINDOW_SIZE=15 -DCOMB_BLOCKS=43 -DCOMB_TEETH=6"
+D="-D_GNU_SOURCE -DSECP256K1_STATIC -DLIBUS_NO_SSL -DENABLE_MODULE_EXTRAKEYS=1 -DENABLE_MODULE_SCHNORRSIG=1 -DECMULT_WINDOW_SIZE=15 -DCOMB_BLOCKS=43 -DCOMB_TEETH=6"
 I="-Ibuild -I. -Isrc -isystem thirdparty -isystem thirdparty/usockets/src -isystem thirdparty/secp256k1/include -isystem thirdparty/secp256k1 -isystem thirdparty/secp256k1/src -isystem thirdparty/bearssl/inc"
 FILES=${FILES:-$(ls src/*.c src/ngws/*.c src/nips/*.c tools/ngload.c tools/ngws_bench_server.c tools/neg_harness.c tests/*.c | grep -v nip_template.c)}
 OUT=${OUT:-/tmp/strict_check.log}; : > "$OUT"

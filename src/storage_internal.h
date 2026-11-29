@@ -74,7 +74,6 @@ int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64
 int ngdb_rank_policy(const char *name);
 int ngdb_rank_view(int policy, int64_t *out);
 int ngdb_rank_k(void);
-void ngdb_rank_reset(void);
 
 void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, size_t cap);
 

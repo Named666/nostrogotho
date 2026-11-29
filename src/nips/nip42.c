@@ -99,22 +99,6 @@ const char *nip42_authenticated_pubkey(relay_conn_t *connection) {
     return client && client->pubkey[0] ? client->pubkey : NULL;
 }
 
-/* nip42_open_challenge - Generate a fresh challenge for an existing client
- * (used before emitting a NIP-67 "auth" hint). Returns false when the
- * connection has no client record. */
-bool nip42_open_challenge(relay_conn_t *connection, char challenge[17]) {
-    unsigned char random[8];
-    nip42_client_t *client = find_client(connection);
-    if (!client || !nip42_random_bytes(random, sizeof(random))) {
-        return false;
-    }
-    for (size_t index = 0; index < sizeof(random); index++) {
-        snprintf(client->challenge + index * 2, 3, "%02x", random[index]);
-    }
-    memcpy(challenge, client->challenge, sizeof(client->challenge));
-    return true;
-}
-
 const char *nip42_authenticate(relay_conn_t *connection, const event_t *event,
                                const char *service_url, time_t now) {
     nip42_client_t *client = find_client(connection);

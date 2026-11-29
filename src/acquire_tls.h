@@ -32,8 +32,6 @@ bool aq_tls_init(const char *ca_file, bool insecure);
 void aq_tls_cleanup(void);
 /* The system CA bundle aq_tls_init falls back to, or NULL. */
 const char *aq_tls_default_ca(void);
-/* Trust anchors loaded. */
-size_t aq_tls_anchor_count(void);
 
 /* A client engine for host (SNI + name check; an IP literal sends no SNI),
  * ready to emit its ClientHello. NULL on OOM. */

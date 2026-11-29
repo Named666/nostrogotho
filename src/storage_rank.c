@@ -129,12 +129,3 @@ int ngdb_rank_view(int policy, int64_t *out) {
 }
 
 int ngdb_rank_k(void) { return RANK_K; }
-
-/* Tests / shutdown: drop every view. */
-void ngdb_rank_reset(void) {
-    for (int i = 0; i < NVIEWS; i++) {
-        pthread_mutex_lock(&views[i].mu);
-        free(views[i].seq); views[i].seq = NULL; views[i].n = 0; views[i].at = 0;
-        pthread_mutex_unlock(&views[i].mu);
-    }
-}

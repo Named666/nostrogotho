@@ -9,11 +9,9 @@
 
 /* Create and track a NIP-42 challenge for a newly opened connection. */
 bool nip42_open(relay_conn_t *connection, char challenge[17]);
-/* Generate a fresh challenge for an already-tracked connection (NIP-67 auth
- * hint path). Returns false when the connection has no client record. */
-bool nip42_open_challenge(relay_conn_t *connection, char challenge[17]);
-/* nip42_open_challenge + send ["AUTH", <challenge>] (used with auth-required:
- * answers, since the client may have ignored the first challenge). */
+/* Send ["AUTH", <challenge>], opening a challenge if the connection has
+ * none (used with auth-required: answers, since the client may have ignored
+ * the first challenge). */
 void nip42_send_challenge(relay_conn_t *connection);
 /* Config nip42 (default 1): AUTH offered. Off: send_challenge is a no-op
  * and no connection ever has an authenticated pubkey. */
