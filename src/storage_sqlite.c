@@ -228,8 +228,26 @@ static void gen_publish(void) {
 /* After every commit on the writer connection (also autocommit statements,
  * e.g. the NIP-40 sweep). A rolled-back transaction's marks are published
  * with the next commit: only an extra invalidation. */
+/* WAL size after the last commit and when it happened, for the checkpointer. */
+static ng_atomic_int wal_frames;
+static ng_atomic_llong wal_commit_ms;
+static ng_atomic_ullong wal_commits;
+
+static long long mono_ms(void) {
+    struct timespec ts;
+#ifdef CLOCK_MONOTONIC_COARSE
+    clock_gettime(CLOCK_MONOTONIC_COARSE, &ts);
+#else
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+    return (long long) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
 static int gen_wal_hook(void *arg, sqlite3 *db, const char *name, int frames) {
     (void) arg;
+    ng_atomic_store(&wal_frames, frames);
+    ng_atomic_store(&wal_commit_ms, mono_ms());
+    ng_atomic_fetch_add(&wal_commits, 1);
     gen_publish();
     if (db_wal_ckpt > 0 && frames >= db_wal_ckpt) sqlite3_wal_checkpoint(db, name);
     return SQLITE_OK;
@@ -827,15 +845,13 @@ static bool storage_thread_open_sqlite3(bool readonly) {
             sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL;
             return false;
         }
-        if (db_gen_on) {
-            db_wal_ckpt = getenv("NG_WAL_CKPT") ? atoi(getenv("NG_WAL_CKPT")) : 0;
-            if (sqlite3_exec(ngdb_conn, gen_trigger_sql, NULL, NULL, NULL) != SQLITE_OK) {
-                fprintf(stderr, "writer change triggers failed: %s\n", sqlite3_errmsg(ngdb_conn));
-                sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL;
-                return false;
-            }
-            sqlite3_wal_hook(ngdb_conn, gen_wal_hook, NULL);   /* replaces wal_autocheckpoint's (emulated) */
+        db_wal_ckpt = getenv("NG_WAL_CKPT") ? atoi(getenv("NG_WAL_CKPT")) : 0;
+        if (db_gen_on && sqlite3_exec(ngdb_conn, gen_trigger_sql, NULL, NULL, NULL) != SQLITE_OK) {
+            fprintf(stderr, "writer change triggers failed: %s\n", sqlite3_errmsg(ngdb_conn));
+            sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL;
+            return false;
         }
+        sqlite3_wal_hook(ngdb_conn, gen_wal_hook, NULL);   /* replaces wal_autocheckpoint's (emulated) */
     }
     return true;
 }
@@ -863,10 +879,27 @@ static bool storage_exec_sqlite3(const char *sql) {
  * checkpoint: it waits for the current batch COMMIT, backfills the few
  * remaining frames and makes the next batch rewrite the WAL from the start.
  * The writer stalls only for that short tail. */
+/* A fully backfilled WAL is restarted by the next commit, which then
+ * writes and fsyncs a fresh WAL header before its frames: two fsyncs on
+ * the ACK path. Checkpointing every few hundred ms under light load did
+ * that to almost every commit. So the WAL is left to reach
+ * NG_CKPT_MIN_FRAMES (default 4096 pages, 8 MiB at 2 KiB) first, or to sit
+ * unchanged for 30 s; commits are durable in the WAL either way. */
 static bool storage_checkpoint_sqlite3(void) {
     int log = 0, done = 0;
     if (!ngdb_conn) return false;
+    static int min_frames = -1;
+    static unsigned long long done_n = ~0ull;   /* commit count at the last full backfill (this thread only) */
+    if (min_frames < 0) {
+        const char *v = getenv("NG_CKPT_MIN_FRAMES");
+        min_frames = v && atoi(v) >= 0 ? atoi(v) : 4096;
+    }
+    const unsigned long long n = ng_atomic_load(&wal_commits);
+    if (n == done_n) return true;                                     /* nothing new */
+    const long long at = ng_atomic_load(&wal_commit_ms);
+    if (ng_atomic_load(&wal_frames) < min_frames && mono_ms() - at < 30000) return true;
     if (sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) return false;
+    if (done >= log) done_n = n;
     static int restart_frames;
     if (!restart_frames) {
         const char *v = getenv("NG_WAL_RESTART_FRAMES");
