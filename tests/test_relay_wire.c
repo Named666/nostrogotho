@@ -105,8 +105,34 @@ static void test_event_sig(void) {
     }
 }
 
+static void test_parse_reply(void) {
+    relay_reply_t r;
+#define PR(s) relay_wire_parse_reply(s, strlen(s), &r)
+    CHECK(PR("[\"OK\",\"" ID "\",true,\"\"]") == RELAY_REPLY_OK && r.ok && r.id[0] == 'a' && !relay_reply_is(&r, "duplicate:"));
+    CHECK(PR("[\"OK\",\"" ID "\",true,\"duplicate: already have this event\"]") == RELAY_REPLY_OK && r.ok && relay_reply_is(&r, "duplicate:"));
+    CHECK(PR("[\"OK\",\"" ID "\",false,\"error: storage full\"]") == RELAY_REPLY_OK && !r.ok && relay_reply_is(&r, "error:") && !relay_reply_is(&r, "duplicate:"));
+    /* the word "duplicate:" later in the message is not the prefix */
+    CHECK(PR("[\"OK\",\"" ID "\",false,\"invalid: duplicate: x\"]") == RELAY_REPLY_OK && !relay_reply_is(&r, "duplicate:"));
+    CHECK(PR("[\"NOTICE\",\"invalid: malformed event\"]") == RELAY_REPLY_NOTICE);
+    const char *other[] = {
+        "[\"AUTH\",\"challenge\"]",
+        "[\"OK\",\"" ID "\",maybe,\"x\"]",                     /* not a bool */
+        "[\"OK\",\"" ID "\",truex\"x\"]",
+        "[\"OK\",\"" ID "x\",true,\"\"]",                      /* 65-char id */
+        "[\"OK\",\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\",true,\"\"]",  /* not lowercase */
+        "[\"OK\",\"" ID "\",true]",                              /* no message */
+        "",
+    };
+    for (size_t i = 0; i < sizeof(other) / sizeof(other[0]); i++)
+        CHECK(relay_wire_parse_reply(other[i], strlen(other[i]), &r) == RELAY_REPLY_OTHER);
+    const char *m = "[\"OK\",\"" ID "\",false,\"duplicate: x\"]";
+    for (size_t l = 0; l < 7 + 64 + 2 + 7; l++) CHECK(relay_wire_parse_reply(m, l, &r) == RELAY_REPLY_OTHER);   /* truncations */
+#undef PR
+}
+
 int main(void) {
     test_overload_reply();
+    test_parse_reply();
     test_event_sig();
     if (fails) { printf("FAIL %d checks\n", fails); return 1; }
     printf("test_relay_wire: all passed\n");

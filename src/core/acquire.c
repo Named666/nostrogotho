@@ -1,5 +1,6 @@
 /* acquire - see acquire.h. */
 #include "acquire.h"
+#include "relay_wire.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -428,20 +429,17 @@ static void persist_status(sess_t *s, bool ok, const char *err) {
 static void vc_send(relay_conn_t *rc, const char *json, size_t len) {
     vconn_t *v = (vconn_t *) (void *) rc;
     sess_t *s = &sess[v->sess];
-    if (len > 8 && !memcmp(json, "[\"NOTICE\"", 9)) {     /* unparsable EVENT: answered by NOTICE */
+    relay_reply_t r;
+    relay_reply_kind_t k = relay_wire_parse_reply(json, len, &r);
+    if (k == RELAY_REPLY_NOTICE) {                    /* unparsable EVENT: answered by NOTICE */
         ng_atomic_fetch_sub(&v->inflight, 1);
         ng_atomic_fetch_add(&st_rejected, 1);
         return;
     }
-    if (len < 7 + 64 + 2 || memcmp(json, "[\"OK\",\"", 7) != 0) return;   /* AUTH challenge etc. */
-    const char *id = json + 7;
-    const char *p = id + 64;
-    if (*p != '"' || p[1] != ',') return;
-    p += 2;
-    bool ok = !strncmp(p, "true", 4);
-    const char *m = strchr(p, '"');
-    bool dup = m && !strncmp(m + 1, "duplicate:", 10);
-    bool refused = !ok && m && (!strncmp(m + 1, "error:", 6));   /* overload / storage: retry later */
+    if (k != RELAY_REPLY_OK) return;                  /* AUTH challenge etc. */
+    const char *id = r.id;
+    bool ok = r.ok, dup = relay_reply_is(&r, "duplicate:");
+    bool refused = !ok && relay_reply_is(&r, "error:");   /* overload / storage: retry later */
     ng_atomic_fetch_sub(&v->inflight, 1);
     if (ok || dup) {
         ng_atomic_fetch_add(dup ? &st_dup : &st_accepted, 1);

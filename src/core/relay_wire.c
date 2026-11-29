@@ -63,3 +63,23 @@ bool relay_wire_event_sig(const char *d, size_t len,
     memcpy(id, tid, 32); memcpy(pubkey, tpk, 32); memcpy(sig, tsig, 64);
     return true;
 }
+
+relay_reply_kind_t relay_wire_parse_reply(const char *json, size_t len, relay_reply_t *out) {
+    if (len >= 9 && !memcmp(json, "[\"NOTICE\"", 9)) return RELAY_REPLY_NOTICE;
+    /* ["OK"," + 64 + ", + true|false + ," + ... */
+    if (len < 7 + 64 + 2 + 4 + 2 || memcmp(json, "[\"OK\",\"", 7) != 0) return RELAY_REPLY_OTHER;
+    const char *id = json + 7, *p = id + 64, *end = json + len;
+    if (!hex_is(id, 64) || p[0] != '"' || p[1] != ',') return RELAY_REPLY_OTHER;
+    p += 2;
+    bool ok;
+    if (end - p >= 6 && !memcmp(p, "true,\"", 6)) { ok = true; p += 6; }
+    else if (end - p >= 7 && !memcmp(p, "false,\"", 7)) { ok = false; p += 7; }
+    else return RELAY_REPLY_OTHER;
+    out->id = id; out->ok = ok; out->msg = p; out->msg_len = (size_t) (end - p);
+    return RELAY_REPLY_OK;
+}
+
+bool relay_reply_is(const relay_reply_t *r, const char *prefix) {
+    size_t n = strlen(prefix);
+    return r->msg_len >= n && !memcmp(r->msg, prefix, n);
+}

@@ -1,5 +1,6 @@
 /* segment - see segment.h. */
 #include "segment.h"
+#include "relay_wire.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -326,16 +327,11 @@ static imp_conn_t *imp_c;
 
 static void ic_send(relay_conn_t *rc, const char *json, size_t len) {
     imp_conn_t *c = (imp_conn_t *) (void *) rc;
-    if (len < 7 + 64 + 2 || memcmp(json, "[\"OK\",\"", 7) != 0) {
-        if (len > 8 && !memcmp(json, "[\"NOTICE\"", 9)) { ng_atomic_fetch_add(&imp_rej, 1); ng_atomic_fetch_sub(&c->inflight, 1); }
-        return;
-    }
-    const char *p = json + 7 + 64 + 2;
-    bool ok = !strncmp(p, "true", 4);
-    const char *m = strchr(p, '"');
-    if (ok) ng_atomic_fetch_add(m && !strncmp(m + 1, "duplicate:", 10) ? &imp_dup : &imp_ok, 1);
-    else if (m && !strncmp(m + 1, "duplicate:", 10)) ng_atomic_fetch_add(&imp_dup, 1);
-    else ng_atomic_fetch_add(&imp_rej, 1);
+    relay_reply_t r;
+    relay_reply_kind_t k = relay_wire_parse_reply(json, len, &r);
+    if (k == RELAY_REPLY_OTHER) return;
+    if (k == RELAY_REPLY_OK && relay_reply_is(&r, "duplicate:")) ng_atomic_fetch_add(&imp_dup, 1);
+    else ng_atomic_fetch_add(k == RELAY_REPLY_OK && r.ok ? &imp_ok : &imp_rej, 1);
     ng_atomic_fetch_sub(&c->inflight, 1);
 }
 static void ic_close(relay_conn_t *rc) { ng_atomic_store(&rc->closed, true); }
