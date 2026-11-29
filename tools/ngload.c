@@ -64,6 +64,7 @@ static double rate; static int warmup = 1, cbatch = 256, quiet, server_pid, mode
 static const char *evfile;
 static char **events; static size_t nevents;
 static uint64_t *ev_sent_ns;        /* fanout: send time per event index */
+static uint64_t *ev_max_ns;         /* fanout: slowest delivery per event (NGLOAD_EVLAT=1 prints them) */
 static ng_atomic_size ev_next;        /* next event index to send */
 /* nostr-real */
 static const char *scenfile, *browsefile, *stormspec;
@@ -361,7 +362,9 @@ static void on_message(thr_t *t, conn_t *c, int op, uint8_t *p, size_t n) {
         if (n > 12 && memcmp(p, "[\"EVENT\",\"f\"", 12) == 0) {
             long i = parse_index_from_event(p, n);
             if (i >= 0 && (size_t) i < nevents && ev_sent_ns[i]) {
-                if (m) { t->msgs++; hadd(&t->hist, now_ns() - ev_sent_ns[i]); }
+                uint64_t d = now_ns() - ev_sent_ns[i], cur = __atomic_load_n(&ev_max_ns[i], __ATOMIC_RELAXED);
+                while (d > cur && !__atomic_compare_exchange_n(&ev_max_ns[i], &cur, d, true, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+                if (m) { t->msgs++; hadd(&t->hist, d); }
             }
         } else if (n > 5 && memcmp(p, "[\"OK\"", 5) == 0) {
             c->inflight--;
@@ -586,6 +589,7 @@ static void load_events(void) {
     }
     free(line); fclose(f);
     ev_sent_ns = calloc(nevents, sizeof(uint64_t));
+    ev_max_ns = calloc(nevents, sizeof(uint64_t));
 }
 
 static char **load_lines(const char *path, size_t *n) {
@@ -733,6 +737,11 @@ int main(int argc, char **argv) {
         }
     }
     (void) m0; (void) b0;
+    if (mode == M_NFAN && getenv("NGLOAD_EVLAT") && ev_max_ns) {     /* stderr: one line per published event */
+        for (size_t i = 0; i < nevents && ev_sent_ns[i]; i++) {
+            fprintf(stderr, "ev %zu sent_ms=%.1f max_ms=%.2f\n", i, (double) (ev_sent_ns[i] - ev_sent_ns[0]) / 1e6, (double) ev_max_ns[i] / 1e6);
+        }
+    }
     printf("mode=%s conns=%d open=%d failed=%d threads=%d src_ips=%d connect_s=%.2f",
            ms, nconns, ng_atomic_load(&total_open), ng_atomic_load(&total_failed), nthreads, nsrc, connect_s);
     printf(" connected=%d dropped=%d", connected, connected - ng_atomic_load(&total_open));
