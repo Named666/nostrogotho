@@ -10,7 +10,7 @@ REQs coalesce, a key is admitted only on its second miss, and the cache is bound
 from the relay's shutdown stats line."""
 import os, re, sys, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 
 def stats(r):
     r.stop()
@@ -124,8 +124,8 @@ check("a repeated reply over 1/64 of the cache (~80 KB) is not admitted", st and
 r = Relay("stats_log_secs = 1\n")
 w = WS(r.port)
 for i in range(3): w.req(f"l{i}", {"kinds": [1], "limit": 3})
-time.sleep(2.5)
-m = re.findall(r"stats: conns=(\d+) .*qcache_hits=(\d+) .*qcache_misses=(\d+) qcache_cold=(\d+)", r.logtext())
+stats = lambda: re.findall(r"stats: conns=(\d+) .*qcache_hits=(\d+) .*qcache_misses=(\d+) qcache_cold=(\d+)", r.logtext())
+m = until(stats, 10, ok=lambda v: v and v[-1][1:] == ("1", "1", "1"))
 check("stats_log_secs = 1: live stats line with the cache counters (1 cold, 1 miss, 1 hit)",
       m and m[-1][1:] == ("1", "1", "1") and int(m[-1][0]) >= 1, m[-1:] if m else r.logtext()[-300:])
 r.stop()

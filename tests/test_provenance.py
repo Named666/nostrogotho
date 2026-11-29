@@ -6,6 +6,7 @@ Also: an event a local client already published, then seen on the
 upstreams, is not dispatched again; history from three upstreams likewise."""
 import os, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ngtest
 from ngtest import Key, WS, Relay, check, summary
 
 ups = [Relay("") for _ in range(3)]
@@ -16,13 +17,7 @@ def db_q(relay, sql, args=()):
     try: return db.execute(sql, args).fetchall()
     finally: db.close()
 
-def until(fn, secs=20):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < secs:
-        v = fn()
-        if v: return v
-        time.sleep(0.2)
-    return fn()
+def until(fn, secs=20): return ngtest.until(fn, secs)
 
 def pub_all(e):
     for u in ups:

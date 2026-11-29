@@ -8,7 +8,7 @@ or when it stays unreachable; local names are refused unless
 acquire_hinted_private = 1."""
 import os, re, shutil, socket, sqlite3, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 from fakeup import Upstream, test_ca
 
 D = tempfile.mkdtemp(prefix="nghint-")
@@ -17,12 +17,7 @@ if not tc:
     print("SKIP: openssl not found"); sys.exit(0)
 ctx, ca = tc
 
-def wait(cond, secs=20):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < secs:
-        if cond(): return True
-        time.sleep(0.2)
-    return False
+def wait(cond, secs=20): return until(cond, secs)
 
 def q(db, sql, *a):
     c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=10)

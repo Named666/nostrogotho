@@ -4,7 +4,7 @@ dropping connections or subscriptions; startup-only keys keep their running
 value; an invalid file is rejected whole and the running config stays."""
 import json, os, signal, sys, time
 sys.path.insert(0, os.path.dirname(__file__))
-from ngtest import Key, Relay, WS, check, summary
+from ngtest import Key, Relay, WS, check, summary, until
 
 
 def info(r):
@@ -16,12 +16,7 @@ def write(r, text):
     os.replace(r.conf + ".tmp", r.conf)      # like an editor's atomic save
 
 
-def wait_for(cond, timeout=10):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < timeout:
-        if cond(): return True
-        time.sleep(.1)
-    return False
+wait_for = until
 
 
 def live(a, b, k, sub):

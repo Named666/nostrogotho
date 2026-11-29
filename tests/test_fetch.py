@@ -8,7 +8,7 @@ and a later REQ finds them stored (EOSE "finish"). Not for big id lists
 (> 64), not for other filter shapes, not with acquire_fetch_misses = 0."""
 import os, re, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 from fakeup import Upstream
 
 now = int(time.time())
@@ -52,8 +52,9 @@ evs, eose = ws.req("c", {"kinds": [0], "authors": [P.pk]})
 check("missing profile: EOSE without finish", evs == [] and eose[2:] in ([[]], []), eose)
 got = live(ws, "c")
 check("profile fetched and delivered live", [e["id"] for e in got] == [prof["id"]], got)
-time.sleep(0.5)
-evs, _ = ws.req("d", {"kinds": [10002], "authors": [P.pk]})
+def stored(sub, f):                                  # one REQ, closed again (a poll must not pile up subs)
+    evs, _ = ws.req(sub, f); ws.send(["CLOSE", sub]); return evs
+evs = until(lambda: stored("d", {"kinds": [10002], "authors": [P.pk]}), 10)
 check("the same fetch brought the relay list (kinds 0, 3, 10002)", [e["id"] for e in evs] == [rl["id"]], evs)
 evs, eose = ws.req("e", {"kinds": [1], "authors": [A.pk]})
 check("other filter shapes do not fetch (kind 1 by author: stored only)", [e["id"] for e in evs] == [E["id"]] and eose[2:] == [["finish"]], (len(evs), eose))
@@ -64,8 +65,7 @@ check("unknown id: asked once, still pending right after (no finish twice)", eos
 big = [("%064x" % i) for i in range(65)]
 evs, eose = ws.req("h", {"ids": big})
 check("65 ids: over the bound, no fetch (finish)", eose[2:] == [["finish"]], eose)
-time.sleep(0.5)
-ngf = [m for m in u.reqs() if m[1] == "ngf"]
+ngf = until(lambda: [m for m in u.reqs() if m[1] == "ngf"], 10, ok=lambda v: len(v) >= 3)
 check("upstream got fetch REQs: ids + authors/kinds 0,3,10002 (3 total)",
       len(ngf) == 3 and ngf[0][2] == {"ids": [E["id"]]} and ngf[1][2] == {"authors": [P.pk], "kinds": [0, 3, 10002]}, ngf)
 check("fetch REQs closed after EOSE", sum(1 for m in u.msgs if m[0] == "CLOSE" and m[1] == "ngf") >= 3)
@@ -86,8 +86,7 @@ for s in ("w1", "w2"): ws.req(s, {"kinds": [1], "limit": 5})       # second miss
 gone = "cd" * 32
 t0 = time.monotonic(); evs, eose = ws.req("p", {"ids": [gone]}); tp = time.monotonic() - t0
 check("hung source: the fetching REQ still gets its EOSE at once (no finish)", tp < 1.0 and eose[2:] in ([[]], []), (tp, eose))
-time.sleep(0.3)
-check("the hung fetch was sent", any(m[1] == "ngf" for m in u2.reqs()), u2.reqs())
+check("the hung fetch was sent", until(lambda: any(m[1] == "ngf" for m in u2.reqs()), 10), u2.reqs())
 t0 = time.monotonic(); evs, eose = ws.req("q", {"kinds": [1], "limit": 5}); tq = time.monotonic() - t0
 check("while it is pending: the cached query answers at once", tq < 0.5 and [e["id"] for e in evs][:1] == [loc["id"]], (tq, len(evs)))
 u2.stop(); u2.drop()                                 # the source goes away mid-fetch
@@ -100,8 +99,8 @@ t0 = time.monotonic(); evs, eose = ws.req("t", {"kinds": [1], "limit": 5}); tt =
 check("source down: cached query answers at once", tt < 0.5 and [e["id"] for e in evs][:1] == [loc["id"]], tt)
 evs, eose = ws.req("v", {"ids": ["ef" * 32]})
 check("no open upstream: a miss is not fetched, local EOSE finish", eose[2:] == [["finish"]], eose)
-time.sleep(1.5)
-m = re.findall(r"stats: .* fetch_asked=(\d+) fetch_reqs=(\d+)", r.logtext())
+fstats = lambda: re.findall(r"stats: .* fetch_asked=(\d+) fetch_reqs=(\d+)", r.logtext())
+m = until(fstats, 10, ok=lambda v: v and v[-1] == ("1", "1"))
 check("live stats line carries the fetch counters (1 asked, 1 REQ)", m and m[-1] == ("1", "1"), m[-1:])
 r.stop()
 

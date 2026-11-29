@@ -8,7 +8,7 @@ namespace (unshare -rm); skipped where that is not available."""
 import os, shutil, socket, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ngtest
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 from fakeup import Upstream, test_ca
 
 D = tempfile.mkdtemp(prefix="ngrebind-")
@@ -41,12 +41,7 @@ R, X, Y = Key(), Key(), Key()
 now = int(time.time())
 url6 = f"wss://rebind6.example.org:{h6.port}"; url4 = f"wss://rebind4.example.org:{v4.port}"
 
-def wait(cond, secs=15):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < secs:
-        if cond(): return True
-        time.sleep(0.2)
-    return cond()
+wait = until
 
 def run(extra):
     saved = ngtest.BIN; ngtest.BIN = "unshare"

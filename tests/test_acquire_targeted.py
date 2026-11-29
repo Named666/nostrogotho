@@ -7,7 +7,7 @@ acquire_authors_per_req) bounds the lists; a changed follow list is picked
 up at the next refresh; the targeted cursor survives a restart."""
 import os, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 from fakeup import Upstream
 
 def q(db, sql, *a):
@@ -15,12 +15,7 @@ def q(db, sql, *a):
     try: return c.execute(sql, a).fetchall()
     finally: c.close()
 
-def wait(cond, secs=15):
-    t0 = time.monotonic()
-    while time.monotonic() - t0 < secs:
-        if cond(): return True
-        time.sleep(0.1)
-    return False
+wait = until
 
 R, X, Y, Z, W = Key(), Key(), Key(), Key(), Key()
 now = int(time.time())

@@ -13,9 +13,20 @@ def check(name, cond, detail=""):
     print(f"[{'PASS' if cond else 'FAIL'}] {name} {detail}", flush=True)
 
 
+def until(fn, secs=15, ok=bool, step=0.05):
+    """Poll fn() until ok(value) or secs pass; returns the last value. Use it
+    for every 'eventually' assertion: a fixed sleep only proves that
+    something does NOT happen."""
+    t0 = time.monotonic()
+    while True:
+        v = fn()
+        if ok(v) or time.monotonic() - t0 >= secs: return v
+        time.sleep(step)
+
+
 def summary():
     print(f"{sum(results)}/{len(results)} passed")
-    return 0 if all(results) else 1
+    return 0 if results and all(results) else 1     # no checks run is a failure
 
 
 # Relay temp dirs are removed at exit when every check passed and nothing

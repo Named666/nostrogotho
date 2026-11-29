@@ -9,7 +9,7 @@ restart both converge without duplicates, and the default config opens no
 upstream connection; a wss:// IP literal is refused (no name to verify)."""
 import os, random, re, signal, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 
 random.seed(7)
 ups = [Relay("") for _ in range(3)]
@@ -83,13 +83,13 @@ check("catcher converged on the union of three upstreams", n == total, f"{n}/{to
 ids = all_ids(cat)
 check("every id served", len(set(ids)) == total, f"{len(set(ids))} distinct")
 check("exactly the upstream events", set(ids) == set(truth))
-time.sleep(2)                                     # provenance rows are written after the OKs
-src = db_q(cat, "SELECT count(*) FROM event_source")[0][0]
-want_src = sum(len(w) for w in truth.values())
+want_src = sum(len(w) for w in truth.values())     # provenance rows are written after the OKs
+src = until(lambda: db_q(cat, "SELECT count(*) FROM event_source")[0][0], 15, ok=lambda v: v == want_src)
 check("one provenance row per (event, upstream)", src == want_src, f"{src}/{want_src}")
 rows = db_q(cat, "SELECT count(*), count(DISTINCT id) FROM event")[0]
 check("one stored row per id", rows[0] == rows[1] == total, rows)
-bf = db_q(cat, "SELECT count(*) FROM fetch_cursor WHERE stream_id = 'backfill' AND reconcile_state = 2")[0][0]
+bf = until(lambda: db_q(cat, "SELECT count(*) FROM fetch_cursor WHERE stream_id = 'backfill' AND reconcile_state = 2")[0][0],
+           15, ok=lambda v: v == 3)                 # cursors are persisted after the events
 check("backfill finished on every upstream", bf == 3, db_q(cat, "SELECT relay_id, stream_id, since_checkpoint, until_checkpoint, reconcile_state FROM fetch_cursor"))
 check("catcher admitted through the normal pipeline (stats)", "acquire: 3 upstream relay(s)" in cat.logtext())
 
@@ -121,8 +121,8 @@ e = keys[1].ev("after upstream restart", 1, [])
 p = WS(ups[2].port); p.publish(e); p.close(); truth[e["id"]] = {2}
 n = converge(cat, len(truth), 30)
 check("reconnected to a restarted upstream", n == len(truth), f"{n}/{len(truth)}")
-time.sleep(2)
-st = db_q(cat, "SELECT count(*) FROM relay_source WHERE last_connected_at IS NOT NULL")[0][0]
+st = until(lambda: db_q(cat, "SELECT count(*) FROM relay_source WHERE last_connected_at IS NOT NULL")[0][0], 15,
+           ok=lambda v: v == 3)
 check("relay_source health recorded", st == 3, st)
 cat.stop()
 log = cat.logtext()
