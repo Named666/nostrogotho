@@ -14,7 +14,7 @@ rm -rf "$L"; mkdir -p "$L"
 # Longest first (they bound the wall time).
 ALL="consistency acquire overload nips nips_sqlite memidx_crash acquire_bad fetch sub_release
 acquire_targeted acquire_hinted acquire_tls acquire_repair rebind durability wal_truncate qcache
-segment nip77 negentropy provenance projections rank followers_count qcache_churn handoff
+segment nip77 negentropy provenance projections rank followers_count qcache_churn handoff tricks
 interest_share metrics export backup migration follow_list replaceable_compat
 replaceable_compat_sqlite reload config listen_backlog nip13 core dedupe dedupe_norecent
 strfry_interop ws_conformance"

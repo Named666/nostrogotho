@@ -6,9 +6,9 @@ src/*/hex.h               ctest:test_crypto ctest:test_json_util ctest:test_rela
 src/*/json_lite.*         ctest:test_json_util ctest:test_relay_wire nips core
 src/*/json_util.*         ctest:test_json_util nips core
 src/*/nostrogotho.*       ctest:test_json_util ctest:test_storage nips
-src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr_batch nips
+src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr_batch nips tricks
 src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
-src/*/relay_wire.*        ctest:test_relay_wire overload nips
+src/*/relay_wire.*        ctest:test_relay_wire overload nips tricks
 src/*/ws_proto.*          ctest:test_ws_proto ws_conformance
 src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog
 src/*/ng_config.*         ctest:test_config_parse config reload
@@ -27,11 +27,11 @@ src/*/storage_rank.c      ctest:test_storage_topk rank
 src/*/storage_acquire.c   ctest:test_storage_acquire acquire provenance
 src/*/storage_vfs.*       durability wal_truncate
 src/*/storage*.h          ctest:test_storage nips durability
-src/*/qcache.*            qcache qcache_churn
+src/*/qcache.*            qcache qcache_churn tricks
 src/*/relay_core.*        nips core qcache sub_release consistency
 src/*/relay_conn.*        nips sub_release overload
 src/*/relay_body.*        nips qcache sub_release overload
-src/*/ngb_*               nips overload durability consistency handoff
+src/*/ngb_*               nips overload durability consistency handoff tricks
 src/*/backend_ngws.c      metrics overload nips handoff rebind
 src/*/projector.*         projections follow_list interest_share
 src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch
