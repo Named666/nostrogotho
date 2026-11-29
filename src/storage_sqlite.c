@@ -232,6 +232,12 @@ static void gen_publish(void) {
 static ng_atomic_int wal_frames;
 static ng_atomic_llong wal_commit_ms;
 static ng_atomic_ullong wal_commits;
+static ng_atomic_ullong wal_frames_total;   /* pages appended to the WAL by commits (metrics) */
+
+void storage_wal_stats(unsigned long long *commits, unsigned long long *frames) {
+    *commits = ng_atomic_load(&wal_commits);
+    *frames = ng_atomic_load(&wal_frames_total);
+}
 
 static long long mono_ms(void) {
     struct timespec ts;
@@ -245,6 +251,8 @@ static long long mono_ms(void) {
 
 static int gen_wal_hook(void *arg, sqlite3 *db, const char *name, int frames) {
     (void) arg;
+    int before = ng_atomic_load(&wal_frames);      /* a restarted WAL starts again at 0 */
+    ng_atomic_fetch_add(&wal_frames_total, (unsigned long long) (frames > before ? frames - before : frames));
     ng_atomic_store(&wal_frames, frames);
     ng_atomic_store(&wal_commit_ms, mono_ms());
     ng_atomic_fetch_add(&wal_commits, 1);

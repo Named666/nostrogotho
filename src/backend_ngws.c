@@ -157,6 +157,9 @@ static size_t metrics_text(char *b, size_t cap) {
     M("closed_total_limit_total", "counter", "Connections closed for exceeding total_outbound_max.", ns.closed_total_limit);
     M("read_paused_total", "counter", "Times a connection's reads were paused for backlog.", ng_atomic_load(&stat_read_paused));
     M("batch_verified_total", "counter", "Signatures verified in batches.", ngb_workers_preverified());
+    { unsigned long long wc, wf; storage_wal_stats(&wc, &wf);
+      M("db_commits_total", "counter", "Write transactions committed.", wc);
+      M("wal_frames_total", "counter", "WAL pages appended by commits.", wf); }
     if (qcache_enabled()) {
         qcache_stats_t qs; qcache_stats(&qs);
         if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_qcache_total Query cache lookups, by result.\n"
