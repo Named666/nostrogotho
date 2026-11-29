@@ -225,8 +225,31 @@ for the two ng builds):
 | strfry | 0.24M (overloaded, p50 3.6 s) or aborted | — | 105 / 109–113 ms | 39–42k | 1154–1170 |
 
 The trickle p99 is the slowest of 9 events × 1 000 deliveries, so one slow
-fsync sets it; the h1 outliers did not repeat in a second batch of 4 and
-p50 is unchanged, but it is worth watching.
+event sets it.
+
+### Trickle p99 outliers → one fsync per commit (6ef739e)
+Traced with `NGLOAD_EVLAT=1` (ngload prints each event's slowest delivery)
+and a temporary per-batch writer / per-fsync trace: every slow event
+(17–54 ms) had a matching slow COMMIT whose WAL fsync alone took
+14–26 ms; delivery after the commit was a steady ~3.5 ms. Not the lazy
+`nx_io` or the idle trim (NGWS_NO_MALLOPT=1 made no difference).
+
+The trace also showed **two** fsyncs per commit under light load. The
+checkpointer ran a PASSIVE checkpoint every 250 ms, which fully backfilled
+the WAL after each event; the next commit then restarted the WAL and had to
+write and fsync a new WAL header (SQLite's `syncHeader`, required for
+correctness) before its own frames. The checkpointer now waits until the WAL
+holds ≥ 4096 frames (8 MiB at 2 KiB; `NG_CKPT_MIN_FRAMES`) or has been
+unchanged for 30 s. Commits stay FULL-synced in the WAL; crash recovery
+replays at most ~8 MiB.
+
+| trickle, 8 interleaved reps | p50 | runs with p99 > 10 ms |
+|---|---|---|
+| h1 (6b5105a) | 3.3–8.3 ms (median 4.0) | 4 of 8 |
+| h3 (6ef739e) | 3.3–3.7 ms (median 3.5) | 1 of 8 |
+
+Publish is unchanged or slightly better (4 reps: h3 39.3–45.8k vs h1
+34.8–45.5k, p50 20–24 ms both).
 
 ## 6. What is left
 
