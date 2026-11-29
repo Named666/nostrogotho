@@ -64,6 +64,6 @@ const char *relay_conn_peer(const relay_conn_t *conn);
  * slot once at startup (plugin constructor/init), then get/set per conn. */
 int relay_conn_slot_alloc(void);
 void *relay_conn_get_slot(const relay_conn_t *conn, int slot);
-void relay_conn_set_slot(relay_conn_t *conn, int slot, void *value);
+bool relay_conn_set_slot(relay_conn_t *conn, int slot, void *value);   /* false: out of memory */
 
 #endif /* RELAY_CONN_H_ */

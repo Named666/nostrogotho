@@ -15,7 +15,7 @@
  *            not queue a record for this connection (ngb_outbox.c; it holds
  *            a reference, so it has run before the last unref), then once
  *            by ngb_destroy to free the object on its loop.
- *   failed   0 -> 1 when that happens (atomic); later records are refused.
+ *   base.bfailed  false -> true when that happens (atomic); later records are refused.
  *   pending  messages queued to the worker and not yet handled (atomic).
  *   out_buffered  socket output backlog as last seen by its loop (atomic,
  *            relaxed: an admission hint, not a synchronization point).
@@ -36,7 +36,6 @@ typedef struct {
     relay_conn_t base;              /* must be first; base.lidx = owning loop */
     ngws_socket_t *ws;
     ngws_task_t task;               /* fail (at most once, holds a ref), then free */
-    ng_atomic_int failed;
     ng_atomic_int pending;
     ng_atomic_int out_buffered;     /* <= max_backpressure (< 2 GiB) */
 } ng_conn_t;

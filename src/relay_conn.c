@@ -31,17 +31,29 @@ int relay_conn_slot_alloc(void) {
 }
 
 void *relay_conn_get_slot(const relay_conn_t *conn, int slot) {
-    return conn && slot >= 0 && slot < RELAY_CONN_MAX_SLOTS ? conn->slots[slot] : NULL;
+    return conn && conn->slots && slot >= 0 && slot < RELAY_CONN_MAX_SLOTS ? conn->slots[slot] : NULL;
 }
 
-void relay_conn_set_slot(relay_conn_t *conn, int slot, void *value) {
-    if (conn && slot >= 0 && slot < RELAY_CONN_MAX_SLOTS) conn->slots[slot] = value;
+/* Most connections never use a plugin slot: the array is allocated on the
+ * first non-NULL store and freed with the connection. */
+bool relay_conn_set_slot(relay_conn_t *conn, int slot, void *value) {
+    if (!conn || slot < 0 || slot >= RELAY_CONN_MAX_SLOTS) return false;
+    if (!conn->slots) {
+        if (!value) return true;
+        conn->slots = (void **) calloc(RELAY_CONN_MAX_SLOTS, sizeof(void *));
+        if (!conn->slots) return false;
+    }
+    conn->slots[slot] = value;
+    return true;
 }
 
 void relay_conn_retain(relay_conn_t *conn) { ng_atomic_fetch_add(&conn->refs, 1); }
 
 void relay_conn_unref(relay_conn_t *conn) {
-    if (conn && ng_atomic_fetch_sub(&conn->refs, 1) == 1) conn->ops->destroy(conn);
+    if (conn && ng_atomic_fetch_sub(&conn->refs, 1) == 1) {
+        free(conn->slots); conn->slots = NULL;
+        conn->ops->destroy(conn);
+    }
 }
 
 relay_body_t *relay_body_new(const char *json, size_t len) {

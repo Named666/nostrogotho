@@ -79,8 +79,8 @@ bool nip42_open(relay_conn_t *connection, char challenge[17]) {
     for (size_t index = 0; index < sizeof(random); index++) {
         snprintf(client->challenge + index * 2, 3, "%02x", random[index]);
     }
+    if (fresh && !relay_conn_set_slot(connection, nip42_slot, client)) { free(client); return false; }
     memcpy(challenge, client->challenge, sizeof(client->challenge));
-    relay_conn_set_slot(connection, nip42_slot, client);
     return true;
 }
 

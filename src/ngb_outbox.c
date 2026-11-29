@@ -194,7 +194,7 @@ static void conn_fail_task(ngws_task_t *t, ngws_loop_t *loop) {
 /* A record for c could not be queued: mark c failed (its later records are
  * refused) and close it from its loop. Allocation-free; first caller wins. */
 static void conn_fail(ng_conn_t *c) {
-    if (ng_atomic_exchange(&c->failed, 1)) return;
+    if (ng_atomic_exchange(&c->base.bfailed, true)) return;
     fprintf(stderr, "outbox: out of memory queueing output for a connection from %s; closing it\n",
             relay_conn_peer(&c->base));
     relay_conn_retain(&c->base);
@@ -208,7 +208,7 @@ static void conn_fail(ng_conn_t *c) {
 static char *outbox_reserve(ng_conn_t *c, uint32_t kind, size_t len, relay_body_t *body) {
     int li = c->base.lidx;
     outbox_t *ob = &tl_outbox[li];
-    if (NG_UNLIKELY(ng_atomic_load_explicit(&c->failed, NG_MO_RELAXED))) return NULL;
+    if (NG_UNLIKELY(ng_atomic_load_explicit(&c->base.bfailed, NG_MO_RELAXED))) return NULL;
     if (NG_UNLIKELY(fault_armed) && fault_fire()) goto fail;
     if (NG_UNLIKELY(len > (size_t) UINT32_MAX - 8)) goto fail;   /* rec_t.len is 32-bit */
     size_t need = rec_size((uint32_t) len);

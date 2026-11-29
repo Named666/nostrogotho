@@ -101,7 +101,10 @@ static sync_conn_t *conn_state(relay_conn_t *c, bool create) {
     sync_conn_t *sc = (sync_conn_t *) relay_conn_get_slot(c, nip77_slot);
     if (!sc && create) {
         sc = (sync_conn_t *) calloc(1, sizeof *sc);
-        if (sc) { for (int i = 0; i < SYNC_PER_CONN; i++) sc->slot[i] = -1; relay_conn_set_slot(c, nip77_slot, sc); }
+        if (sc) {
+            for (int i = 0; i < SYNC_PER_CONN; i++) sc->slot[i] = -1;
+            if (!relay_conn_set_slot(c, nip77_slot, sc)) { free(sc); sc = NULL; }
+        }
     }
     return sc;
 }
