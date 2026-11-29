@@ -52,9 +52,11 @@ evs, eose = ws.req("c", {"kinds": [0], "authors": [P.pk]})
 check("missing profile: EOSE without finish", evs == [] and eose[2:] in ([[]], []), eose)
 got = live(ws, "c")
 check("profile fetched and delivered live", [e["id"] for e in got] == [prof["id"]], got)
-def stored(sub, f):                                  # one REQ, closed again (a poll must not pile up subs)
+polls = iter(range(1000))
+def stored(f):                       # one REQ per poll, own sub id, closed again: a live copy
+    sub = f"d{next(polls)}"          # sent to an earlier poll's sub is not counted twice
     evs, _ = ws.req(sub, f); ws.send(["CLOSE", sub]); return evs
-evs = until(lambda: stored("d", {"kinds": [10002], "authors": [P.pk]}), 10)
+evs = until(lambda: stored({"kinds": [10002], "authors": [P.pk]}), 10)
 check("the same fetch brought the relay list (kinds 0, 3, 10002)", [e["id"] for e in evs] == [rl["id"]], evs)
 evs, eose = ws.req("e", {"kinds": [1], "authors": [A.pk]})
 check("other filter shapes do not fetch (kind 1 by author: stored only)", [e["id"] for e in evs] == [E["id"]] and eose[2:] == [["finish"]], (len(evs), eose))
