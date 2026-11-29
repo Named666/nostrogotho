@@ -232,11 +232,7 @@ static bool nip42_plugin_on_message(relay_conn_t *connection,
     time_t now = time(NULL);
     const char *bad = NULL;
     if (!json_parse_event_why(values[1].value.string_val, &event, &bad)) {
-        char hint[MAX_ID_SIZE + 1];
-        if (json_event_id_hint(values[1].value.string_val, hint))
-            nip_plugin_send_status(connection, "OK", hint, false, bad ? bad : "invalid: malformed event");
-        else
-            nip_plugin_send_status(connection, "NOTICE", NULL, false, bad ? bad : "invalid: malformed event");
+        nip_plugin_reject_event(connection, values[1].value.string_val, bad);
         return true;
     }
 

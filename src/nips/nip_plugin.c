@@ -52,6 +52,13 @@ void nip_plugin_send_status(relay_conn_t *connection, const char *type,
     json_builder_free(&builder);
 }
 
+void nip_plugin_reject_event(relay_conn_t *connection, const char *object_json, const char *why) {
+    char hint[MAX_ID_SIZE + 1];
+    if (!why) why = "invalid: malformed event";
+    if (object_json && json_event_id_hint(object_json, hint)) nip_plugin_send_status(connection, "OK", hint, false, why);
+    else nip_plugin_send_status(connection, "NOTICE", NULL, false, why);
+}
+
 /* ============================================================================
  * Ergonomic result / storage helpers
  * ============================================================================

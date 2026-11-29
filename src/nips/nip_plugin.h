@@ -156,6 +156,10 @@ void nip_plugins_init(storage_context_t *storage);
 void nip_plugin_send_json(relay_conn_t *connection, const char *json);
 void nip_plugin_send_status(relay_conn_t *connection, const char *type,
                             const char *id, bool ok, const char *message);
+/* An EVENT that did not parse (NIP-01): ["OK",<id>,false,why] when the raw
+ * object (may be NULL) still names an id, else ["NOTICE",why]. why NULL ->
+ * "invalid: malformed event". */
+void nip_plugin_reject_event(relay_conn_t *connection, const char *object_json, const char *why);
 
 /* ============================================================================
  * Ergonomic result / storage helpers

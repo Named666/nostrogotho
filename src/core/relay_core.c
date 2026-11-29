@@ -1052,12 +1052,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
 
     const char *bad = NULL;
     if (count != 2 || values[1].type != JSON_TYPE_OBJECT || !json_parse_event_why(values[1].value.string_val, &event, &bad)) {
-        /* NIP-01: answer OK false when the event names an id, else NOTICE. */
-        char hint[MAX_ID_SIZE + 1];
-        if (count == 2 && values[1].type == JSON_TYPE_OBJECT && json_event_id_hint(values[1].value.string_val, hint))
-            nip_plugin_send_status(connection, "OK", hint, false, bad ? bad : "invalid: malformed event");
-        else
-            nip_plugin_send_status(connection, "NOTICE", NULL, false, bad ? bad : "invalid: malformed event");
+        nip_plugin_reject_event(connection, count == 2 && values[1].type == JSON_TYPE_OBJECT ? values[1].value.string_val : NULL, bad);
         return;
     }
     log_message(connection, "event kind=%d id=%.*s pubkey=%.*s created_at=%lld",
