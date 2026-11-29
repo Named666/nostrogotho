@@ -1,7 +1,7 @@
 #include "nip01.h"
-#include "../crypto.h"
-#include "../ng_config.h"
-#include "../storage.h"
+#include "crypto.h"
+#include "ng_config.h"
+#include "storage.h"
 #include "event_tags.h"
 #include "nip_plugin.h"
 #include <time.h>

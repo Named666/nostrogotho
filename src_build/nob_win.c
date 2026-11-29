@@ -6,7 +6,7 @@
 
 /* Windows build target.
  *
- * The relay transport is ngws (src/ngws) on top of vendored uSockets, built
+ * The relay transport is ngws (src/net/ngws) on top of vendored uSockets, built
  * with its epoll backend. A native Windows build of the relay would need
  * uSockets' libuv backend, which is not vendored (we keep zero outside
  * runtime deps), so the relay itself is unsupported for now: build it under

@@ -2,7 +2,7 @@
  * ownership on the ARCHITECTURE-1.md 7.2 toy vector (in 256 bits), token and
  * tag-key derivations against fixed SHA-256 vectors, virtual shard ranges,
  * split consistency and a brute-force cross-check. */
-#include "../src/ring.c"
+#include "../src/util/ring.c"
 #include <stdio.h>
 
 static int fails;

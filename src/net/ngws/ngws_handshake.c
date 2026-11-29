@@ -8,7 +8,7 @@
 #include <string.h>
 #include <strings.h>
 
-#include "../ws_proto.h"
+#include "ws_proto.h"
 
 void ngws_http_respond(ngws_socket_t *ws, const char *status, const char *extra,
                        const char *ctype, const void *body, size_t len) {

@@ -205,7 +205,7 @@ event payloads stay in authoritative storage and optional bounded caches.
 | Full text | searchable event content | NIP-50 search |
 | Engagement | policy + time window + score | trending/top-K |
 
-**Priority:** reuse existing `src/storage_query.c`, SQLite query indexes,
+**Priority:** reuse existing `src/storage/storage_query.c`, SQLite query indexes,
 `src/memidx.*` and FTS5. Current `memidx` is a derived in-memory tag posting
 index with snapshot/replay and exact JSON recheck; preserve those correctness
 properties. Add relationships and acquisition/discovery tables incrementally.
@@ -579,7 +579,7 @@ MUST NOT create a competing primary.
 
 Replicate immutable snapshots, segments and content-addressed files as
 hash-verified pieces with canonical manifests. Do not implement remote random
-writes into live SQLite pages. The existing `src/storage_vfs.c` is a **WAL
+writes into live SQLite pages. The existing `src/storage/storage_vfs.c` is a **WAL
 coalescing shim**, NOT a distributed object VFS; keep its performance contract
 separate from future object/segment transfer code.
 
@@ -588,8 +588,8 @@ records and verified snapshots before implementing generic page-level VFS.
 
 ## 8. Module boundaries / smallest useful changes
 
-Preserve `src/relay_core.*`, `src/storage.h`, the SQLite single-writer contract,
-`src/storage_query.c`, `src/memidx.*`, `src/ngb_writer.*`, the existing NIP
+Preserve `src/relay_core.*`, `src/storage/storage.h`, the SQLite single-writer contract,
+`src/storage/storage_query.c`, `src/memidx.*`, `src/ngb_writer.*`, the existing NIP
 plugins and `src/storage_vfs.*` WAL optimization.
 
 Add only concrete modules when a working caller exists:
@@ -642,7 +642,7 @@ event IDs do not duplicate across three upstreams.
 acquisition client dials wss:// directly (Round D).
 - [x] BearSSL 0.6 vendored (MIT, sha256-pinned in thirdparty/VENDOR.md), built
       by nob on Linux (static archive) and by `nob_win.c` for Windows.
-- [x] `src/acquire_tls.c`: trust anchors parsed once from a PEM CA bundle
+- [x] `src/net/acquire_tls.c`: trust anchors parsed once from a PEM CA bundle
       (`acquire_tls_ca_file`, default the system bundle), SNI + host-name
       check, `acquire_tls_insecure` for tests only; a wss:// IP literal is
       refused (BearSSL checks DNS names only). The engine is pumped from the
@@ -705,7 +705,7 @@ private / loopback addresses are refused (SSRF guard). Off by default.
 ### Phase D — Fast feeds and cache lifecycle
 
 - [x] Add a deterministic named engagement policy and local top-K view.
-      `src/storage_rank.c`: policy "reactors" v1 = distinct non-author
+      `src/storage/storage_rank.c`: policy "reactors" v1 = distinct non-author
       pubkeys with a positive kind-7 ("+", "", a short list of positive
       emoji; "-" and other emoji do not count) or a kind-6/16 repost inside
       the window, target = last e tag (from event_ref); ties created_at DESC,
@@ -717,7 +717,7 @@ private / loopback addresses are refused (SSRF guard). Off by default.
       rechecked against the whole filter by seq (deleted / expired /
       replaced events drop out). tests/test_rank.py.
 - [x] Add viewer-safe TTL response caching and single-flight coalescing.
-      `src/qcache.c`: the stored-event phase of anonymous REQs (refcounted
+      `src/storage/qcache.c`: the stored-event phase of anonymous REQs (refcounted
       event bodies + the NIP-67 "more" flag) and COUNT / HLL answers, keyed
       by the canonical filter set + mode. Viewer safety: only connections
       without NIP-42 AUTH (every plugin decides alike for them); a reply
@@ -763,7 +763,7 @@ outage does not block already-cached queries; no false global completeness.
 ### Phase E — Distribution (only after local proof)
 
 - [~] Add local virtual shards and independent logical index partitions.
-      `src/ring.c`: 256-bit keyspaces (author = raw pubkey, event = raw id,
+      `src/util/ring.c`: 256-bit keyspaces (author = raw pubkey, event = raw id,
       tag = SHA256("nip666:tag:v1" || name || 0x00 || value)), Chord
       successor ownership, node tokens (7.2), and virtual shards = the 2^bits
       (0..24) top-bit ranges of a keyspace, owned by the successor of their
@@ -772,7 +772,7 @@ outage does not block already-cached queries; no false global completeness.
       (pubkey, kind, created_at) index: no schema change. tests/test_ring.c.
       Open: event/tag partitions have keys but no partitioned storage yet.
 - [~] Add immutable segment format and verified snapshot transfer.
-      `src/segment.c`: `--segment-export dir --shard B/S` writes one read
+      `src/core/segment.c`: `--segment-export dir --shard B/S` writes one read
       transaction's author shard as SHA-256-named pieces (<= 1 MiB of
       NIP-01 event lines, canonical order pubkey, kind, created_at DESC, id)
       plus a canonical manifest (q0, counts, id_digest = SHA256 of the ids in
@@ -878,12 +878,12 @@ Primal code and design:
 - https://github.com/PrimalHQ/primal-server/blob/main/api/lib/anon_cache.ml
 
 Nostrogotho current surfaces:
-- https://github.com/Named666/nostrogotho/blob/usockets/src/relay_core.c
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage.h
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage_query.c
-- https://github.com/Named666/nostrogotho/blob/usockets/src/memidx.h
-- https://github.com/Named666/nostrogotho/blob/usockets/src/ngb_writer.c
-- https://github.com/Named666/nostrogotho/blob/usockets/src/storage_vfs.h
+- https://github.com/Named666/nostrogotho/blob/usockets/src/core/relay_core.c
+- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/storage.h
+- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/storage_query.c
+- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/memidx.h
+- https://github.com/Named666/nostrogotho/blob/usockets/src/core/ngb_writer.c
+- https://github.com/Named666/nostrogotho/blob/usockets/src/storage/storage_vfs.h
 - https://github.com/Named666/nostrogotho/blob/usockets/SCALING.md
 
 Relevant existing NIPs:

@@ -40,18 +40,27 @@ output and posts it to the I/O loop that owns the socket.
 
 ## 2. Modules
 
-Layers, from low to high:
+The directory is the layer: `src/util`, `src/net`, `src/storage`, `src/core`, `src/nips`.
+From low to high:
 
 ```
-util → net → storage → core → nips → backend → services → main
+util → net → storage → core → nips
 ```
 
-A module may depend on its own layer and on the layers below it. The layers are
-declared in `tools/depgraph.py`.
+A module may depend on its own layer and on the layers below it. The plugin
+interface (`nips/nip_plugin`) and NIP-01 (`nips/nip01`) count as core. Headers
+are included by name (`#include "storage.h"`), with one `-I` per layer in the
+build.
+
+- **core** holds the protocol state machine, the backend threads (`ngb_*`), and
+  the services that drive the core: `acquire`, `projector` and `segment`.
+- **net** holds the WebSocket server and protocol, and the TLS client.
+
+`tools/depgraph.py --check` reports any edge that goes upward. There are none now.
 
 | Module | Single responsibility | Owns (memory / threads / state) | In → Out |
 |---|---|---|---|
-| **util** | | | |
+| **util** (`src/util`) | | | |
 | platform/ng_alloc, ng_atomic, ng_platform | portability: checked allocation, C11/GCC atomics, thread-local, static asserts | – | – |
 | hex.h | strict lowercase hex digit / decode / encode | – | text ↔ bytes |
 | ng_status.h | the one error enum (`ng_status_t`) | – | – |
@@ -67,10 +76,10 @@ declared in `tools/depgraph.py`.
 | ratelimit | per-IP / per-pubkey token buckets, published state | `rl_state_t` (published), bucket tables | key → allow? |
 | ring | binary event segment format (records, CRC) | – | events ↔ segment bytes |
 | negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
-| **net** | | | |
+| **net** (`src/net`) | | | |
 | ws_proto | RFC 6455 pure functions: accept key, frame header, unmask, UTF-8 check | – | bytes → frames |
 | ngws/* | WebSocket server on uSockets: handshake, framing, backpressure, idle shedding, malloc tuning | I/O loop threads; per-socket `sockx_t` + lazily owned `nx_io_t` buffers | socket bytes ↔ messages |
-| **storage** | | | |
+| **storage** (`src/storage`) | | | |
 | storage.h, storage_sqlite | storage context, schema, pragmas, prepared statements, change generations, WAL hook / checkpoint policy | the SQLite connections (writer + per-thread readers), gen counters | – |
 | storage_write | the one insert/delete path: event + tag rows, replaceable admission, deletions, tombstones, expiry purge | writer-thread scratch | `event_t` → rows |
 | storage_read / storage_query | filter → SQL compiler (`sq_build`) and the streaming reader; projection fast paths | per-thread statements | `filter_t` → events / count / HLL |
@@ -78,24 +87,24 @@ declared in `tools/depgraph.py`.
 | storage_vfs | SQLite VFS shim (fsync accounting) | – | – |
 | memidx | derived in-memory tag index (lossy, rechecked), snapshot | sharded hash + postings; snapshot thread | tag key → candidate seqs |
 | qcache | anonymous-viewer response cache, single flight | LRU of shared bodies | key + gen → bodies / count |
-| **core** | | | |
+| **core** (`src/core`) | | | |
 | relay_conn | connection object (refcount, plugin slots, send hooks) | `relay_conn_t` | – |
 | relay_wire | pre-parse wire peeks: overload reply, (id, pk, sig) of an EVENT | – | bytes → fields |
 | relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
 | nips/nip_plugin, nip01 | the plugin interface + registry, the core NIP-01 rules | plugin table (constructors) | – |
-| **nips** (plugins) | | | |
+| **nips** (`src/nips`, plugins) | | | |
 | nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 | one NIP each, through the plugin hooks | own per-connection slots | hooks |
-| **backend** | | | |
+| *backend (in `src/core`)* | | | |
 | backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |
 | ngb_conn | the backend connection struct (relay_conn + socket + pending) | – | – |
 | ngb_workers | shard worker threads, job queues, batch signature pre-verify | N worker threads | jobs → relay_core |
 | ngb_writer | the single SQLite writer: batches, FULL-sync commit, OK after commit, broadcast sets, checkpoint thread | writer + checkpoint threads | events → OK + broadcast |
 | ngb_outbox | per-loop outbound queues worker → I/O loop | per-loop queues | replies → sockets |
-| **services** | | | |
+| *services (in `src/core`)* | | | |
 | projector | follow/interest projections from the outbox table | projector thread, its connection | outbox rows → projection rows |
 | acquire, acquire_tls | pull events from upstream relays (WS client, BearSSL TLS) | acquire thread, upstream sockets | upstream → writer |
 | segment | export / verify / import of ring segments and JSONL | import thread | files ↔ events |
-| **main** | CLI, startup, signals, config watcher | watcher thread | argv → process |
+| *main* (`src/core/main.c`) | CLI, startup, signals, config watcher | watcher thread | argv → process |
 
 
 ## 3. Dependency graph
@@ -107,31 +116,14 @@ module-to-module includes.
 
 ```mermaid
 flowchart BT
-  backend -->|9| core
-  backend -->|3| net
-  backend -->|3| services
-  backend -->|1| storage
-  backend -->|6| util
-  core -->|4| storage
-  core -->|19| util
-  main -->|1| backend
-  main -->|1| core
-  main -->|3| services
-  main -->|2| storage
-  main -->|3| util
+  core -->|5| net
+  core -->|9| storage
+  core -->|42| util
   net -->|1| util
-  nips -->|26| core
+  nips -->|18| core
   nips -->|3| storage
-  nips -->|28| util
-  services -->|6| backend
-  services -->|3| core
-  services -->|1| net
-  services -->|2| storage
-  services -->|13| util
-  storage -->|2| core
-  storage -->|1| nips
-  storage -->|21| util
-  util -->|1| core
+  nips -->|36| util
+  storage -->|23| util
 ```
 
 ### 3.2 Module level
@@ -151,7 +143,7 @@ include graph does not show.
 | B2 | `storage_write`, `nips/*` → `nip_event` | `nip_event` is tag iteration (a util primitive) but sits in `nips/` and drags `relay_conn` in. | **Done**: `src/event_tags.{c,h}` (util, no `relay_conn`); functions renamed `event_has_tag`, `tag_named`, ... |
 | B3 | `json_util` → `relay_conn` | Stale include: nothing in `json_util` uses `relay_conn`. | **Done**: include deleted. |
 | B4 | `qcache` → `relay_conn` | Only for `relay_body_t`, a shared refcounted byte buffer that is not connection state. | **Done**: `src/relay_body.{c,h}` (util); qcache includes it, not `relay_conn`. |
-| B5 | `backend_ngws` → `acquire` / `projector` / `segment` | Backend starts and stops the service threads, because their order relative to the workers and writer matters. | Kept, documented: it is the one place that owns thread start/stop order. A hook table would hide the order rather than simplify it. |
+| B5 | `backend_ngws` → `acquire` / `projector` / `segment` (same layer now) | Backend starts and stops the service threads, because their order relative to the workers and writer matters. | Kept, documented: it is the one place that owns thread start/stop order. A hook table would hide the order rather than simplify it. |
 | B6 | `crypto` holds NIP-01 serialization with its own `json_escape_string`, PoW bit counting and a second, case-insensitive hex decoder | Two JSON escapers and two hex decoders that must agree. | Escaper: test that the two agree on all control characters, quote, backslash, U+2028 and invalid UTF-8. Hex: one decoder, `hex.h`, plus an explicit case-insensitive variant for config (`ratelimit`). |
 | B7 | `nostrogotho` mixes the data model with NIP-50 search term helpers | Search belongs with the query compiler. | Low value to move (one caller set). Kept, noted. |
 | B8 | `nip17`, `nip29` → `nip42` | A plugin depends on another plugin for "who is authenticated". | The authenticated pubkey is connection state. Expose it through `relay_conn` (core) so plugins do not depend on each other. |

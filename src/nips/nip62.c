@@ -3,8 +3,8 @@
 #include "event_tags.h"
 #include "nip01.h"
 #include "nip_plugin.h"
-#include "../storage.h"
-#include "../dedupe.h"
+#include "storage.h"
+#include "dedupe.h"
 
 bool nip62_should_vanish(const event_t *event, const char *service_url) {
     return event_has_tag(event, "relay", "ALL_RELAYS") ||

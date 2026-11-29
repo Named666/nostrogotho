@@ -312,7 +312,7 @@ publish-to-delivery latency:
 - Verification already ran on the worker pool; a connection is pinned to one
   worker, `shard = id % workers`.
 - Each worker now batch-verifies the EVENTs of a job list before processing
-  them (`src/schnorr_batch.c`, built on the vendored secp256k1's
+  them (`src/util/schnorr_batch.c`, built on the vendored secp256k1's
   `ecmult_multi_var`):
   - 128-bit randomizers from a tagged hash
   - lifted pubkeys cached

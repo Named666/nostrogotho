@@ -24,7 +24,7 @@
 
 #include "libusockets.h"
 #include "internal/internal.h"     /* struct us_socket_t: socket <-> extension without calls */
-#include "../platform/ng_atomic.h"
+#include "platform/ng_atomic.h"
 
 #define MAX_HTTP_HEADER   8192
 #define ARENA_CHUNK       (256 * 1024)

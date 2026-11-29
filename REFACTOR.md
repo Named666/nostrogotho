@@ -16,18 +16,18 @@ connection, batched commits), one WAL checkpointer.
 
 | File | Lines | Layer(s) it mixes |
 |---|---|---|
-| `src/main.c` | 164 | orchestration + config-file parsing + CLI |
-| `src/backend_ngws.c` | 933 | transport callbacks, cross-thread outbox, worker queues and threads, batch signature pre-verification (raw JSON scanning), inline load shedding (raw JSON scanning + reply building), admission policy, the writer thread and its batch dedupe set, the checkpointer, runtime options and their parser, `server_run` |
-| `src/relay_core.c` | 716 | protocol engine: REQ/EVENT/CLOSE/COUNT, subscription index, fan-out matching, plugin dispatch |
-| `src/relay_conn.c/.h` | 122 | connection handle, refcounts, shared event bodies |
-| `src/ngws/ngws.c/.h` | 1224 | WebSocket server: uSockets glue, HTTP upgrade, frame state machine, output corking/coalescing, backlog budgets |
-| `src/ws_proto.c/.h` | 214 | framing primitives: SHA-1, base64, header encode/parse, SIMD unmask, UTF-8 |
-| `src/json_lite.c`, `src/json_util.c` | 1198 | JSON scanning, Nostr filter/event parsing, the response builder |
-| `src/crypto.c`, `src/schnorr_batch.c` | 1055 | id hashing, canonical serialization, Schnorr verify, batch verify |
+| `src/core/main.c` | 164 | orchestration + config-file parsing + CLI |
+| `src/core/backend_ngws.c` | 933 | transport callbacks, cross-thread outbox, worker queues and threads, batch signature pre-verification (raw JSON scanning), inline load shedding (raw JSON scanning + reply building), admission policy, the writer thread and its batch dedupe set, the checkpointer, runtime options and their parser, `server_run` |
+| `src/core/relay_core.c` | 716 | protocol engine: REQ/EVENT/CLOSE/COUNT, subscription index, fan-out matching, plugin dispatch |
+| `src/core/relay_conn.c/.h` | 122 | connection handle, refcounts, shared event bodies |
+| `src/net/ngws/ngws.c/.h` | 1224 | WebSocket server: uSockets glue, HTTP upgrade, frame state machine, output corking/coalescing, backlog budgets |
+| `src/net/ws_proto.c/.h` | 214 | framing primitives: SHA-1, base64, header encode/parse, SIMD unmask, UTF-8 |
+| `src/util/json_lite.c`, `src/util/json_util.c` | 1198 | JSON scanning, Nostr filter/event parsing, the response builder |
+| `src/util/crypto.c`, `src/util/schnorr_batch.c` | 1055 | id hashing, canonical serialization, Schnorr verify, batch verify |
 | `src/storage.c/.h` | 1800 | SQLite schema, prepared statements, queries, NIP-09/40 storage ops |
-| `src/dedupe.c/.h` | 160 | lock-striped in-flight/recent id set |
+| `src/util/dedupe.c/.h` | 160 | lock-striped in-flight/recent id set |
 | `src/nips/*.c` | ~1600 | self-registering NIP plugins |
-| `src/nostrogotho.c/.h` | 518 | event/filter/tag data types and their lifetimes |
+| `src/util/nostrogotho.c/.h` | 518 | event/filter/tag data types and their lifetimes |
 | `tools/ngload.c`, `tools/ngws_bench_server.c` | 611 | load generator, ngws echo/broadcast bench server |
 
 ## 2. Violations found, ranked by risk
@@ -115,14 +115,14 @@ connection, batched commits), one WAL checkpointer.
 
 | Layer | Modules |
 |---|---|
-| platform | `src/platform/ng_platform.h` (compiler gate, `NG_THREAD_LOCAL`, `NG_ALIGNED`, `NG_STATIC_ASSERT`, ctz), `ng_atomic.h` (struct-wrapped `__atomic`), `ng_alloc.h` (overflow-checked sizes and allocation) |
-| transport | `src/ngws/ngws.c` (event loop, server, uSockets callbacks, shedding), `ngws_handshake.c` (HTTP + upgrade), `ngws_frame.c` (frame input state machine), `ngws_send.c` (send queue, backlog, flush); `ngws_internal.h` |
-| framing (pure) | `src/ws_proto.c` (header encode/parse, unmask, UTF-8, SHA-1/base64) |
-| protocol (pure) | `src/relay_wire.c` (raw-message helpers: overload replies, signature triple extraction), `src/json_lite.c`, `src/json_util.c`, `src/crypto.c`, `src/schnorr_batch.c` |
-| core | `src/relay_core.c` (protocol engine, subscriptions, matching), `src/relay_conn.c`, `src/dedupe.c`, `src/nips/` |
-| storage | `src/storage_sqlite.c` (lifecycle, schema, prepared statements, batch tx, checkpoint), `storage_write.c` (insert, tombstones, replaceable admission, deletes, purge), `storage_query.c` (pure filter -> SQL builder), `storage_read.c` (get_event_by_id, send_records); `storage_internal.h` |
-| config | `src/ng_config.c` (one key table, pure line/size parsing, file loader with line/key/status errors), `src/ng_status.h` (error codes) |
-| orchestration | `src/main.c` (CLI), `src/backend_ngws.c` (264 lines: ngws callbacks, admission, inline shedding, thread setup/teardown), `src/ngb_conn.h` (connection object + field ownership), `src/ngb_outbox.c` (worker/writer -> loop output and the connection lifetime rule), `src/ngb_workers.c` (sharded workers, job queues, batch pre-verification), `src/ngb_writer.c` (the single writer as take / commit / finish steps, and the checkpointer) |
+| platform | `src/util/platform/ng_platform.h` (compiler gate, `NG_THREAD_LOCAL`, `NG_ALIGNED`, `NG_STATIC_ASSERT`, ctz), `ng_atomic.h` (struct-wrapped `__atomic`), `ng_alloc.h` (overflow-checked sizes and allocation) |
+| transport | `src/net/ngws/ngws.c` (event loop, server, uSockets callbacks, shedding), `ngws_handshake.c` (HTTP + upgrade), `ngws_frame.c` (frame input state machine), `ngws_send.c` (send queue, backlog, flush); `ngws_internal.h` |
+| framing (pure) | `src/net/ws_proto.c` (header encode/parse, unmask, UTF-8, SHA-1/base64) |
+| protocol (pure) | `src/core/relay_wire.c` (raw-message helpers: overload replies, signature triple extraction), `src/util/json_lite.c`, `src/util/json_util.c`, `src/util/crypto.c`, `src/util/schnorr_batch.c` |
+| core | `src/core/relay_core.c` (protocol engine, subscriptions, matching), `src/core/relay_conn.c`, `src/util/dedupe.c`, `src/nips/` |
+| storage | `src/storage/storage_sqlite.c` (lifecycle, schema, prepared statements, batch tx, checkpoint), `storage_write.c` (insert, tombstones, replaceable admission, deletes, purge), `storage_query.c` (pure filter -> SQL builder), `storage_read.c` (get_event_by_id, send_records); `storage_internal.h` |
+| config | `src/util/ng_config.c` (one key table, pure line/size parsing, file loader with line/key/status errors), `src/util/ng_status.h` (error codes) |
+| orchestration | `src/core/main.c` (CLI), `src/core/backend_ngws.c` (264 lines: ngws callbacks, admission, inline shedding, thread setup/teardown), `src/core/ngb_conn.h` (connection object + field ownership), `src/core/ngb_outbox.c` (worker/writer -> loop output and the connection lifetime rule), `src/core/ngb_workers.c` (sharded workers, job queues, batch pre-verification), `src/core/ngb_writer.c` (the single writer as take / commit / finish steps, and the checkpointer) |
 
 Functional core / imperative shell: parsing and validation of untrusted
 bytes (`ws_proto`, `relay_wire`, `json_*`, `config` line parsing) are pure

@@ -4,9 +4,9 @@
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../json_util.h"
-#include "../ng_config.h"
-#include "../crypto.h"
+#include "json_util.h"
+#include "ng_config.h"
+#include "crypto.h"
 
 /* ============================================================================
  * NIP-11: Relay Information Document

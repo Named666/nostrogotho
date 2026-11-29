@@ -15,9 +15,9 @@
 #include "nip42.h"
 #include "event_tags.h"
 #include "nip_plugin.h"
-#include "../json_lite.h"
-#include "../json_util.h"
-#include "../ng_config.h"
+#include "json_lite.h"
+#include "json_util.h"
+#include "ng_config.h"
 
 typedef struct nip42_client {
     char challenge[17];

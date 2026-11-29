@@ -1,4 +1,4 @@
-/* Batch Schnorr verification (src/schnorr_batch.c, crypto_batch_verify):
+/* Batch Schnorr verification (src/util/schnorr_batch.c, crypto_batch_verify):
  * agreement with individual BIP-340 verification on valid, corrupted and
  * malformed inputs, the thread-local pre-verified cache, and a timing
  * comparison. Exit status 0 = all checks passed. */

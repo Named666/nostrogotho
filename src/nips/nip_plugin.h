@@ -9,8 +9,8 @@
 #include "relay_conn.h"
 #include "nostrogotho.h"
 #include "nip01.h"
-#include "../storage.h"
-#include "../json_util.h"
+#include "storage.h"
+#include "json_util.h"
 
 /* ============================================================================
  * NIP Plugin Interface

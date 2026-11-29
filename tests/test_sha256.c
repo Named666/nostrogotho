@@ -1,6 +1,6 @@
-/* Test the portable SHA-256 in src/crypto.c against FIPS 180-4 vectors.
+/* Test the portable SHA-256 in src/util/crypto.c against FIPS 180-4 vectors.
  * Standalone: includes crypto.c directly so no full relay build is needed. */
-#include "../src/crypto.c"
+#include "../src/util/crypto.c"
 #include <assert.h>
 
 static void hexdump32(const uint8_t *d, char *out) {

@@ -31,7 +31,7 @@ tests and tools +300 / -173; docs and config +386 / -17.
 | 4 | ng_limits / ng_relay_info globals + per-module copies (min_pow, service_url, created_at window) | merge into ng_cfg()/ng_lim()/ng_info() snapshot |
 | 5 | Two positional default initializers for limits/info | merge (limits_defaults / info_defaults) |
 | 6 | nip01 precheck: seven repeated reject blocks, dead min_pow parameter | merge (rejectf), delete parameter |
-| 7 | 17 hand-rolled hex encode/decode loops (ring, segment, storage_query/read/write/project, json_util, ng_config x2, nip45 x2, dedupe, ratelimit x2, relay_wire, acquire, crypto) | merge into src/hex.h; ring_to_hex, sq_is_hex64, two hexv() deleted |
+| 7 | 17 hand-rolled hex encode/decode loops (ring, segment, storage_query/read/write/project, json_util, ng_config x2, nip45 x2, dedupe, ratelimit x2, relay_wire, acquire, crypto) | merge into src/util/hex.h; ring_to_hex, sq_is_hex64, two hexv() deleted |
 | 8 | relay_core cache_unsafe_event hard-coded NIP-17/29/40 kinds and tags, and missed NIP-29 39004/39005 (the plugin gates 39000-39005) | move behind plugin hook cache_unsafe (bug fixed) |
 | 9 | relay_core called nip42_authenticated_pubkey for the cache bypass | move behind plugin hook personalized |
 | 10 | nip_template.c compiled into the C tests (a live kind-1 plugin) | move to docs/nip_template.c; strict_check compiles it |

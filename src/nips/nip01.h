@@ -6,7 +6,7 @@
 #include "json_lite.h"
 #include "relay_conn.h"
 #include "nostrogotho.h"
-#include "../storage.h"
+#include "storage.h"
 
 /* ============================================================================
  * NIP-01: Basic Protocol Flow, Events and Signatures

@@ -34,7 +34,7 @@ static bool glibc_malloc_active(void) {
 #endif
 #include <pthread.h>
 #include <signal.h>
-#include "../platform/ng_atomic.h"
+#include "platform/ng_atomic.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +45,7 @@ static bool glibc_malloc_active(void) {
 
 #include "libusockets.h"
 #include "internal/internal.h"          /* LIBUS_SOCKET_READABLE/WRITABLE for read pausing */
-#include "../platform/ng_alloc.h"
+#include "platform/ng_alloc.h"
 
 size_t ngws_buffered(ngws_socket_t *ws) { sockx_t *x = X((struct us_socket_t *) ws); return x->io->olen - x->io->ooff + x->qbytes; }
 void *ngws_user(ngws_socket_t *ws) { return (char *) X((struct us_socket_t *) ws) + USER_OFF; }

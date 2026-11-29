@@ -1,9 +1,9 @@
 #include "nip45.h"
 #include "nip_plugin.h"
-#include "../json_util.h"
+#include "json_util.h"
 #include <stdlib.h>
 #include <string.h>
-#include "../crypto.h"
+#include "crypto.h"
 #include "hex.h"
 
 /* ============================================================================

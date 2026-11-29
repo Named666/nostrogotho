@@ -1,7 +1,7 @@
 #include "nip40.h"
 #include "event_tags.h"
 #include "nip_plugin.h"
-#include "../storage.h"
+#include "storage.h"
 #include <stdio.h>
 #include <time.h>
 #include <string.h>

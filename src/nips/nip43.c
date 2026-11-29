@@ -36,10 +36,10 @@
 
 #include "nip_plugin.h"
 #include "event_tags.h"
-#include "../crypto.h"
-#include "../ng_config.h"
-#include "../relay_core.h"
-#include "../platform/ng_alloc.h"
+#include "crypto.h"
+#include "ng_config.h"
+#include "relay_core.h"
+#include "platform/ng_alloc.h"
 
 #define NIP43_SKEW 300
 

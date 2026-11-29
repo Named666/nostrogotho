@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Negentropy (src/negentropy.c) against the reference implementations of
+"""Negentropy (src/util/negentropy.c) against the reference implementations of
 hoytech/negentropy (JS always; C++ when its harness is built), through the
 reference harness line protocol (tools/neg_harness.c):
   - interop: every initiator/responder pairing reconciles to exactly the

@@ -1,5 +1,5 @@
 /* neg_harness - line protocol of hoytech/negentropy test/cpp/harness.cpp
- * for src/negentropy.c, so the reference fuzz/interop drivers (and
+ * for src/util/negentropy.c, so the reference fuzz/interop drivers (and
  * tests/test_negentropy.py) can run it against the C++ / JS reference:
  *   item,<timestamp>,<hex id>   seal   initiate   msg,<hex>
  * Output: msg,<hex> | have,<hex> | need,<hex> | done. FRAMESIZELIMIT env. */
@@ -7,7 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../src/negentropy.h"
+#include "negentropy.h"
 
 static int hexval(int c) {
     return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;

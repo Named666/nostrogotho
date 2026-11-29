@@ -217,6 +217,6 @@ source of truth for escaping) so all string fields are emitted correctly.
 
 - Implementation headers: `src/nips/nip<X>.h`
 - Reference specs: `thirdparty/nips/<X>.md`
-- Storage: `src/storage.h` (interface), `src/storage_sqlite.c` (schema/lifecycle), `src/storage_write.c`, `src/storage_query.c` (filter -> SQL), `src/storage_read.c`
-- Crypto (ID / signature / delegation / PoW): `src/crypto.c`, `src/crypto.h`
-- Server wiring: `src/server.c`, `src/main.c`
+- Storage: `src/storage/storage.h` (interface), `src/storage/storage_sqlite.c` (schema/lifecycle), `src/storage/storage_write.c`, `src/storage/storage_query.c` (filter -> SQL), `src/storage/storage_read.c`
+- Crypto (ID / signature / delegation / PoW): `src/util/crypto.c`, `src/util/crypto.h`
+- Server wiring: `src/server.c`, `src/core/main.c`

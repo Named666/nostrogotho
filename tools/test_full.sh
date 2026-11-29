@@ -12,7 +12,7 @@ tools/test_fast.sh || rc=1
 if [ -x "$ZIG" ]; then s=$(CC="$ZIG cc" OUT=build/full_clang.log tools/strict_check.sh | head -1); step clang "$s"
   [[ $s == "total warnings: 0, errors: 0"* ]] || rc=1; else step clang "SKIP (no zig)"; fi
 if [ -x "$CPPCHECK" ]; then
-  "$CPPCHECK" -q --enable=warning,portability,performance --inline-suppr -D_GNU_SOURCE -D__GNUC__=12 -Isrc -Isrc/platform \
+  "$CPPCHECK" -q --enable=warning,portability,performance --inline-suppr -D_GNU_SOURCE -D__GNUC__=12 -Isrc -Isrc/util -Isrc/net -Isrc/storage -Isrc/core -Isrc/util/platform \
     src tools/ngload.c tests/*.c 2>build/full_cppcheck.log >/dev/null
   n=$(grep -cE '(error|warning|portability|performance):' build/full_cppcheck.log); step cppcheck "findings: $n"; [ $n = 0 ] || rc=1
 else step cppcheck "SKIP (no cppcheck)"; fi

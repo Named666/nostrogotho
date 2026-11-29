@@ -72,6 +72,8 @@ static void common_flags(Cmd *cmd)
     opt_flags(cmd);
     defines(cmd);
     nob_cmd_append(cmd, "-I"BUILD_FOLDER, "-I.", "-I"SRC_FOLDER,
+                   /* layers (docs/ARCHITECTURE.md): headers are included by name */
+                   "-I"SRC_FOLDER"util", "-I"SRC_FOLDER"net", "-I"SRC_FOLDER"storage", "-I"SRC_FOLDER"core",
                    "-isystem", THIRD_PARTY_FOLDER,
                    "-isystem", THIRD_PARTY_FOLDER"usockets/src",
                    "-isystem", THIRD_PARTY_FOLDER"secp256k1/include",
@@ -114,19 +116,19 @@ static void pgo_flags(Cmd *cmd)
 }
 
 #define US THIRD_PARTY_FOLDER"usockets/src/"
-#define NGWS_SOURCES SRC_FOLDER"ngws/ngws.c", SRC_FOLDER"ngws/ngws_handshake.c", SRC_FOLDER"ngws/ngws_frame.c", \
-                     SRC_FOLDER"ngws/ngws_send.c", SRC_FOLDER"ws_proto.c"
+#define NGWS_SOURCES SRC_FOLDER"net/ngws/ngws.c", SRC_FOLDER"net/ngws/ngws_handshake.c", SRC_FOLDER"net/ngws/ngws_frame.c", \
+                     SRC_FOLDER"net/ngws/ngws_send.c", SRC_FOLDER"net/ws_proto.c"
 
 #define CORE_SOURCES \
-    SRC_FOLDER"main.c", SRC_FOLDER"ng_config.c", SRC_FOLDER"relay_core.c", SRC_FOLDER"relay_conn.c", SRC_FOLDER"relay_body.c", \
-    SRC_FOLDER"backend_ngws.c", SRC_FOLDER"ngb_outbox.c", SRC_FOLDER"ngb_workers.c", \
-    SRC_FOLDER"ngb_writer.c", SRC_FOLDER"relay_wire.c", SRC_FOLDER"dedupe.c", \
-    SRC_FOLDER"json_lite.c", SRC_FOLDER"crypto.c", SRC_FOLDER"storage_sqlite.c", \
-    SRC_FOLDER"storage_write.c", SRC_FOLDER"memidx.c", SRC_FOLDER"storage_query.c", SRC_FOLDER"storage_read.c", \
-    SRC_FOLDER"storage_acquire.c", SRC_FOLDER"acquire.c", SRC_FOLDER"acquire_tls.c", SRC_FOLDER"storage_project.c", SRC_FOLDER"storage_rank.c", SRC_FOLDER"projector.c", SRC_FOLDER"qcache.c", SRC_FOLDER"ring.c", SRC_FOLDER"segment.c", SRC_FOLDER"negentropy.c", \
-    SRC_FOLDER"storage_vfs.c", SRC_FOLDER"ratelimit.c", \
-    SRC_FOLDER"nostrogotho.c", SRC_FOLDER"json_util.c", SRC_FOLDER"event_tags.c", \
-    SRC_FOLDER"schnorr_batch.c" /* includes the vendored secp256k1.c TU (as a system header) */
+    SRC_FOLDER"core/main.c", SRC_FOLDER"util/ng_config.c", SRC_FOLDER"core/relay_core.c", SRC_FOLDER"core/relay_conn.c", SRC_FOLDER"util/relay_body.c", \
+    SRC_FOLDER"core/backend_ngws.c", SRC_FOLDER"core/ngb_outbox.c", SRC_FOLDER"core/ngb_workers.c", \
+    SRC_FOLDER"core/ngb_writer.c", SRC_FOLDER"core/relay_wire.c", SRC_FOLDER"util/dedupe.c", \
+    SRC_FOLDER"util/json_lite.c", SRC_FOLDER"util/crypto.c", SRC_FOLDER"storage/storage_sqlite.c", \
+    SRC_FOLDER"storage/storage_write.c", SRC_FOLDER"storage/memidx.c", SRC_FOLDER"storage/storage_query.c", SRC_FOLDER"storage/storage_read.c", \
+    SRC_FOLDER"storage/storage_acquire.c", SRC_FOLDER"core/acquire.c", SRC_FOLDER"net/acquire_tls.c", SRC_FOLDER"storage/storage_project.c", SRC_FOLDER"storage/storage_rank.c", SRC_FOLDER"core/projector.c", SRC_FOLDER"storage/qcache.c", SRC_FOLDER"util/ring.c", SRC_FOLDER"core/segment.c", SRC_FOLDER"util/negentropy.c", \
+    SRC_FOLDER"storage/storage_vfs.c", SRC_FOLDER"util/ratelimit.c", \
+    SRC_FOLDER"util/nostrogotho.c", SRC_FOLDER"util/json_util.c", SRC_FOLDER"util/event_tags.c", \
+    SRC_FOLDER"util/schnorr_batch.c" /* includes the vendored secp256k1.c TU (as a system header) */
 
 /* Vendored translation units, built once per variant into BUILD_FOLDER"obj<suffix>/". */
 static const char *const US_VENDOR[] = {
@@ -338,8 +340,8 @@ int main(void)
      * hoytech/negentropy reference harness protocol); reuses the relay's
      * objects for the shared sources */
     static const char *const neg_sources[] = {
-        "tools/neg_harness.c", SRC_FOLDER"negentropy.c", SRC_FOLDER"crypto.c",
-        SRC_FOLDER"json_lite.c", SRC_FOLDER"schnorr_batch.c",
+        "tools/neg_harness.c", SRC_FOLDER"util/negentropy.c", SRC_FOLDER"util/crypto.c",
+        SRC_FOLDER"util/json_lite.c", SRC_FOLDER"util/schnorr_batch.c",
     };
     static const char *const neg_vendor[] = {
         THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c",

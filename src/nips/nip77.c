@@ -26,11 +26,11 @@
  * BUSY is the only thread touching the slot's storage.
  * ============================================================================ */
 #include "nip_plugin.h"
-#include "../negentropy.h"
-#include "../relay_core.h"
-#include "../ng_config.h"
-#include "../crypto.h"
-#include "../platform/ng_atomic.h"
+#include "negentropy.h"
+#include "relay_core.h"
+#include "ng_config.h"
+#include "crypto.h"
+#include "platform/ng_atomic.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

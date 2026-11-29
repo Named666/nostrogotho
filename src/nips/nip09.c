@@ -1,4 +1,4 @@
-#include "../dedupe.h"
+#include "dedupe.h"
 #include "json_lite.h"
 #include "relay_conn.h"
 #include <stdlib.h>

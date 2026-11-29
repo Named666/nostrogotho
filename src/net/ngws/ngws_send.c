@@ -14,8 +14,8 @@
 #include <sys/socket.h>
 #include <sys/uio.h>
 
-#include "../platform/ng_alloc.h"
-#include "../ws_proto.h"
+#include "platform/ng_alloc.h"
+#include "ws_proto.h"
 
 /* ------------------------------------------------------------- frames --- */
 size_t ngws_frame_overhead(size_t len) { return len < 126 ? 2 : len <= 0xFFFF ? 4 : 10; }

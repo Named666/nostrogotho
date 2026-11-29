@@ -50,7 +50,7 @@ $env:CREATED_AT_UPPER_LIMIT = "900"
 ## Validate A Change
 
 ```powershell
-gcc -std=c99 -Wall -Wextra -Wpedantic -I. -Isrc -Ithirdparty -fsyntax-only src/main.c src/server.c src/storage.c src/json_util.c src/crypto.c src/nostrogotho.c
+gcc -std=c99 -Wall -Wextra -Wpedantic -I. -Isrc -Ithirdparty -fsyntax-only src/core/main.c src/server.c src/storage.c src/util/json_util.c src/util/crypto.c src/util/nostrogotho.c
 git diff --check
 ```
 

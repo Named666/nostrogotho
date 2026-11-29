@@ -7,8 +7,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "../platform/ng_alloc.h"
-#include "../ws_proto.h"
+#include "platform/ng_alloc.h"
+#include "ws_proto.h"
 
 static void deliver(sockx_t *x, char *data, size_t len, int op) {
     ngws_server_t *srv = SRV(x);

@@ -35,7 +35,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#include "../src/platform/ng_platform.h"
+#include "platform/ng_platform.h"
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -43,7 +43,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <pthread.h>
-#include "../src/platform/ng_atomic.h"
+#include "platform/ng_atomic.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>

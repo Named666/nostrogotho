@@ -1,4 +1,4 @@
-/* Unit tests for the filter -> SQL compiler (src/storage_query.c). */
+/* Unit tests for the filter -> SQL compiler (src/storage/storage_query.c). */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

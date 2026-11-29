@@ -37,11 +37,11 @@
 #include "nip_plugin.h"
 #include "event_tags.h"
 #include "nip42.h"
-#include "../crypto.h"
-#include "../ng_config.h"
-#include "../dedupe.h"
-#include "../relay_core.h"
-#include "../platform/ng_alloc.h"
+#include "crypto.h"
+#include "ng_config.h"
+#include "dedupe.h"
+#include "relay_core.h"
+#include "platform/ng_alloc.h"
 
 #define GID_MAX 64
 #define ROLES_MAX 96

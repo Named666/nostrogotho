@@ -7,12 +7,12 @@ one explicit contract. Anything outside it is a bug.
 |---|---|---|
 | Language | ISO C99, compiled as `-std=gnu99` | build flags (`src_build/nob_linux.c`) |
 | OS | POSIX.1-2008: pthreads (mutex, cond, `pthread_setname_np` on Linux only), BSD sockets, `clock_gettime(CLOCK_MONOTONIC)`, `strtoull`, `strncasecmp` | `_GNU_SOURCE` is defined for glibc prototypes |
-| Atomics | GCC/Clang `__atomic_*` builtins (not C11 `<stdatomic.h>`) | `src/platform/ng_atomic.h` |
-| Thread-local storage | GNU `__thread` | `NG_THREAD_LOCAL`, `src/platform/ng_platform.h` |
+| Atomics | GCC/Clang `__atomic_*` builtins (not C11 `<stdatomic.h>`) | `src/util/platform/ng_atomic.h` |
+| Thread-local storage | GNU `__thread` | `NG_THREAD_LOCAL`, `src/util/platform/ng_platform.h` |
 | Alignment, hints, bit scan | `__attribute__((aligned))`, `__builtin_expect`, `__builtin_ctzll` | `NG_ALIGNED`, `NG_LIKELY`, `ng_ctz64` in `ng_platform.h` |
-| Overflow checks | `__builtin_add_overflow`, `__builtin_mul_overflow` | `src/platform/ng_alloc.h` |
+| Overflow checks | `__builtin_add_overflow`, `__builtin_mul_overflow` | `src/util/platform/ng_alloc.h` |
 | Plugin registration | `__attribute__((constructor))` | `src/nips/*.c` (see `nip_plugin.h`) |
-| SIMD | SSE2 / AVX2 (x86-64) and NEON (AArch64) intrinsics, each with a scalar fallback selected by the compiler's predefined macros | `src/ws_proto.c` (`ws_unmask`, `ws_utf8_valid`) |
+| SIMD | SSE2 / AVX2 (x86-64) and NEON (AArch64) intrinsics, each with a scalar fallback selected by the compiler's predefined macros | `src/net/ws_proto.c` (`ws_unmask`, `ws_utf8_valid`) |
 | Compilers | GCC or Clang (`#error` otherwise); built and tested with GCC 14.2 | `ng_platform.h` |
 
 Rules:
