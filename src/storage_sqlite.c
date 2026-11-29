@@ -884,20 +884,32 @@ static bool storage_exec_sqlite3(const char *sql) {
  * the ACK path. Checkpointing every few hundred ms under light load did
  * that to almost every commit. So the WAL is left to reach
  * NG_CKPT_MIN_FRAMES (default 4096 pages, 8 MiB at 2 KiB) first, or to sit
- * unchanged for 30 s; commits are durable in the WAL either way. */
+ * unchanged for NG_CKPT_IDLE_MS (default 30 s); commits are durable in the
+ * WAL either way. Once idle, the checkpoint also truncates the WAL file to
+ * zero bytes: a burst leaves a log of a gigabyte or more that SQLite would
+ * otherwise keep and reuse. That one does not wait: a commit or reader that
+ * arrives first wins and the next tick tries again. */
 static bool storage_checkpoint_sqlite3(void) {
     int log = 0, done = 0;
     if (!ngdb_conn) return false;
-    static int min_frames = -1;
-    static unsigned long long done_n = ~0ull;   /* commit count at the last full backfill (this thread only) */
+    static int min_frames = -1, idle_ms;
+    static unsigned long long done_n = ~0ull, trunc_n = ~0ull;  /* commit counts at the last full backfill / truncate (this thread only) */
     if (min_frames < 0) {
-        const char *v = getenv("NG_CKPT_MIN_FRAMES");
+        const char *v = getenv("NG_CKPT_MIN_FRAMES"), *w = getenv("NG_CKPT_IDLE_MS");
         min_frames = v && atoi(v) >= 0 ? atoi(v) : 4096;
+        idle_ms = w && atoi(w) > 0 ? atoi(w) : 30000;
     }
     const unsigned long long n = ng_atomic_load(&wal_commits);
-    if (n == done_n) return true;                                     /* nothing new */
-    const long long at = ng_atomic_load(&wal_commit_ms);
-    if (ng_atomic_load(&wal_frames) < min_frames && mono_ms() - at < 30000) return true;
+    const bool idle = mono_ms() - ng_atomic_load(&wal_commit_ms) >= idle_ms;
+    if (idle) {
+        if (n == trunc_n) return true;
+        sqlite3_busy_timeout(ngdb_conn, 0);
+        int rc = sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_TRUNCATE, &log, &done);
+        sqlite3_busy_timeout(ngdb_conn, 5000);
+        if (rc == SQLITE_OK) done_n = trunc_n = n;
+        return rc == SQLITE_OK || rc == SQLITE_BUSY;
+    }
+    if (n == done_n || ng_atomic_load(&wal_frames) < min_frames) return true;
     if (sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_PASSIVE, &log, &done) != SQLITE_OK) return false;
     if (done >= log) done_n = n;
     static int restart_frames;
