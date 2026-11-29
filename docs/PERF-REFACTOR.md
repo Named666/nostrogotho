@@ -321,7 +321,18 @@ are unchanged: no schema change was worth it.
   indexes (id, pubkey/kind/time), which every query shape needs. The
   8-byte id-prefix index was declined (t52u). What remains is the B-tree
   floor; bigger batches only come from more publishers in flight.
-* Bench: ngload's contiguous per-connection file slices make the time
-  indexes ~8× more expensive than live traffic; dealing events round-robin
-  would make publish numbers more representative.
+* Bench: done (t53u). ngload now deals events round-robin (connection i
+  sends events i, i+c, ...), so the in-flight window walks the file in
+  order like live traffic. Same relay (d15889c), 64 conns × 16, 6 s, 2 reps
+  each, frames per commit attributed by b-tree:
+
+  | | ev/batch | frames/commit | frames/event | pubkindtimeidx | ididx | kindtimeidx | timeidx | event | ev/s |
+  |---|---|---|---|---|---|---|---|---|---|
+  | contiguous slices | 495–505 | 1773–1808 | **3.5–3.65** | 745–763 | 703–716 | 120–128 | 118–127 | 51–54 | 26.3–36.6k |
+  | round-robin | 468–484 | 1047–1108 | **2.2–2.4** | 171–172 | 689–745 | 66 | 61–64 | 45–48 | 40.3–46.2k |
+
+  The id index is the floor (~1.5 pages/event: random keys); the author
+  index cost was mostly the slice artifact. Publish numbers from before
+  this change used the slices for every relay, so the strfry comparisons
+  stay like for like.
 * REQ throughput was not worked on in this pass.

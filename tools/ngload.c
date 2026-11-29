@@ -8,7 +8,8 @@
  *                 loop, -P in flight); payload carries a send timestamp, every
  *                 delivery's latency goes in a histogram
  *   nostr-pub     publish pre-signed events from -f (one ["EVENT",..] per line),
- *                 -c connections, -P in flight each; counts OK replies
+ *                 -c connections, -P in flight each, dealt round-robin (conn i
+ *                 sends events i, i+c, ...: file order); counts OK replies
  *   churn         -c concurrent slots: connect + WS handshake + RST close, repeat;
  *                 msgs_s = completed handshakes/s, latency = connect->101
  *   echo -R r     open loop: r msgs/s total spread over conns (latency at fixed load)
@@ -111,7 +112,7 @@ typedef struct {
     int inflight;
     bool want_out;
     uint64_t next_send_ns;
-    size_t ev_lo, ev_hi, ev_pos;    /* nostr-pub slice */
+    size_t ev_pos, ev_step, ev_hi;  /* nostr-pub: events pos, pos+step, ... < hi */
     uint64_t sent[64]; unsigned sh, st;   /* nostr-pub: send times, OKs arrive in order */
     int gi; uint64_t conn_start_ns;      /* churn */
     int line, pend_eose; uint64_t bundle_ns, browse_ns; bool in_storm;   /* nostr-real */
@@ -219,7 +220,7 @@ static void send_bcast(conn_t *c) {
 static bool send_next_event(conn_t *c, bool fanout) {
     size_t i;
     if (fanout) { i = ng_atomic_fetch_add(&ev_next, 1); if (i >= nevents) return false; ev_sent_ns[i] = now_ns(); }
-    else { if (c->ev_pos >= c->ev_hi) return false; i = c->ev_pos++; c->sent[c->st++ & 63] = now_ns(); }
+    else { if (c->ev_pos >= c->ev_hi) return false; i = c->ev_pos; c->ev_pos += c->ev_step; c->sent[c->st++ & 63] = now_ns(); }
     send_frame(c, 1, (const uint8_t *) events[i], strlen(events[i]));
     c->inflight++;
     return true;
@@ -672,7 +673,7 @@ int main(int argc, char **argv) {
             int gi = k + i * nthreads;
             c->role = (mode == M_BCAST || mode == M_NFAN || mode == M_REAL) ? (gi < npubs ? R_PUB : R_SUB) : R_SUB;
             c->line = (mode == M_REAL && c->role == R_SUB && nscen) ? (int) ((size_t) (gi - npubs) % nscen) : -1;
-            if (mode == M_NPUB) { size_t per = nevents / (size_t) nconns; c->ev_lo = c->ev_pos = per * (size_t) gi; c->ev_hi = c->ev_lo + per; }
+            if (mode == M_NPUB) { c->ev_pos = (size_t) gi; c->ev_step = (size_t) nconns; c->ev_hi = nevents / (size_t) nconns * (size_t) nconns; }
             (void) g;
         }
     long rss0 = server_pid ? rss_kb(server_pid) : -1, anon0 = server_pid ? proc_kb(server_pid, "RssAnon:") : -1;
