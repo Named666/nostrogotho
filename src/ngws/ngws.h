@@ -122,8 +122,6 @@ void ngws_resume(ngws_socket_t *ws);
 bool ngws_paused(ngws_socket_t *ws);
 /* Visit every read-paused socket on this loop; fn may resume or close it. */
 void ngws_loop_foreach_paused(ngws_loop_t *loop, void (*fn)(ngws_socket_t *ws, void *arg), void *arg);
-/* Visit every open WebSocket on this loop (loop thread). */
-void ngws_loop_foreach(ngws_loop_t *loop, void (*fn)(ngws_socket_t *ws, void *arg), void *arg);
 /* Scratch memory valid until the end of the current loop iteration,
  * unaligned: frames allocated back to back this way and passed to
  * ngws_send_shared() in order coalesce into one iovec per socket. */

@@ -92,8 +92,8 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n) {
     memcpy(p, accept, 28); p += 28;
     memcpy(p, "\r\n\r\n", 4);
     x->state = ST_WS;
+    x->opened = 1;                              /* on_close is owed from here on */
     us_socket_timeout(0, x->s, srv->cfg.idle_timeout);
-    nx_ws_list_add(x);
     if (srv->cfg.on_open) srv->cfg.on_open((ngws_socket_t *) x->s, &req);
     if (us_socket_is_closed(0, x->s)) return -1;
     return (long) hn;

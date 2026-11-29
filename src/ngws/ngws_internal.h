@@ -19,6 +19,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "libusockets.h"
@@ -34,20 +35,25 @@
 
 enum { ST_HTTP = 0, ST_WS, ST_CLOSING, ST_CLOSED };
 
+/* Loop-owned sets of sockets (dirty, backlog owners, read-paused) are arrays; a member socket stores its position + 1 (0 = not
+ * a member), so membership costs 4 bytes per socket instead of two list
+ * pointers, and add / delete stay O(1) (delete moves the last entry). */
+typedef struct { struct sockx **v; uint32_t n, cap; } xset_t;
+
 typedef struct sockx {
-    struct sockx *dprev, *dnext;      /* loop dirty list (needs flush) */
-    struct sockx *aprev, *anext;      /* loop list of open WebSockets */
-    struct sockx *bprev, *bnext;      /* loop list of sockets owning a backlog buffer */
-    struct sockx *pprev, *pnext;      /* loop list of read-paused sockets (ngws_pause) */
+    uint32_t dpos, bpos, ppos;        /* set positions + 1: dirty, blog, paused */
+    uint8_t state, msg_op, ping_sent, shutdown_after_flush, in_data, in_frame, frame_op, drain;
+    uint8_t opened;                   /* on_open ran: on_close is owed */
     struct us_socket_t *s;
     ngws_loop_t *loop;
-    uint8_t state, msg_op, ping_sent, dirty, shutdown_after_flush, in_data, in_frame, frame_op, drain, paused;
-    unsigned char *rbuf; size_t rlen, rcap;    /* HTTP header / native partial frame */
-    unsigned char *msg;  size_t mlen, mcap;    /* fragmented message / split control frame */
-    char *obuf; size_t olen, ooff, ocap;       /* backlog the kernel did not take */
+    /* Sizes are 32-bit: messages are bounded by max_message (< 2 GiB) and
+     * output by max_backpressure (capped below 2 GiB in ngws_server_create). */
+    unsigned char *rbuf; uint32_t rlen, rcap;  /* HTTP header / native partial frame */
+    unsigned char *msg;  uint32_t mlen, mcap;  /* fragmented message / split control frame */
+    char *obuf; uint32_t olen, ooff, ocap;     /* backlog the kernel did not take */
     uint32_t qhead, qtail;                     /* this iteration's iovec queue (node idx+1) */
+    uint32_t qbytes;
     uint64_t skip;                             /* closing: payload bytes still to discard */
-    size_t qbytes;
 } sockx_t;
 
 #define USER_OFF ((sizeof(sockx_t) + 15) & ~(size_t) 15)
@@ -68,14 +74,14 @@ struct ngws_loop {
     pthread_mutex_t mu;
     ngws_task_t *head, *tail;
     ng_atomic_bool wake_pending;
-    sockx_t *dirty;                     /* head of dirty list */
-    sockx_t *all;                       /* open WebSockets */
-    sockx_t *blog;                      /* sockets with a backlog buffer (obuf) */
-    sockx_t *paused;                    /* read-paused sockets */
+    xset_t dirty;                       /* sockets with output to flush this iteration */
+    xset_t blog;                        /* sockets with a backlog buffer (obuf) */
+    xset_t paused;                      /* read-paused sockets */
     arena_chunk_t *arena, *arena_cur;
     ionode_t *nodes; uint32_t n_nodes, cap_nodes;
     defer_t *defer; uint32_t n_defer, cap_defer;
     pool_item_t *msg_pool; int n_msg_pool;
+    int64_t busy_ms;                    /* last iteration that queued output */
     void *user;
 };
 
@@ -94,8 +100,12 @@ static inline ngws_server_t *SRV(sockx_t *x) { return x->loop->srv; }
 
 /* ngws_send.c */
 void nx_dirty_add(sockx_t *x);
+bool nx_set_add(xset_t *s, sockx_t *x, uint32_t *pos);
+void nx_set_del(xset_t *s, sockx_t *x, size_t pos_off);
+#define NX_SET_DEL(set, x, field) nx_set_del((set), (x), offsetof(sockx_t, field))
 void nx_dirty_del(sockx_t *x);
 void nx_arena_reset(ngws_loop_t *l);
+void nx_loop_trim(ngws_loop_t *l, bool busy);      /* idle: release scratch arrays */
 char *nx_out_reserve(sockx_t *x, size_t n);        /* NULL: limit/OOM, socket terminated */
 void nx_out_release(sockx_t *x);
 bool nx_flush(sockx_t *x);                         /* true: everything written */
@@ -112,8 +122,6 @@ void nx_free_inputs(sockx_t *x);
 void nx_drain_input(sockx_t *x, unsigned char *d, size_t n);
 
 /* ngws.c: the loop's list of open WebSockets */
-void nx_ws_list_add(sockx_t *x);
-void nx_ws_list_del(sockx_t *x);
 void nx_read_off(sockx_t *x);
 
 #endif /* NGWS_INTERNAL_H_ */

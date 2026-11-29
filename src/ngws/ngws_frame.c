@@ -50,9 +50,9 @@ static bool msg_append(sockx_t *x, const void *p, size_t n) {
         size_t nc = ng_grow_cap(x->mcap, want, n < MSG_CHUNK ? MSG_CHUNK : 1024);
         unsigned char *nb = (unsigned char *) realloc(x->msg, nc);
         if (!nb) return false;
-        x->msg = nb; x->mcap = nc;
+        x->msg = nb; x->mcap = (uint32_t) nc;
     }
-    memcpy(x->msg + x->mlen, p, n); x->mlen += n;
+    memcpy(x->msg + x->mlen, p, n); x->mlen += (uint32_t) n;
     return true;
 }
 static void msg_reset(sockx_t *x) { msg_free(x->loop, x->msg, x->mcap); x->msg = NULL; x->mlen = x->mcap = 0; x->msg_op = 0; }
@@ -116,7 +116,7 @@ static size_t frame_need(sockx_t *x, const unsigned char *b, size_t n) {
 void nx_ws_feed(sockx_t *x, unsigned char *data, size_t len) {
     unsigned char *b = data; size_t n = len;
     bool owned = false;
-    if (x->paused) nx_read_off(x);        /* a write may have re-armed reading */
+    if (x->ppos) nx_read_off(x);        /* a write may have re-armed reading */
     if (x->rlen && len) {                 /* append to partial frame */
         if (x->rlen + len > x->rcap) {
             size_t want;
@@ -126,13 +126,13 @@ void nx_ws_feed(sockx_t *x, unsigned char *data, size_t len) {
             if (fn >= x->rlen + len && fn > x->rcap) nc = fn;
             unsigned char *nb = (unsigned char *) realloc(x->rbuf, nc);
             if (!nb) { ngws_terminate((ngws_socket_t *) x->s); return; }
-            x->rbuf = nb; x->rcap = nc;
+            x->rbuf = nb; x->rcap = (uint32_t) nc;
         }
-        memcpy(x->rbuf + x->rlen, data, len); x->rlen += len;
+        memcpy(x->rbuf + x->rlen, data, len); x->rlen += (uint32_t) len;
     }
     if (x->rlen) { b = x->rbuf; n = x->rlen; owned = true; }
     size_t off = 0;
-    while (off < n && x->state == ST_WS && !x->paused && !us_socket_is_closed(0, x->s)) {
+    while (off < n && x->state == ST_WS && !x->ppos && !us_socket_is_closed(0, x->s)) {
         long used = ws_frame(x, b + off, n - off);
         if (used <= 0) break;
         off += (size_t) used;
@@ -140,16 +140,16 @@ void nx_ws_feed(sockx_t *x, unsigned char *data, size_t len) {
     if (us_socket_is_closed(0, x->s) || x->state != ST_WS) { if (owned) x->rlen = 0; return; }
     size_t rest = n - off;
     if (!rest) { x->rlen = 0; free(x->rbuf); x->rbuf = NULL; x->rcap = 0; return; }   /* idle: hold no input buffer */
-    if (owned) { memmove(x->rbuf, x->rbuf + off, rest); x->rlen = rest; }
+    if (owned) { memmove(x->rbuf, x->rbuf + off, rest); x->rlen = (uint32_t) rest; }
     else {
         size_t need = frame_need(x, b + off, rest);
         if (need < rest) need = rest;
         if (need > x->rcap) {
             unsigned char *nb = (unsigned char *) realloc(x->rbuf, need);
             if (!nb) { ngws_terminate((ngws_socket_t *) x->s); return; }
-            x->rbuf = nb; x->rcap = need;
+            x->rbuf = nb; x->rcap = (uint32_t) need;
         }
-        memcpy(x->rbuf, b + off, rest); x->rlen = rest;
+        memcpy(x->rbuf, b + off, rest); x->rlen = (uint32_t) rest;
     }
 }
 
@@ -172,7 +172,7 @@ void nx_drain_input(sockx_t *x, unsigned char *d, size_t n) {
         if (r == NG_E_INVALID) { us_socket_close(0, x->s, 0, NULL); return; }
         if (r == NG_E_AGAIN) {                 /* keep partial header */
             if (!x->rbuf) { x->rbuf = (unsigned char *) malloc(16); x->rcap = 16; if (!x->rbuf) return; }
-            memcpy(x->rbuf, hb, have + take); x->rlen = have + take;
+            memcpy(x->rbuf, hb, have + take); x->rlen = (uint32_t) (have + take);
             return;
         }
         if (f.opcode == NGWS_OP_CLOSE) { x->rlen = 0; us_socket_close(0, x->s, 0, NULL); return; }

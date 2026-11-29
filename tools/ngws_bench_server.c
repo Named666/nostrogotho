@@ -18,14 +18,37 @@ extern void __gcov_dump(void) __attribute__((weak));
 static void on_term(int sig) { (void) sig; __gcov_dump(); _exit(0); }
 
 static int mode_bcast;
-typedef struct { const char *f; size_t n; } bc_t;
-static void bc_one(ngws_socket_t *ws, void *a) { bc_t *b = a; ngws_send_shared(ws, b->f, b->n); }
+
+/* Broadcast mode: this loop's open sockets (one loop per thread); each
+ * socket's user data holds its index. */
+static __thread ngws_socket_t **socks;
+static __thread size_t nsocks, capsocks;
+
+static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
+    (void) req;
+    if (nsocks == capsocks) {
+        size_t nc = capsocks ? capsocks * 2 : 1024;
+        ngws_socket_t **nv = realloc(socks, nc * sizeof *nv);
+        if (!nv) { ngws_terminate(ws); return; }
+        socks = nv; capsocks = nc;
+    }
+    *(size_t *) ngws_user(ws) = nsocks + 1;
+    socks[nsocks++] = ws;
+}
+
+static void on_close(ngws_socket_t *ws, int code) {
+    (void) code;
+    size_t i = *(size_t *) ngws_user(ws);
+    if (!i) return;
+    socks[i - 1] = socks[--nsocks];
+    *(size_t *) ngws_user(socks[i - 1]) = i;
+}
 
 static void on_message(ngws_socket_t *ws, char *d, size_t n, int op) {
     if (!mode_bcast) { ngws_send(ws, d, n, op); return; }
     char *fbuf = ngws_loop_alloc_frame(ngws_socket_loop(ws), ngws_frame_overhead(n) + n);   /* frame once, share */
-    bc_t b = { fbuf, ngws_frame_build(fbuf, op, d, n) };
-    ngws_loop_foreach(ngws_socket_loop(ws), bc_one, &b);
+    struct { const char *f; size_t n; } b = { fbuf, ngws_frame_build(fbuf, op, d, n) };
+    for (size_t i = nsocks; i-- > 0;) if (i < nsocks) ngws_send_shared(socks[i], b.f, b.n);
 }
 
 int main(int argc, char **argv) {
@@ -34,6 +57,7 @@ int main(int argc, char **argv) {
     c.loops = argc > 2 ? atoi(argv[2]) : 1;
     mode_bcast = argc > 3 && strcmp(argv[3], "broadcast") == 0;
     c.on_message = on_message;
+    if (mode_bcast) { c.on_open = on_open; c.on_close = on_close; c.user_size = sizeof(size_t); }
     c.max_payload = 16u << 20;
     c.max_backpressure = 64u << 20;
     c.idle_timeout = 120;
