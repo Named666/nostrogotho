@@ -57,8 +57,7 @@ void vshard_range(uint32_t shard, int bits, uint8_t first[32], uint8_t last[32])
 /* Candidate owner index (r->owner[...]) of a virtual shard. */
 int vshard_owner(const ring_t *r, uint32_t shard, int bits);
 
-/* 64 lowercase hex <-> 32 bytes (false on bad hex). */
+/* Exactly 64 lowercase hex -> 32 bytes (false otherwise). Encode: hex_encode. */
 bool ring_from_hex(const char *hex, uint8_t out[32]);
-void ring_to_hex(const uint8_t k[32], char out[65]);
 
 #endif

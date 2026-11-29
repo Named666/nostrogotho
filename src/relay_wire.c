@@ -6,6 +6,7 @@
 
 #include "crypto.h"
 #include "json_lite.h"
+#include "hex.h"
 
 static size_t skip_ws(const char **d, size_t len) {
     while (len && (**d == ' ' || **d == '\t' || **d == '\r' || **d == '\n')) { (*d)++; len--; }
@@ -23,10 +24,7 @@ size_t relay_wire_overload_reply(const char *data, size_t len, const char *why,
             jstr_t kk, vv; size_t q = 0;
             while ((q = jl_next(v1, q, &kk, &vv)) != 0) {
                 if (kk.len == 4 && memcmp(kk.buf, "\"id\"", 4) == 0) {
-                    bool hex = vv.len == 66 && vv.buf[0] == '"' && vv.buf[65] == '"';
-                    for (size_t i = 1; hex && i < 65; i++)
-                        hex = (vv.buf[i] >= '0' && vv.buf[i] <= '9') || (vv.buf[i] >= 'a' && vv.buf[i] <= 'f');
-                    if (hex) n = snprintf(out, cap, "[\"OK\",%.*s,false,\"%s\"]", 66, vv.buf, why);
+                    if (vv.len == 66 && vv.buf[0] == '"' && vv.buf[65] == '"' && hex_is(vv.buf + 1, 64)) n = snprintf(out, cap, "[\"OK\",%.*s,false,\"%s\"]", 66, vv.buf, why);
                     break;
                 }
             }

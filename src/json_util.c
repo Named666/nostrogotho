@@ -11,6 +11,7 @@
 #include "relay_conn.h"
 #include "platform/ng_alloc.h"
 #include "platform/ng_platform.h"
+#include "hex.h"
 #include <pthread.h>
 
 /* ============================================================================
@@ -585,12 +586,7 @@ static char *json_raw_string(jstr_t value) {
  * non-hex or uppercase characters.
  */
 static bool is_hex_64(const char *s) {
-    if (!s) return false;
-    for (size_t i = 0; i < 64; i++) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return s[64] == '\0';
+    return s && hex_is(s, 64) && s[64] == '\0';     /* hex_is stops at the NUL of a short s */
 }
 
 /* is_lower_hex - Check that a string is exactly `len` lowercase hex characters
@@ -600,14 +596,7 @@ static bool is_hex_64(const char *s) {
  * though downstream hex_to_bytes/strcmp fail safely on malformed input,
  * validate here so malformed events are rejected at parse time.
  */
-static bool is_lower_hex(const char *s, size_t len) {
-    if (!s) return false;
-    for (size_t i = 0; i < len; i++) {
-        char c = s[i];
-        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
-    }
-    return true;
-}
+static bool is_lower_hex(const char *s, size_t len) { return s && hex_is(s, len); }
 
 /* Number of elements of a JSON array/object token. */
 static size_t jl_count(jstr_t raw) {

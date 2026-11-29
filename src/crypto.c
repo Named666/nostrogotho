@@ -14,6 +14,7 @@
 #include <secp256k1_schnorrsig.h>
 #include "schnorr_batch.h"
 #include "platform/ng_alloc.h"
+#include "hex.h"
 
 #ifdef _WIN32
 #ifndef STATUS_SUCCESS
@@ -383,15 +384,7 @@ char *bytes_to_hex(const uint8_t *bytes, size_t len) {
     if (!bytes || len == 0) return NULL;
     
     char *hex = (char *) ng_malloc_flex(1, len, 2);
-    if (!hex) return NULL;
-    
-    static const char digits[] = "0123456789abcdef";
-    for (size_t i = 0; i < len; i++) {
-        hex[i * 2] = digits[bytes[i] >> 4];
-        hex[i * 2 + 1] = digits[bytes[i] & 0x0f];
-    }
-    hex[len * 2] = '\0';
-    
+    if (hex) hex_encode(bytes, len, hex);
     return hex;
 }
 

@@ -11,7 +11,9 @@
 #include <fcntl.h>
 
 #include "platform/ng_alloc.h"
+#include "crypto.h"
 #include "platform/ng_atomic.h"
+#include "hex.h"
 
 #define RL_SLOTS (1u << 16)     /* per row; two rows per enabled class */
 
@@ -140,17 +142,7 @@ bool rl_pubkey_banned(const char *hex) {
     const rl_state_t *S = state();
     if (!S || !S->ban_pk_n || !hex) return false;
     unsigned char k[32];
-    for (int i = 0; i < 32; i++) {
-        unsigned v = 0;
-        for (int j = 0; j < 2; j++) {
-            char c = hex[2 * i + j];
-            v <<= 4;
-            if (c >= '0' && c <= '9') v |= (unsigned) (c - '0');
-            else if (c >= 'a' && c <= 'f') v |= (unsigned) (c - 'a' + 10);
-            else return false;
-        }
-        k[i] = (unsigned char) v;
-    }
+    if (!hex_decode(hex, 32, k)) return false;
     return bsearch(k, S->ban_pk, S->ban_pk_n, 32, cmp32) != NULL;
 }
 
@@ -289,20 +281,8 @@ static bool vec_push(vec_t *v, const unsigned char *item) {
 }
 
 static ng_status_t add_pubkey(vec_t *v, const char *s, size_t n) {
-    unsigned char k[32];
-    if (n != 64) return NG_E_INVALID;
-    for (size_t i = 0; i < 32; i++) {
-        unsigned x = 0;
-        for (int j = 0; j < 2; j++) {
-            char c = s[2 * i + (size_t) j];
-            x <<= 4;
-            if (c >= '0' && c <= '9') x |= (unsigned) (c - '0');
-            else if (c >= 'a' && c <= 'f') x |= (unsigned) (c - 'a' + 10);
-            else if (c >= 'A' && c <= 'F') x |= (unsigned) (c - 'A' + 10);
-            else return NG_E_INVALID;
-        }
-        k[i] = (unsigned char) x;
-    }
+    unsigned char k[32]; size_t got;
+    if (n != 64 || !hex_to_bytes(s, 64, k, 32, &got)) return NG_E_INVALID;  /* operators may write uppercase */
     return vec_push(v, k) ? NG_OK : NG_E_NOMEM;
 }
 

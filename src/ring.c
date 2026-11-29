@@ -5,6 +5,7 @@
 #include <string.h>
 
 #include "crypto.h"
+#include "hex.h"
 
 int ring_cmp(const uint8_t a[32], const uint8_t b[32]) { return memcmp(a, b, 32); }
 
@@ -109,18 +110,5 @@ int vshard_owner(const ring_t *r, uint32_t shard, int bits) {
 }
 
 bool ring_from_hex(const char *hex, uint8_t out[32]) {
-    if (strnlen(hex, 65) != 64) return false;
-    for (int i = 0; i < 64; i++) {
-        char c = hex[i];
-        int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-        if (v < 0) return false;
-        if (i & 1) out[i / 2] = (uint8_t) (out[i / 2] | v); else out[i / 2] = (uint8_t) (v << 4);
-    }
-    return true;
-}
-
-void ring_to_hex(const uint8_t k[32], char out[65]) {
-    static const char d[] = "0123456789abcdef";
-    for (int i = 0; i < 32; i++) { out[2 * i] = d[k[i] >> 4]; out[2 * i + 1] = d[k[i] & 15]; }
-    out[64] = '\0';
+    return strnlen(hex, 65) == 64 && hex_decode(hex, 32, out);
 }

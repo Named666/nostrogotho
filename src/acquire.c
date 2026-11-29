@@ -28,6 +28,7 @@
 #include "ws_proto.h"
 #include "negentropy.h"
 #include "json_util.h"
+#include "hex.h"
 
 #define TICK_MS        100
 #define PERSIST_MS     1000
@@ -368,8 +369,7 @@ static void r_on_msg(sess_t *s, jstr_t hexv) {
         char h[65];
         pthread_mutex_lock(&f_mu);
         for (size_t i = 0; i < need.n; i++) {
-            for (int k = 0; k < 32; k++) { static const char x[] = "0123456789abcdef"; h[2 * k] = x[need.v[i][k] >> 4]; h[2 * k + 1] = x[need.v[i][k] & 15]; }
-            h[64] = '\0';
+            hex_encode(need.v[i], 32, h);
             any |= f_enqueue('i', h, now_s);
         }
         pthread_mutex_unlock(&f_mu);

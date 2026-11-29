@@ -1,5 +1,6 @@
 #include "dedupe.h"
 #include "platform/ng_alloc.h"
+#include "hex.h"
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -17,20 +18,8 @@ typedef struct {
 static stripe_t stripes[STRIPES];
 static bool enabled;
 
-static int hexv(char c) {
-    if (c >= '0' && c <= '9') return c - '0';
-    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-    return -1;
-}
-static bool parse_id(const char *h, uint8_t out[32]) {
-    if (!h) return false;
-    for (int i = 0; i < 32; i++) {
-        int a = hexv(h[2 * i]), b = a < 0 ? -1 : hexv(h[2 * i + 1]);
-        if (a < 0 || b < 0) return false;
-        out[i] = (uint8_t) (a << 4 | b);
-    }
-    return h[64] == '\0';
+static bool parse_id(const char *h, uint8_t out[32]) {   /* hex_decode stops at a short h's NUL */
+    return h && hex_decode(h, 32, out) && h[64] == '\0';
 }
 static uint64_t h64(const uint8_t id[32]) { uint64_t x; memcpy(&x, id, 8); return x; }   /* ids are sha256 */
 

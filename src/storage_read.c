@@ -13,6 +13,7 @@
 #include "memidx.h"
 #include "platform/ng_atomic.h"
 #include "storage_query.h"
+#include "hex.h"
 
 /* get_event_by_id - Retrieve a single event by ID from database
  * 
@@ -31,12 +32,10 @@
  * Database columns retrieved: id, pubkey, created_at, kind, tags, content, sig
  */
 static void hex_column(sqlite3_stmt *stmt, int col, char *out, size_t cap) {
-    static const char digits[] = "0123456789abcdef";
-    const unsigned char *b = (const unsigned char *) sqlite3_column_blob(stmt, col);
+    const uint8_t *b = (const uint8_t *) sqlite3_column_blob(stmt, col);
     size_t n = b ? (size_t) sqlite3_column_bytes(stmt, col) : 0;
     if (n > (cap - 1) / 2) n = (cap - 1) / 2;
-    for (size_t i = 0; i < n; i++) { out[2 * i] = digits[b[i] >> 4]; out[2 * i + 1] = digits[b[i] & 15]; }
-    out[2 * n] = '\0';
+    hex_encode(b, n, out);
 }
 
 void ngdb_row_event(sqlite3_stmt *stmt, event_t *ev) {
@@ -446,17 +445,8 @@ static bool followers_target(const filter_t *f, uint8_t pk[32]) {
         f->kinds_count != 1 || f->kinds[0] != 3 || f->tags_count != 1) return false;
     const tag_t *t = &f->tags[0];
     if (t->count != 2 || !t->elements[0] || strcmp(t->elements[0], "p") != 0 || !t->elements[1] ||
-        strlen(t->elements[1]) != 64 || (size_t) ng_lim()->max_event_tags > PJ_MAX_FOLLOWS) return false;
-    for (int i = 0; i < 32; i++) {
-        int v = 0;
-        for (int k = 0; k < 2; k++) {
-            char c = t->elements[1][2 * i + k];
-            int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-            if (d < 0) return false;
-            v = v * 16 + d;
-        }
-        pk[i] = (uint8_t) v;
-    }
+        strlen(t->elements[1]) != 64 || (size_t) ng_lim()->max_event_tags > PJ_MAX_FOLLOWS ||
+        !hex_decode(t->elements[1], 32, pk)) return false;
     sqlite3_stmt *ck = ngdb_ps(PS_PJ_CKPT_GET);
     if (!ck) return false;
     int64_t applied = sqlite3_step(ck) == SQLITE_ROW ? sqlite3_column_int64(ck, 0) : -1;
@@ -699,16 +689,8 @@ ng_status_t ngdb_count_hll(const filter_t *filter, int offset, int *out_count, u
 bool ngdb_has_id_prefix(const char *hex8) {
     if (!ngdb_conn || !hex8 || strlen(hex8) != 8) return false;
     unsigned char lo[4], hi[4];
-    for (int i = 0; i < 4; i++) {
-        unsigned v = 0;
-        for (int k = 0; k < 2; k++) {
-            char c = hex8[i * 2 + k];
-            unsigned d = (c >= '0' && c <= '9') ? (unsigned) (c - '0') : (c >= 'a' && c <= 'f') ? (unsigned) (c - 'a' + 10) : 16u;
-            if (d > 15) return false;
-            v = v * 16 + d;
-        }
-        lo[i] = hi[i] = (unsigned char) v;
-    }
+    if (!hex_decode(hex8, 4, lo)) return false;
+    memcpy(hi, lo, 4);
     int i = 3;
     while (i >= 0 && hi[i] == 0xff) hi[i--] = 0;
     bool top = i < 0;                                  /* ffffffff: no upper bound */

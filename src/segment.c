@@ -20,6 +20,7 @@
 #include "relay_conn_internal.h"
 #include "ring.h"
 #include "sqlite3.h"
+#include "hex.h"
 
 /* ------------------------------------------------------------ buffers --- */
 typedef struct { char *b; size_t len, cap; bool bad; } sb_t;
@@ -40,10 +41,10 @@ static void sb_put(sb_t *s, const void *p, size_t n) {
 static void sb_str(sb_t *s, const char *z) { sb_put(s, z, strlen(z)); }
 static void sb_num(sb_t *s, long long v) { char t[32]; int n = snprintf(t, sizeof t, "%lld", v); sb_put(s, t, (size_t) n); }
 static void sb_hex(sb_t *s, const uint8_t *p, size_t n) {
-    static const char d[] = "0123456789abcdef";
-    char t[130] = { 0 };
-    for (size_t i = 0; i < n && i < 64; i++) { t[2 * i] = d[p[i] >> 4]; t[2 * i + 1] = d[p[i] & 15]; }
-    sb_put(s, t, 2 * (n < 64 ? n : 64));
+    char t[129];
+    if (n > 64) n = 64;
+    hex_encode(p, n, t);
+    sb_put(s, t, 2 * n);
 }
 static void sb_jstr(sb_t *s, const char *z, size_t n) {   /* JSON string (NIP-01 escapes) */
     sb_put(s, "\"", 1);
@@ -61,7 +62,7 @@ static void sb_jstr(sb_t *s, const char *z, size_t n) {   /* JSON string (NIP-01
     sb_put(s, "\"", 1);
 }
 
-static void hex32(const uint8_t k[32], char out[65]) { ring_to_hex(k, out); }
+static void hex32(const uint8_t k[32], char out[65]) { hex_encode(k, 32, out); }
 
 static bool write_file(const char *path, const void *p, size_t n) {
     FILE *f = fopen(path, "wb");

@@ -13,6 +13,7 @@
 #include "memidx.h"
 #include "nips/nip40.h"
 #include "nips/nip_event.h"
+#include "hex.h"
 
 /* store_tags - NIP-01 tag index rows for a just-inserted event (seq): one
  * per tag whose name is an indexed letter (tag_index_letters) and whose
@@ -832,8 +833,7 @@ bool ngdb_purge_expired(time_t now, size_t *deleted) {
     size_t n = 0;
     for (size_t i = 0; i < nc; i++) {
         char hex[65];
-        for (int j = 0; j < 32; j++) { static const char hx[] = "0123456789abcdef"; hex[2 * j] = hx[ids[i][j] >> 4]; hex[2 * j + 1] = hx[ids[i][j] & 15]; }
-        hex[64] = '\0';
+        hex_encode(ids[i], 32, hex);
         event_t *ev = ngdb_get_event_by_id(hex);
         if (!ev) continue;
         size_t d = 0;

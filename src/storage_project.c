@@ -30,6 +30,7 @@
 #include "ng_config.h"
 #include "storage.h"
 #include "storage_internal.h"
+#include "hex.h"
 
 #define PJ_VERSION 1
 #define PJ_KINDS "1, 3, 6, 7, 16, 10002"
@@ -118,18 +119,7 @@ bool ngdb_proj_schema(bool enabled) {
 
 /* ------------------------------------------------------------ apply ---- */
 static bool hex32(jstr_t tok, uint8_t out[32]) {      /* a quoted 64-char lowercase hex string */
-    if (tok.len != 66 || tok.buf[0] != '"' || tok.buf[65] != '"') return false;
-    for (int i = 0; i < 32; i++) {
-        int v = 0;
-        for (int k = 0; k < 2; k++) {
-            char c = tok.buf[1 + 2 * i + k];
-            int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
-            if (d < 0) return false;
-            v = v * 16 + d;
-        }
-        out[i] = (uint8_t) v;
-    }
-    return true;
+    return tok.len == 66 && tok.buf[0] == '"' && tok.buf[65] == '"' && hex_decode(tok.buf + 1, 32, out);
 }
 
 /* Up to 4 elements of one tag array. */

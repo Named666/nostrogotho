@@ -50,9 +50,9 @@ int main(void) {
     /* derivations */
     uint8_t db[32], pk[32], t[32]; char hex[65];
     memset(db, 0x11, 32); memset(pk, 0x22, 32);
-    ring_node_token(db, pk, t); ring_to_hex(t, hex);
+    ring_node_token(db, pk, t); hex_encode(t, 32, hex);
     CHECK(strcmp(hex, "ab6759c16fc9168d4c9b8e703ddd5a1aa81522c3336241d4b0bf976f162ecb7d") == 0, "node token vector %s", hex);
-    ring_tag_key("t", "nostr", t); ring_to_hex(t, hex);
+    ring_tag_key("t", "nostr", t); hex_encode(t, 32, hex);
     CHECK(strcmp(hex, "a689fdf408287d9e1d61f356b3717ec9f95efd5b65188bff810e39465b649240") == 0, "tag key vector %s", hex);
     uint8_t back[32];
     CHECK(ring_from_hex(hex, back) && memcmp(back, t, 32) == 0, "hex round trip");

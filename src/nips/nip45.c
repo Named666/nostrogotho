@@ -4,6 +4,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "../crypto.h"
+#include "hex.h"
 
 /* ============================================================================
  * NIP-45: COUNT Request / Response
@@ -22,10 +23,8 @@ char *nip45_build_count_response(const char *sub_id, unsigned long count, const 
     json_builder_start_object(&builder);
     json_builder_object_key_number(&builder, "count", (long long)count);
     if (hll) {
-        static const char hex[] = "0123456789abcdef";
         char text[513];
-        for (int i = 0; i < 256; i++) { text[2 * i] = hex[hll[i] >> 4]; text[2 * i + 1] = hex[hll[i] & 15]; }
-        text[512] = '\0';
+        hex_encode(hll, 256, text);
         json_builder_object_key_string(&builder, "hll", text);
     }
     json_builder_end_object(&builder);
@@ -42,14 +41,7 @@ static char *nip45_plugin_build_count(const char *sub, unsigned long count, cons
     return nip45_build_count_response(sub, count, hll);
 }
 
-static bool hex64(const char *s, size_t n) {
-    if (n != 64) return false;
-    for (size_t i = 0; i < 64; i++)
-        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
-    return true;
-}
-
-static int hexval(char c) { return c <= '9' ? c - '0' : c - 'a' + 10; }
+static bool hex64(const char *s, size_t n) { return n == 64 && hex_is(s, 64); }
 
 int nip45_hll_offset(const filter_t *filters, size_t count) {
     /* Eligible: one filter whose first tag attribute has one value (the
@@ -58,10 +50,10 @@ int nip45_hll_offset(const filter_t *filters, size_t count) {
     if (count != 1 || filters[0].tags_count != 1 || filters[0].tags[0].count != 2) return -1;
     const char *v = filters[0].tags[0].elements[1];
     size_t n = strlen(v);
-    if (hex64(v, n)) return hexval(v[32]) + 8;
+    if (hex64(v, n)) return hex_digit(v[32]) + 8;
     const char *c1 = strchr(v, ':');                  /* address <kind>:<pubkey>:<d> */
     const char *c2 = c1 ? strchr(c1 + 1, ':') : NULL;
-    if (c1 && c2 && hex64(c1 + 1, (size_t) (c2 - c1 - 1))) return hexval(c1[1 + 32]) + 8;
+    if (c1 && c2 && hex64(c1 + 1, (size_t) (c2 - c1 - 1))) return hex_digit(c1[1 + 32]) + 8;
     uint8_t digest[32];
     sha256((const uint8_t *) v, n, digest);
     return (digest[16] >> 4) + 8;                      /* hex character 32 = high nibble of byte 16 */

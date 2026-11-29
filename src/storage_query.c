@@ -8,6 +8,7 @@
 #include "platform/ng_alloc.h"
 #include "platform/ng_platform.h"
 #include "storage.h"
+#include "hex.h"
 
 /* escape_like - Escape SQL LIKE special characters ('%', '_', '\') with a
  * backslash; the SQL uses ESCAPE '\'.
@@ -144,12 +145,6 @@ void sq_set_overflow(bool on) { sq_overflow = on; }
 static NG_THREAD_LOCAL bool sq_seq_first;
 void sq_set_seq_param(bool on) { sq_seq_first = on; }
 
-bool sq_is_hex64(const char *s, size_t len) {
-    if (len != 64) return false;
-    for (size_t i = 0; i < 64; i++)
-        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
-    return true;
-}
 
 /* The 8-byte key both tag indexes (the SQLite tag table and memidx) use
  * for a tag value: a 64-char lowercase hex value (ids, pubkeys) maps to
@@ -157,14 +152,7 @@ bool sq_is_hex64(const char *s, size_t len) {
  * big-endian. Lossy on purpose (strfry / eventstore do the same): every
  * indexed match is rechecked against the event's tags JSON. */
 void sq_tag_key8(const char *v, size_t len, unsigned char out[8]) {
-    if (sq_is_hex64(v, len)) {
-        for (size_t i = 0; i < 8; i++) {
-            unsigned hi = (unsigned) (v[2 * i] <= '9' ? v[2 * i] - '0' : v[2 * i] - 'a' + 10);
-            unsigned lo = (unsigned) (v[2 * i + 1] <= '9' ? v[2 * i + 1] - '0' : v[2 * i + 1] - 'a' + 10);
-            out[i] = (unsigned char) ((hi << 4) | lo);
-        }
-        return;
-    }
+    if (len == 64 && hex_is(v, 64)) { hex_decode(v, 8, out); return; }
     unsigned long long h = 0xcbf29ce484222325ull ^ 0x6e67746167ull;
     for (size_t i = 0; i < len; i++) { h ^= (unsigned char) v[i]; h *= 0x100000001b3ull; }
     for (int i = 0; i < 8; i++) out[i] = (unsigned char) (h >> (56 - 8 * i));
@@ -172,14 +160,10 @@ void sq_tag_key8(const char *v, size_t len, unsigned char out[8]) {
 
 /* One tag-table key placeholder, bound as the 8-byte key (SQ_HEX). */
 static void sq_tag_value(sq_query_t *q, const char *value) {
-    static const char hexd[] = "0123456789abcdef";
     unsigned char k[8];
     sq_tag_key8(value, strlen(value), k);
     char *hx = (char *) malloc(17);
-    if (hx) {
-        for (int i = 0; i < 8; i++) { hx[2 * i] = hexd[k[i] >> 4]; hx[2 * i + 1] = hexd[k[i] & 15]; }
-        hx[16] = '\0';
-    }
+    if (hx) hex_encode(k, 8, hx);
     sq_sql(q, "?");
     sq_owned(q, hx);
     if (q->status == NG_OK) q->params[q->n - 1].type = SQ_HEX;

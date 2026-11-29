@@ -1,5 +1,6 @@
 /* ng_config - see ng_config.h. */
 #include "ng_config.h"
+#include "hex.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -214,9 +215,7 @@ ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays) {
     for (int i = 0;; i++) {                     /* acquire_interest: 64-hex pubkeys */
         const char *b; size_t len;
         if (!list_item(a->interest, i, &b, &len)) break;
-        if (len != 64) return NG_E_INVALID;
-        for (size_t k = 0; k < 64; k++)
-            if (!((b[k] >= '0' && b[k] <= '9') || (b[k] >= 'a' && b[k] <= 'f'))) return NG_E_INVALID;
+        if (len != 64 || !hex_is(b, 64)) return NG_E_INVALID;
     }
     if (!a->enabled) return NG_OK;
     if (n == 0) return NG_E_INVALID;
@@ -401,9 +400,7 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         return NG_OK;
     }
     case K_HEX64:
-        if (*value && strlen(value) != 64) return NG_E_INVALID;
-        for (const char *c = value; *c; c++)
-            if (!((*c >= '0' && *c <= '9') || (*c >= 'a' && *c <= 'f'))) return NG_E_INVALID;
+        if (*value && (strlen(value) != 64 || !hex_is(value, 64))) return NG_E_INVALID;
         memcpy(field, value, strlen(value) + 1);
         return NG_OK;
     }
