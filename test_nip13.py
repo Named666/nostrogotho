@@ -17,13 +17,17 @@ import hashlib
 import json
 import os
 import subprocess
+import shutil
 import sys
+import tempfile
 import time
 
 import websockets
 from coincurve import PrivateKey
 
-PORT = 7449
+import socket
+with socket.socket() as _s:                       # a free port: suites run in parallel
+    _s.bind(("127.0.0.1", 0)); PORT = _s.getsockname()[1]
 URI = f"ws://127.0.0.1:{PORT}"
 DIFFICULTY = 16
 
@@ -116,19 +120,27 @@ async def run_tests():
 
 
 def main():
-    exe = os.environ.get("RELAY_BIN") or os.path.join("build", "main.exe" if os.name == "nt" else "main")
+    exe = os.path.abspath(os.environ.get("RELAY_BIN") or os.path.join("build", "main.exe" if os.name == "nt" else "main"))
     if not os.path.exists(exe):
         print(f"Relay binary not found: {exe} — build it first (run .\\nob.exe)")
         sys.exit(1)
 
     env = dict(os.environ, MIN_POW_DIFFICULTY=str(DIFFICULTY))
-    proc = subprocess.Popen([exe, "-port", str(PORT)], env=env,
+    tmp = tempfile.mkdtemp(prefix="ng-nip13-")
+    proc = subprocess.Popen([exe, "--port", str(PORT), "--db", os.path.join(tmp, "t.sqlite")], env=env, cwd=tmp,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
-        time.sleep(1.5)  # let the relay bind
+        deadline = time.monotonic() + 60
+        while True:                        # until the relay listens
+            try:
+                socket.create_connection(("127.0.0.1", PORT), timeout=.1).close(); break
+            except OSError:
+                if proc.poll() is not None or time.monotonic() > deadline: raise RuntimeError("relay did not start")
+                time.sleep(.02)
         results = asyncio.run(run_tests())
     finally:
-        proc.terminate()
+        proc.terminate(); proc.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
 
     failed = [name for name, passed in results if not passed]
     print()

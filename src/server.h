@@ -3,9 +3,6 @@
 
 #include <stdbool.h>
 
-#include "ng_config.h"
-#include "storage.h"
-
 /* Relay server entry points (backend_ngws.c).
  * Threading: server_run blocks the main thread until the relay stops; its
  * startup-only settings come from the running config (ng_cfg()) at that
