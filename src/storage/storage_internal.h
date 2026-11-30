@@ -36,6 +36,13 @@ enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INS
  * for a database from before the index, once by this statement (the same
  * rule in SQL: a string of 1..18 digits; tests/test_nip40.c compares the
  * two). Rows go with their event (trigger). The sweep reads it by time. */
+/* The bulk NIP-50 feed: rows of one batch from seq ?1 on. "+kind" keeps the
+ * planner on the rowid range: with a plain "kind IN (...)" it picks
+ * kindtimeidx and walks every stored event of the text kinds per commit
+ * (measured: live p50 3 -> 6.5 ms on the realistic bench). Tested by EXPLAIN
+ * in test_storage_query. */
+#define NGDB_FTS_FEED_SQL "INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event" \
+                          " WHERE seq >= ? AND content != '' AND " NG_SEARCH_KIND_SQL("+kind")
 #define NGDB_EXPIRY_FILL_SQL \
     "INSERT OR REPLACE INTO event_expiry (seq, at)" \
     " SELECT e.seq, MIN(CAST(json_extract(j.value, '$[1]') AS INTEGER)) FROM event e," \

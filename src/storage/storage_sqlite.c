@@ -46,8 +46,7 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_EXPIRY_PUT] = "INSERT OR REPLACE INTO event_expiry (seq, at) VALUES (?, ?)",
     [PS_EXPIRY_DUE] = "SELECT lower(hex(e.id)), lower(hex(e.pubkey)) FROM event_expiry x JOIN event e ON e.seq = x.seq"
                       " WHERE x.at <= ? ORDER BY x.at LIMIT ?",
-    [PS_FTS_FEED] = "INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event"
-                    " WHERE seq >= ? AND content != '' AND " NG_SEARCH_KIND_SQL("kind"),
+    [PS_FTS_FEED] = NGDB_FTS_FEED_SQL,
     /* Acquisition metadata (storage_acquire.c). */
     [PS_RELAY_ENSURE] = "INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES (?1, ?2, ?2)"
                         " ON CONFLICT(canonical_url) DO UPDATE SET last_seen_at = max(last_seen_at, excluded.last_seen_at)"

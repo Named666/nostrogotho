@@ -5,6 +5,7 @@
 #include "storage_query.h"
 #include "nostrogotho.h"
 #include "sqlite3.h"
+#include "storage_internal.h"
 
 static int failures;
 static void check(const char *name, int ok, const char *detail) {
@@ -205,8 +206,24 @@ static void test_search_kinds_agree(void) {
     check("ng_search_kind == NG_SEARCH_KIND_SQL on kinds -1..70000", bad == 0 && yes > 5 && ng_search_kind(1) && !ng_search_kind(1059) && !ng_search_kind(4420), NULL);
 }
 
+/* The per-commit FTS feed must read the batch by rowid range, never through
+ * an index on kind (that walks every stored text event on each commit). */
+static void test_fts_feed_plan(void) {
+    sqlite3 *db = NULL; sqlite3_stmt *st = NULL;
+    sqlite3_open(":memory:", &db);
+    sqlite3_exec(db, "CREATE TABLE event (seq INTEGER PRIMARY KEY, id BLOB, pubkey BLOB, created_at INTEGER, kind INTEGER, tags TEXT, content TEXT, sig BLOB);"
+                     "CREATE INDEX kindtimeidx ON event(kind, created_at DESC); CREATE INDEX timeidx ON event(created_at DESC);"
+                     "CREATE VIRTUAL TABLE event_fts USING fts5(content, content='event', content_rowid='seq');", NULL, NULL, NULL);
+    char plan[512] = "";
+    if (sqlite3_prepare_v2(db, "EXPLAIN QUERY PLAN " NGDB_FTS_FEED_SQL, -1, &st, NULL) == SQLITE_OK)
+        while (sqlite3_step(st) == SQLITE_ROW) { strncat(plan, (const char *) sqlite3_column_text(st, 3), sizeof plan - strlen(plan) - 2); strcat(plan, ";"); }
+    sqlite3_finalize(st); sqlite3_close(db);
+    check("FTS feed plan: rowid range, no kind index", strstr(plan, "PRIMARY KEY") && !strstr(plan, "kindtimeidx"), plan);
+}
+
 int main(void) {
     test_search_kinds_agree();
+    test_fts_feed_plan();
     test_simple_req();
     test_count_authors_ids();
     test_tags_and_search_fts();
