@@ -21,7 +21,7 @@ static void limits_defaults(ng_limits_t *l) {
     l->max_filter_items = 5000;
     l->max_req_authors = 10000;
     l->search = 1;
-    snprintf(l->tag_index_letters, sizeof(l->tag_index_letters), "%s", "epaqtdhk");
+    snprintf(l->tag_index_letters, sizeof(l->tag_index_letters), "%s", "*");
     l->tag_index_max_per_event = 2000;
     snprintf(l->tag_index, sizeof(l->tag_index), "%s", "memory");
     l->tag_index_memory_mb = 0;

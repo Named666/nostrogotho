@@ -110,9 +110,18 @@ bool sq_tag_name_indexable(const char *name) {
 
 /* Letters the tag table indexes (tag_index_letters). Set once at startup
  * before any thread runs; read-only afterwards. */
-static bool sq_letters[128] = {
-    ['e'] = true, ['p'] = true, ['a'] = true, ['q'] = true,
-    ['t'] = true, ['d'] = true, ['h'] = true, ['k'] = true,
+static bool sq_letters[128] = {   /* SQ_TAG_LETTERS_DEFAULT */
+    ['a'] = true, ['b'] = true, ['c'] = true, ['d'] = true, ['e'] = true,
+    ['f'] = true, ['g'] = true, ['h'] = true, ['i'] = true, ['j'] = true,
+    ['k'] = true, ['l'] = true, ['m'] = true, ['n'] = true, ['o'] = true,
+    ['p'] = true, ['q'] = true, ['r'] = true, ['s'] = true, ['t'] = true,
+    ['u'] = true, ['v'] = true, ['w'] = true, ['x'] = true, ['y'] = true,
+    ['z'] = true, ['A'] = true, ['B'] = true, ['C'] = true, ['D'] = true,
+    ['E'] = true, ['F'] = true, ['G'] = true, ['H'] = true, ['I'] = true,
+    ['J'] = true, ['K'] = true, ['L'] = true, ['M'] = true, ['N'] = true,
+    ['O'] = true, ['P'] = true, ['Q'] = true, ['R'] = true, ['S'] = true,
+    ['T'] = true, ['U'] = true, ['V'] = true, ['W'] = true, ['X'] = true,
+    ['Y'] = true, ['Z'] = true,
 };
 static char sq_letters_str[64] = SQ_TAG_LETTERS_DEFAULT;
 

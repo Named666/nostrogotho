@@ -402,7 +402,7 @@ void storage_set_projections(bool on);
 void storage_set_change_gen(bool on);
 uint64_t storage_change_gen(const int *kinds, size_t n);
 /* NIP-01 tag index scope: only tags named by a letter in `letters`
- * (NULL = keep; default "epaqtdhk", "*" = all 52) are indexed, at most
+ * (NULL = keep; default and "*" = all 52) are indexed, at most
  * max_per_event per event (default NG_TAG_CAP_DEFAULT). Filters on other
  * letters, and on tags past the cap, are answered from the stored tags
  * JSON (correct, slower). init() rebuilds the index when these differ from

@@ -54,7 +54,7 @@ bool sq_tag_name_indexable(const char *name);
  * to scanning the tags JSON. sq_set_tag_letters: startup only, before any
  * thread runs; false (nothing changed) on a character that is not a letter.
  * Commas and spaces are ignored. sq_tag_letters: the effective set. */
-#define SQ_TAG_LETTERS_DEFAULT "epaqtdhk"
+#define SQ_TAG_LETTERS_DEFAULT "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
 bool sq_set_tag_letters(const char *letters);
 const char *sq_tag_letters(void);
 bool sq_tag_indexed(const char *name);
