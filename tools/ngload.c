@@ -678,6 +678,7 @@ int main(int argc, char **argv) {
             (void) g;
         }
     long rss0 = server_pid ? rss_kb(server_pid) : -1, anon0 = server_pid ? proc_kb(server_pid, "RssAnon:") : -1;
+    long file0 = server_pid ? proc_kb(server_pid, "RssFile:") : -1;
     uint64_t t0 = now_ns();
     for (int k = 0; k < nthreads; k++) pthread_create(&T[k].th, NULL, thr_main, &T[k]);
     /* wait for connect phase */
@@ -724,6 +725,7 @@ int main(int argc, char **argv) {
     double secs = (double) (now_ns() - w0) / 1e9;
     double sc1 = server_pid ? cpu_s(server_pid) : 0, cc1 = self_cpu_s();
     long rss2 = server_pid ? rss_kb(server_pid) : -1;
+    long anon2 = server_pid ? proc_kb(server_pid, "RssAnon:") : -1, file2 = server_pid ? proc_kb(server_pid, "RssFile:") : -1;
     ng_atomic_store(&phase, 2);
     for (int k = 0; k < nthreads; k++) pthread_join(T[k].th, NULL);
 
@@ -772,6 +774,11 @@ int main(int argc, char **argv) {
         /* after the run: transient connect-phase memory has been released */
         printf(" idle_bytes_per_conn=%.0f",
                (double) (rss2 - rss0) * 1024.0 / (double) (ng_atomic_load(&total_open) ? ng_atomic_load(&total_open) : 1));
+        /* the same split by kind: heap/stacks vs mapped file pages (an mmap'd
+         * database page counts once per reader connection that maps it) */
+        printf(" end_anon_per_conn=%.0f end_file_per_conn=%.0f",
+               (double) (anon2 - anon0) * 1024.0 / (double) (ng_atomic_load(&total_open) ? ng_atomic_load(&total_open) : 1),
+               (double) (file2 - file0) * 1024.0 / (double) (ng_atomic_load(&total_open) ? ng_atomic_load(&total_open) : 1));
     }
     printf(" client_cpu_pct=%.0f\n", (cc1 - cc0) / secs * 100);
     for (int i = 0; i < cr_k; i++) printf("closed_reason %lu %s\n", cr_n[i], cr_text[i]);

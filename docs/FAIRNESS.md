@@ -196,3 +196,44 @@ One rep of the first loop run (2403bea) delivered fan=34k/s with browse at 13 ms
   - What remains is many connections sending light-looking queries, which is plain capacity exhaustion. That needs a budget per IP or pubkey, and only with evidence: these attacks never saturated the light pool.
 - **Grouping fair-queue flows** by authenticated pubkey (NIP-42) when present.
 - **Lowering the held cap** or making it adaptive, if real clients hit it.
+
+## 7. Memory per subscribed connection (fair2 follow-up, 2026-11-30)
+
+`sub_B` (realbench) is (server VmRSS at the end of the live mix − VmRSS
+before connecting) / 2,004 connections. It counts **all** process memory
+growth, including mapped database pages and freed heap that malloc has
+not returned yet. ngload now also prints that delta split into heap
+(`end_anon_per_conn`) and mapped file pages (`end_file_per_conn`).
+Raw results: `/workspace/bench/fair/m_sub1..4.txt`.
+
+| binary (runs) | sub_B median (range) | heap part | file part |
+|---|---|---|---|
+| base 0a9300e (6) | ~19.5k (17.7–22.8k) | ~17.5k | ~1.2k |
+| fair1 b7968d9 (19 normal runs) | ~23k (18.8–37.5k) | ~20k | ~2.3k |
+| b7968d9 with `query_threads = 0` (2) | ~19.3k | ~17.7k | ~1.6k |
+| base, `NGWS_NO_MALLOPT=1` (3) | 25.2k (18.0–25.4k) | | |
+| b7968d9, `NGWS_NO_MALLOPT=1` (3) | 21.8k (21.4–25.8k) | | |
+
+**Cause.**
+- About 85% of the growth goes away with `query_threads = 0`, so it comes from the query threads. It splits into two parts, and neither one is a per-connection structure.
+- **Mapped file pages, about +1k per connection.** Each of the 12 extra reader connections maps the database. An mmap'd page counts in VmRSS once per mapping, so this is the same page cache counted again, not new memory.
+- **Heap the allocator keeps, about +3k per connection, varying from run to run.**
+  - It is already there right after the startup storm, before any live event is published (heap growth up to EOSE: 13.5–21.9k for fair1 against 12.1–15.1k for base). At that point no held live events exist yet.
+  - With 24 query threads, more stored replies are rendered and queued at the same moment, so the peak is higher.
+  - `mallopt(M_TRIM_THRESHOLD, 256 MB)` (ngws) keeps the freed heap until an I/O loop has been idle for 1 s and calls `malloc_trim`. During the measured run the loops are never idle.
+  - Proof: with glibc's default trimming (`NGWS_NO_MALLOPT=1`), fair1 is no higher than base (medians 21.8k against 25.2k, overlapping ranges).
+
+**Ruled out:**
+- **Held live events.** They are empty during the startup storm.
+- **The per-connection query state.** It is 48 B, allocated only by connections that query.
+- **The all-letter tag index.** It is global, about +0.5 MB in total, which is 0.2k per connection here.
+
+**Decision.** No code change. The growth is memory the allocator keeps after the startup peak, plus double-counted mapped pages. Bounding it would mean changing the allocator tuning, which helps publish and send speed, or the reader count, which the fairness results depend on. Neither is a plain lazy allocation or a smaller initial capacity.
+
+**The 37–41k spikes.**
+- In normal runs, the large values follow the heap growth at the startup peak (the highest normal run was 37.5k with heap growth of 31k right after EOSE). The live mix and fan-out were normal in those runs.
+- One run (m_sub2) and one earlier loop rep were different: **fan-out collapsed to 25–34k/s** (normally 266k/s) and sub_B was 76.6k / 35.9k. Undelivered output piled up.
+- That happened 2 times in about 30 fair1 runs and 0 times in about 20 base runs. It did not reproduce in 10 instrumented runs (m_sub3: no CLOSED, no NOTICE, every startup EOSE arrived).
+- It is an open issue to look at, not a memory issue.
+
+**idle_B** (199 → about 221 B): the query-state pointer makes `ng_conn_t` 88 → 96 B, which moves it into the next malloc size class (+16 B). Moving the pointer out of the struct is not a simple change; we accept it.
