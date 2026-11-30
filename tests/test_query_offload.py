@@ -14,7 +14,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary, until
 
 SLEEP = 1200
-r = Relay("workers = 1\nquery_threads = 2\n", env={"NG_TEST_QUERY_SLEEP_MS": str(SLEEP)})
+HELD = 100
+r = Relay("workers = 1\nquery_threads = 2\n", env={"NG_TEST_QUERY_SLEEP_MS": str(SLEEP), "NG_TEST_HELD_MAX": str(HELD)})
 k = Key()
 now = int(time.time())
 pubws = WS(r.port)
@@ -121,6 +122,55 @@ ws.close()
 # 6. COUNT goes through the query threads too
 _, c = WS(r.port).req("c", {"kinds": [1], "#t": ["off"]}, verb="COUNT")
 check("COUNT answered", c and c[0] == "COUNT" and c[2]["count"] == 9, c)
+
+# 6b. a burst across the snapshot boundary, with a limit: what arrives is a
+#     gap-free newest suffix of the burst, no event twice, the stored part
+#     newest first (at most `limit`), the live part in commit order
+N, LIM = 60, 3
+burst = [k.ev(f"b{i}", 1, [["t", "burst"]], now + i) for i in range(N)]
+ws = WS(r.port)
+ws.send(["REQ", "ngtest-slow-burst", {"kinds": [1], "#t": ["burst"], "limit": LIM}])
+t0 = time.monotonic()
+for e in burst:            # spread over the whole stored phase (before, inside, after)
+    pub(e)
+    time.sleep(max(0, (SLEEP * 1.4 / 1000) / N - 0.001))
+msgs = drain(ws, 1.0)
+seq = [(m[0], m[2]["id"] if m[0] == "EVENT" else None) for m in msgs if m[1] == "ngtest-slow-burst"]
+kinds = [t for t, _ in seq]
+ok_eose = kinds.count("EOSE") == 1
+ei = kinds.index("EOSE") if ok_eose else len(seq)
+stored = [i for t, i in seq[:ei] if t == "EVENT"]
+live = [i for t, i in seq[ei + 1:] if t == "EVENT"]
+pos = {e["id"]: n for n, e in enumerate(burst)}
+got = sorted(pos[i] for i in stored + live)
+check("burst: one EOSE", ok_eose, kinds[:8])
+check("burst: no event twice", len(got) == len(set(got)), got)
+check("burst: what arrived is a gap-free newest suffix", got == list(range(N - len(got), N)) and len(got) >= N - 30, got)
+check("burst: stored part newest first, at most limit", len(stored) <= LIM and [pos[i] for i in stored] == sorted((pos[i] for i in stored), reverse=True), [pos[i] for i in stored])
+check("burst: live part in commit order, all after the stored ones",
+      [pos[i] for i in live] == sorted(pos[i] for i in live) and (not stored or not live or min(pos[i] for i in live) > max(pos[i] for i in stored)), [pos[i] for i in live])
+check("burst: some events came live and some were held across EOSE", live and stored, (len(stored), len(live)))
+ws.close()
+
+# 6c. more live matches than a pending subscription may hold: the
+#     subscription is closed with a reason (never a silent gap); the
+#     connection keeps working
+over = [k.ev(f"o{i}", 1, [["t", "over"]], now + i) for i in range(HELD + 20)]
+ws = WS(r.port)
+ws.send(["REQ", "ngtest-slow-over", {"kinds": [1], "#t": ["over"], "limit": 1}])
+time.sleep(SLEEP / 2000 + 0.1)          # inside the snapshot: all of these are held
+for e in over: pubws.send(["EVENT", e])
+oks, t0 = 0, time.monotonic()
+while oks < len(over) and time.monotonic() - t0 < 10:
+    oks += sum(1 for m in drain(pubws, 0.1) if m[0] == "OK")
+msgs = drain(ws, SLEEP / 1000 + 0.5)
+mine = [m for m in msgs if m[1] == "ngtest-slow-over"]
+closed = [m for m in mine if m[0] == "CLOSED"]
+check("held overflow: CLOSED with a reason", closed and "subscribe again" in closed[0][2], [m[0] for m in mine][-3:])
+check("held overflow: nothing delivered live after it", not closed or mine.index(closed[0]) == len(mine) - 1)
+evs, e = ws.req("after-over", {"kinds": [1], "#t": ["over"], "limit": 5})
+check("held overflow: the connection still serves", e and e[0] == "EOSE" and len(evs) == 5)
+ws.close()
 
 # 7. disconnect while the query runs (and with messages parked behind it)
 for i in range(5):

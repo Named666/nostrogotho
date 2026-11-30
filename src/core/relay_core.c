@@ -564,6 +564,7 @@ void relay_bcast_free(relay_bcast_t *b) {
 }
 
 #define HELD_MAX 4096                   /* live matches held per pending subscription */
+static uint32_t held_max = HELD_MAX;    /* NG_TEST_HELD_MAX lowers it for tests */
 static void deliver(shard_index_t *ix, subscription_t *s, const relay_bcast_t *b) {
     s->gen = ix->gen;                           /* at most once per subscription */
     if (ix->n_pend && s->hist_seq && b->seq && b->seq <= s->hist_seq) return;   /* already in its history */
@@ -572,7 +573,8 @@ static void deliver(shard_index_t *ix, subscription_t *s, const relay_bcast_t *b
         if (s->held_over) return;
         if (s->n_held == s->cap_held) {
             uint32_t nc = s->cap_held ? s->cap_held * 2 : 8;
-            struct held_ev *v = nc <= HELD_MAX ? (struct held_ev *) realloc(s->held, nc * sizeof(*v)) : NULL;
+            if (nc > held_max && s->cap_held < held_max) nc = held_max;
+            struct held_ev *v = nc <= held_max ? (struct held_ev *) realloc(s->held, nc * sizeof(*v)) : NULL;
             if (!v) { s->held_over = 1; return; }
             s->held = v; s->cap_held = nc;
         }
@@ -1351,6 +1353,8 @@ void relay_core_configure(storage_context_t *storage) {
     {
         const char *t = getenv("NG_TEST_QUERY_SLEEP_MS");
         test_sleep_ms = t ? atoi(t) : 0;
+        t = getenv("NG_TEST_HELD_MAX");
+        held_max = t && atoi(t) > 0 ? (uint32_t) atoi(t) : HELD_MAX;
     }
     nip_plugins_init(storage);
 }

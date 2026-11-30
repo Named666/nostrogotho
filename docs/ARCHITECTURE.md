@@ -16,8 +16,13 @@ whole text message to `backend_ngws`, which:
 **Handling a message.** The worker runs `relay_core_on_message`. It parses the message
 (`json_lite` / `json_util`), validates it (`crypto`: id + Schnorr, pre-verified in
 batches by `ngb_workers`) and asks the plugins (`nips/*` through `nip_plugin`).
-- **REQ and COUNT** are answered on the worker from SQLite read connections
-  (`storage_read` / `storage_query`, helped by `memidx` and `qcache`).
+- **REQ and COUNT** are parsed and registered on the worker; their stored
+  part runs on a query thread (`ngb_workers` query pool, start-time fair
+  queuing per connection, docs/FAIRNESS.md) from SQLite read connections
+  (`storage_read` / `storage_query`, helped by `memidx` and `qcache`). The
+  connection's later messages wait (order is kept); other connections on the
+  worker do not. Live matches of the pending subscription are held until its
+  EOSE.
 - **EVENT** is queued to the single writer thread (`ngb_writer`). It commits batches
   in one transaction (`storage_write` → `storage_sqlite`). Once the commit is
   durable (FULL sync), the writer sends the OK.
@@ -31,6 +36,7 @@ output and posts it to the I/O loop that owns the socket.
 
 | Thread | Job |
 |---|---|
+| `ng-query-N` | stored phase of REQ/COUNT (2 x workers by default) |
 | `projector` | follow graph and interest tables |
 | `acquire` | pulls from upstream relays |
 | `segment` | bulk import |
