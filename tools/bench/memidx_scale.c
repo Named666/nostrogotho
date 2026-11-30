@@ -1,6 +1,9 @@
 /* memidx_scale - RAM / speed of the in-memory tag index at relay scale.
  *
- *   cc -O2 -std=gnu99 -D_GNU_SOURCE -Isrc -Isrc/util -Isrc/storage tools/bench/memidx_scale.c src/storage/memidx.c -lpthread -lm
+ *   cc -O2 -std=gnu99 -D_GNU_SOURCE -Isrc -Isrc/util -Isrc/storage -Isrc/util/platform \
+ *      tools/bench/memidx_scale.c src/storage/memidx.c src/util/json_lite.c \
+ *      src/storage/storage_query.c src/util/nostrogotho.c -lpthread -lm -o build/memidx_scale
+ *   (tools/test_full.sh links it, so the line above stays right)
  *   memidx_scale N_EVENTS [snapshot_path]
  *
  * Feeds N synthetic events with the tag mix of

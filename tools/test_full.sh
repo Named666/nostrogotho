@@ -16,6 +16,10 @@ if [ -x "$CPPCHECK" ]; then
     src tools/ngload.c tests/*.c 2>build/full_cppcheck.log >/dev/null
   n=$(grep -cE '(error|warning|portability|performance):' build/full_cppcheck.log); step cppcheck "findings: $n"; [ $n = 0 ] || rc=1
 else step cppcheck "SKIP (no cppcheck)"; fi
+# standalone bench tools outside nob: they must still link
+if cc -O2 -std=gnu99 -D_GNU_SOURCE -Isrc -Isrc/util -Isrc/storage -Isrc/util/platform tools/bench/memidx_scale.c src/storage/memidx.c \
+     src/util/json_lite.c src/storage/storage_query.c src/util/nostrogotho.c -lpthread -lm -o build/memidx_scale 2>build/full_tools.log
+then step tools "memidx_scale links"; else step tools "memidx_scale LINK FAIL (build/full_tools.log)"; rc=1; fi
 for SAN in address,undefined thread; do
   SD=$PWD/build/san_${SAN//,/_}; rm -rf $SD; mkdir -p $SD
   NG_SAN=$SAN ./nob linux > build/full_build_$SAN.log 2>&1 || { step $SAN "BUILD FAIL"; rc=1; continue; }
