@@ -10,64 +10,39 @@ Schnorr signature verification. The build targets Linux with GCC. See
 
 ```
 nostrogotho/
-├── .git/                    Version control
-├── .venv/                   Python virtual environment
-├── build/                   Generated build output
-├── nob.c                    Two-stage build driver
-├── nob.h                    Nob header
-├── nostrogotho.sqlite       SQLite database (WAL mode)
-├── QUICKSTART.md            Quick start guide
-├── README.md                Project overview and NIP support
-├── NOSTR_COMPATABILITY.md   NIP implementation status (living document)
-├── INDEX.md                 Documentation index
-├── TODO.md                  TODO list
-├── src/                     Source code (C99)
-│   ├── nostrogotho.h/c      Core data structures
-│   ├── crypto.h/c           Cryptographic ops
-│   ├── storage.h/c          SQLite3 layer
-│   ├── server.c             WebSocket server + NIP plugins
-│   └── main.c               Example main entry point
-├── thirdparty/              Bundled dependencies
-│   ├── sqlite3.c/h          SQLite3 amalgamation
-│   ├── uSockets/            Event loop / sockets (Apache-2.0)
-│   └── secp256k1/           Schnorr signature library
-└── src/nips/                NIP protocol plugins
-    ├── nip01.c/h            Basic Protocol Flow
-    ├── nip09.c/h            Event Deletion Request
-    ├── nip11.c/h            Relay Information Document
-    ├── nip13.c/h            Proof of Work
-    ├── nip17.c/h            Private Direct Messages
-    ├── nip40.c/h            Expiration Timestamp
-    ├── nip42.c/h            Client Authentication
-    ├── nip45.c/h            Event Counts
-    ├── nip62.c/h            Request to Vanish
-    ├── nip_event.c/h        Shared event-tag inspection
-    └── nip_plugin.c/h       Plugin registration architecture
+├── nob.c, nob.h, src_build/   Build driver (nob): nob_linux.c builds the relay,
+│                              nob_win.c builds only the portable TLS library
+├── nostrogotho.conf           Example runtime config (all keys, defaults)
+├── src/                       First-party C (gnu99), one directory per layer:
+│   ├── util/                  data model, JSON, crypto, config, platform adapters
+│   ├── net/                   WebSocket server ngws (on uSockets), RFC 6455, TLS client
+│   ├── storage/               SQLite schema, the single writer path, query compiler,
+│   │                          k-way merge reader, memidx tag index, FTS5 search
+│   ├── core/                  NIP-01 state machine, workers, writer, I/O backend,
+│   │                          acquisition, projections, segments, main
+│   └── nips/                  one plugin per NIP (nip_plugin.h)
+├── tests/                     C unit tests (test_*.c) and protocol suites (test_*.py)
+├── tools/                     test tiers, work loop, benchmarks (tools/bench)
+├── docs/                      ARCHITECTURE.md (as built), DEPLOYMENT.md,
+│                              QUERY-RESEARCH.md, PERF-REFACTOR.md, ...
+└── thirdparty/                Vendored: SQLite, secp256k1, uSockets, BearSSL
+                               (patches listed in thirdparty/VENDOR.md)
 ```
 
-## Quick Build & Run (Windows PowerShell)
+## Quick Build & Run (Linux)
 
-```powershell
-# Build the nob driver
-gcc -std=c99 -Wall -Wextra -Wpedantic nob.c -o nob.exe
-
-# Run the nob builder
-.\nob.exe
-
-# Run the relay with default settings
-.\build\main.exe
-
-# Or with custom service URL
-.\build\main.exe -service-url wss://relay.example.com
+```sh
+cc -o nob nob.c && ./nob            # build/main (+ ngload, ngws_bench_server)
+./build/main --port 7447 --db ./nostrogotho.sqlite --config ./nostrogotho.conf
 ```
 
-**Default listener:** `0.0.0.0:7447`
+**Default listener:** `0.0.0.0:7447` (`--port 0` binds any free port and logs it).
 **Default database:** `./nostrogotho.sqlite`
 
-Put public relays behind a TLS-terminating reverse proxy and configure the external
-`wss://` address with `-service-url`.
-
-See [QUICKSTART.md](QUICKSTART.md) for detailed local setup and deployment guidance.
+The relay speaks plain `ws://`; put nginx (or another TLS proxy) in front and
+set `relay_url` to the public `wss://` address. A native Windows build of the
+relay is not supported (use WSL2); see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+for systemd, nginx, backup, reload and upgrades.
 
 ## Configuration
 
@@ -80,102 +55,65 @@ See [QUICKSTART.md](QUICKSTART.md) for detailed local setup and deployment guida
 | `-created-at-lower-limit SECONDS` | `CREATED_AT_LOWER_LIMIT` | `0` | Maximum accepted event age; `0` disables it. |
 | `-created-at-upper-limit SECONDS` | `CREATED_AT_UPPER_LIMIT` | `900` | Maximum allowed future timestamp; `0` disables it. |
 
-Run `.\build\main.exe --help` for the built executable's options.
+Run `./build/main --help` for every option. Everything else (limits, threads,
+NIP switches, tag index, search, sync) is a key in `nostrogotho.conf`, read at
+start and hot-reloaded when `config_reload = 1`; unknown keys fail at startup.
 
 ## NIP Support Status
 
-The relay implements 13 NIPs. Status as of the 2026-09-03 audit:
-
-| NIP | Title | Status | Wired into server |
-|-----|-------|--------|-------------------|
-| 01 | Basic Protocol Flow | ✅ Complete | Yes |
-| 09 | Event Deletion Request | ✅ Complete | Yes |
-| 11 | Relay Information Document | ✅ Complete | Yes (HTTP) |
-| 13 | Proof of Work | ✅ Complete | Yes |
-| 16 | Event Treatment | ✅ Complete (→ NIP-01) | Yes |
-| 17 | Private Direct Messages | ✅ Complete | Yes |
-| 26 | Delegated Event Signing | ❌ Removed (deprecated) | — |
-| 33 | Parameterized Replaceable Events | ✅ Complete (→ NIP-01) | Yes |
-| 40 | Expiration Timestamp | ✅ Complete | Yes |
-| 42 | Client Authentication | ✅ Complete | Yes |
-| 45 | Event Counts | ✅ Complete | Yes |
-| 62 | Request to Vanish | ✅ Complete | Yes |
-| 77 | Negentropy Syncing | ✅ Complete (opt-in, `sync_enabled = 1`) | Yes |
-
-**Target `supported_nips`:** `[1, 9, 11, 13, 16, 17, 26, 33, 40, 42, 45, 62]`
+NIP-11 advertises `supported_nips` from the plugins actually built in
+(`src/nips/nip11.c`): 1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 59,
+62, 67, 70, 77. NIP-29 is listed only with a relay key, NIP-50 only with
+search on, and NIP-77 only with `sync_enabled = 1` (off by default). NIP-26
+delegation is not supported (deprecated). Per-NIP status, wiring and tests are
+in [NOSTR_COMPATABILITY.md](NOSTR_COMPATABILITY.md).
 
 ## Limits And Operations
 
-- WebSocket frames: 5 MiB maximum.
-- Events: 100 tags and 16 KiB content maximum.
-- Client subscriptions: 20 maximum, with 10 filters per subscription.
-- Query limit: 500 events per filter by default.
-- Storage: one process and one SQLite connection. Back up the database and test
-  retention, reverse-proxy, rate-limit, and monitoring policies before a public
-  deployment.
+Defaults (all configurable in `nostrogotho.conf`): 5 MiB WebSocket message,
+512 KiB event, 256 KiB content, 5000 tags, 100 subscriptions per connection,
+20 filters per REQ, 500 events per filter (`max_limit` / `default_limit`).
+Storage is one SQLite database in WAL mode with one writer thread
+(`synchronous=FULL` by default; OK is sent only after the commit) and one
+read connection per worker thread.
+
+The relay supports the client messages `EVENT`, `REQ`, `COUNT`, `CLOSE`, and
+`AUTH` (NIP-42 on by default, challenge sent when needed; `nip42 = 2` also sends it on connect, `nip42 = 0` turns it off). Filters support ids, authors, kinds, tags, since/until, limit and NIP-50
+search (SQLite FTS5); stored events are delivered newest first before EOSE.
+
+## Protocol Modules
+
+Protocol policy is isolated under [src/nips](src/nips): each NIP registers
+hooks (`nip_plugin.h`: event admission, delivery checks, REQ/COUNT handling,
+HTTP, timers) from its own file; `relay_core.c` owns dispatch and
+subscriptions, `src/net/ngws` the event loops and framing, `backend_ngws.c`
+the threads. Shared tag inspection is `src/util/event_tags.c`. To add a NIP,
+start from [docs/creating_nip_plugin.md](docs/creating_nip_plugin.md).
+Architecture, threads and the shortcuts with their tests:
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+
+## Roadmap
+
+Done since the first roadmap: NIP-50 full-text search (FTS5), rate limits and
+connection/backpressure quotas, metrics, backups, migrations, NIP-29, NIP-43,
+NIP-70, NIP-77 (opt-in). Open: NIP-86 management API (out of scope for now),
+and the Chord/DSHT federation phase (Phase E). See docs/ARCHITECTURE.md and
+docs/QUERY-RESEARCH.md for the measured design and future work.
 
 ## Development
 
 | Guide | Use it for |
 | --- | --- |
-| [QUICKSTART.md](QUICKSTART.md) | Building and operating a local relay. |
-| [IMPLEMENTATION.md](IMPLEMENTATION.md) | Architecture, behavior boundaries, and contribution workflow. |
-| [API_REFERENCE.md](API_REFERENCE.md) | Public C data structures and interfaces. |
-| [NOSTR.md](NOSTR.md) | Nostr message types and supported-NIP reference. |
+| [QUICKSTART.md](QUICKSTART.md) | Build, run and test in five minutes. |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
+| [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
+| [PLATFORM.md](PLATFORM.md) | The C / OS contract the code is written against. |
+| [BENCHMARKS.md](BENCHMARKS.md), [SCALING.md](SCALING.md) | Measured performance. |
 
-The build definition uses [nob](nob.c). Before submitting a change, run the
-validation command in [IMPLEMENTATION.md](IMPLEMENTATION.md).
-
-## Capabilities
-
-The relay supports the client messages `EVENT`, `REQ`, `COUNT`, `CLOSE`, and
-`AUTH` (NIP-42 on by default, challenge sent when needed; `nip42 = 2` also sends it on connect, `nip42 = 0` turns it off). It uses SQLite persistence with indexes for event IDs, authors, kinds,
-and creation timestamps. Filters support ID and author prefixes, kinds, tags,
-time ranges, and content search; stored events are delivered before EOSE.
-
-| NIP | Status | Relay support |
-|-----|--------|---------------|
-| 01 | Supported | Validates event IDs and Schnorr signatures; accepts publishes, queries, subscriptions, closes, notices, `OK`, and EOSE responses. |
-| 09 | Supported | Processes deletion requests for event IDs and addressable-event coordinates, including recipient-authorized gift-wrap deletion. |
-| 11 | Supported | Returns a relay information document when clients request `application/nostr+json`. |
-| 13 | Supported | Enforces an optional, configurable minimum proof-of-work difficulty. |
-| 16 | Supported | Replaces older events for replaceable event kinds. |
-| 17 | Supported | Restricts gift-wrap delivery, including stored query replay, to authenticated `p`-tag recipients. |
-| 26 | Not supported | Deprecated ("unrecommended") NIP; delegation tags are stored as ordinary tags and never honored. |
-| 33 | Supported | Replaces parameterized replaceable events using their `d` tag. |
-| 40 | Supported | Omits expired events from stored event queries. |
-| 42 | Supported | Issues cryptographically random challenges and verifies signed client authentication events. |
-| 45 | Supported | Handles `COUNT` queries. |
-| 62 | Supported | Processes Request to Vanish events targeting this relay or `ALL_RELAYS`. |
-| 77 | Supported (opt-in) | Negentropy set reconciliation (C99 port of hoytech/negentropy, protocol 0x61) over a bounded, policy-visible snapshot of one filter; `sync_*` limits in nostrogotho.conf. |
-| AC | Supported | Handled WebRTC signaling for peer-to-peer communication. |
-
-## Protocol Modules
-
-Protocol policy is isolated under [src/nips](src/nips). `src/ngws` owns the
-event loops and WebSocket framing, `backend_ngws.c` the threading model, and
-`relay_core.c` the subscription index, lifecycle and dispatch;
-NIP modules own protocol-specific decisions. Every supported server-side NIP has
-its own implementation and header: `nip09`, `nip11`, `nip13`, `nip17`, `nip33`,
-`nip62`, and `nip40`/`nip45`. Shared event-tag inspection lives in
-`nip_event`. Add new NIP behavior in this directory and expose a small,
-documented interface rather than growing the transport loop.
-
-## Social Network Roadmap
-
-The following items would make the relay a stronger foundation for a
-large-scale social network. They are future work, not current support claims.
-
-| Priority | NIPs and capability | TODO |
-| --- | --- | --- |
-| High | NIP-02, NIP-10, NIP-25, NIP-51, NIP-65 | Add social graph, thread, reaction, list, and relay-list indexing for feed construction and profile features. |
-| High | NIP-50 | Replace the SQLite `LIKE` search with a bounded full-text index, ranking, query limits, and abuse controls. |
-| High | Relay operations | Add per-IP and per-pubkey rate limits, connection quotas, backpressure limits, event retention policies, metrics, structured logs, backups, and database migrations. |
-| Medium | NIP-29, NIP-72, NIP-86 | Add group/community events plus a relay-management API with authenticated administration and audit logging. |
-| Medium | NIP-05, NIP-19, NIP-21, NIP-27 | Add identifier, entity, URI, and reference-aware indexing to improve discovery and link resolution. |
-| Medium | NIP-44, NIP-46, NIP-47, NIP-98 | Support modern encrypted payload, remote signer, wallet-connect, and HTTP authentication workflows where relay-side handling is appropriate. |
-| Medium | NIP-66, NIP-70 | Publish liveness/discovery metadata and enforce protected-event access rules. |
-| Later | Scale and federation | Read replicas, durable job queues, sharding/partitioning, multi-relay replication, and a documented operational deployment model. |
+Before a change: `tools/test_fast.sh`; before a push: `tools/test_full.sh`
+(adds clang strict, cppcheck, ASan/UBSan and TSan tiers). `tools/loop.sh`
+builds, runs the tests mapped to the changed files and an interleaved
+realistic benchmark against a baseline.
 
 ## Build
 
@@ -187,7 +125,7 @@ NG_SAN=address ./nob                # build/main_address (ASan), or NG_SAN=threa
 ./build/main --port 7447            # env: NG_IO_THREADS, NG_WORKERS, NG_IDLE_TIMEOUT
 ```
 
-All dependencies (SQLite 3.54.1 amalgamation, secp256k1, uSockets) are compiled
+All dependencies (SQLite 3.54.1 amalgamation, secp256k1, uSockets, BearSSL) are compiled
 from `thirdparty/`; nothing is linked from the system besides libc/pthread.
 
 ### Database durability
