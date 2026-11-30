@@ -34,7 +34,7 @@ Rules:
   `thirdparty/VENDOR.md`.
 - Performance is not traded for purity. If the contract ever blocks a
   measured optimization, the contract is extended here first (one new
-  adapter in `src/platform/`), not bypassed in place.
+  adapter in `src/util/platform/`), not bypassed in place.
 
 ## TLS
 

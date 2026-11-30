@@ -210,7 +210,7 @@ fsync (~100-250 ms on this disk), once per ~1 GiB of WAL (~120k events).
 Pure-PASSIVE (`NG_WAL_RESTART_FRAMES` huge) has max ≈ 16 ms but lets the WAL
 grow without bound under non-stop writes.
 
-Duplicate guards: `tools/run_dedupe_tests.sh` (23 checks, with and without
+Duplicate guards: suite tests `dedupe` and `dedupe_norecent` in `tools/run_all_tests.sh` (23 checks, with and without
 the in-flight/recent set), clean under TSan and ASan.
 
 
@@ -234,6 +234,6 @@ runs, not production capacity claims.
 | NORMAL (opt-in) | 66,599 | 66,282 | 66,441 |
 
 All four runs had zero rejections. Build, `test_core.py`, `test_ws.py`,
-`test_ws2.py`, `test_nip13.py`, and `tools/run_dedupe_tests.sh` (both dedupe
+`test_ws2.py`, `test_nip13.py`, and the `dedupe` / `dedupe_norecent` suite tests (both dedupe
 modes) passed with the FULL default. `tests/test_config.py` passed all 11 startup
 cases (defaults, both valid settings, comments/whitespace, invalid/missing files).
