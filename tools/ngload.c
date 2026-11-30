@@ -113,7 +113,7 @@ typedef struct {
     bool want_out;
     uint64_t next_send_ns;
     size_t ev_pos, ev_step, ev_hi;  /* nostr-pub: events pos, pos+step, ... < hi */
-    uint64_t sent[64]; unsigned sh, st;   /* nostr-pub: send times, OKs arrive in order */
+    uint64_t sent[256]; unsigned sh, st;  /* nostr-pub / nostr-real publishers: send times, OKs arrive in order */
     int gi; uint64_t conn_start_ns;      /* churn */
     int line, pend_eose; uint64_t bundle_ns, browse_ns; bool in_storm;   /* nostr-real */
 } conn_t;
@@ -126,7 +126,7 @@ typedef struct {
     int next_to_connect;
     uint64_t msgs, bytes, oks, fails;
     uint64_t backfill, bfbytes, eoses, browses, closed, notices;
-    hist_t hist, ehist, bhist;           /* nostr-real: REQ->EOSE, browse */
+    hist_t hist, ehist, bhist, ohist;    /* nostr-real: REQ->EOSE, browse, EVENT->OK */
     bool measuring;
     pthread_mutex_t hmu;
 } thr_t;
@@ -219,8 +219,8 @@ static void send_bcast(conn_t *c) {
 
 static bool send_next_event(conn_t *c, bool fanout) {
     size_t i;
-    if (fanout) { i = ng_atomic_fetch_add(&ev_next, 1); if (i >= nevents) return false; ev_sent_ns[i] = now_ns(); }
-    else { if (c->ev_pos >= c->ev_hi) return false; i = c->ev_pos; c->ev_pos += c->ev_step; c->sent[c->st++ & 63] = now_ns(); }
+    if (fanout) { i = ng_atomic_fetch_add(&ev_next, 1); if (i >= nevents) return false; ev_sent_ns[i] = now_ns(); c->sent[c->st++ & 255] = ev_sent_ns[i]; }
+    else { if (c->ev_pos >= c->ev_hi) return false; i = c->ev_pos; c->ev_pos += c->ev_step; c->sent[c->st++ & 255] = now_ns(); }
     send_frame(c, 1, (const uint8_t *) events[i], strlen(events[i]));
     c->inflight++;
     return true;
@@ -321,7 +321,7 @@ static void on_message(thr_t *t, conn_t *c, int op, uint8_t *p, size_t n) {
         if (n > 5 && memcmp(p, "[\"OK\"", 5) == 0) {
             c->inflight--;
             bool ok = memmem(p, n, "\",true,", 7) != NULL;
-            uint64_t sent_at = c->sh != c->st ? c->sent[c->sh++ & 63] : 0;
+            uint64_t sent_at = c->sh != c->st ? c->sent[c->sh++ & 255] : 0;
             if (m) { if (ok) t->oks++; else t->fails++; t->msgs++; if (sent_at) hadd(&t->hist, now_ns() - sent_at); }
             ng_atomic_fetch_add_explicit(&npub_acked, 1, NG_MO_RELAXED);
             if (ng_atomic_load(&phase) == 1) send_next_event(c, false);
@@ -355,7 +355,8 @@ static void on_message(thr_t *t, conn_t *c, int op, uint8_t *p, size_t n) {
             closed_reason(p, n);
         } else if (n > 5 && memcmp(p, "[\"OK\"", 5) == 0) {
             c->inflight--;
-            if (m) { if (memmem(p, n, "\",true,", 7)) t->oks++; else t->fails++; }
+            uint64_t sent_at = c->sh != c->st ? c->sent[c->sh++ & 255] : 0;
+            if (m) { if (memmem(p, n, "\",true,", 7)) t->oks++; else t->fails++; if (sent_at) hadd(&t->ohist, now_ns() - sent_at); }
         } else if (n > 10 && memcmp(p, "[\"NOTICE\"", 10) == 0) { if (m) t->notices++; }
         break;
     }
@@ -727,12 +728,12 @@ int main(int argc, char **argv) {
     for (int k = 0; k < nthreads; k++) pthread_join(T[k].th, NULL);
 
     uint64_t msgs = 0, bytes = 0, oks = 0, fails = 0, bf = 0, bfb = 0, eo = 0, br = 0, cl = 0, no = 0;
-    hist_t *h = need(calloc(3, sizeof(hist_t))), *he = h + 1, *hb = h + 2;
+    hist_t *h = need(calloc(4, sizeof(hist_t))), *he = h + 1, *hb = h + 2, *ho = h + 3;
     for (int k = 0; k < nthreads; k++) {
         msgs += T[k].msgs; bytes += T[k].bytes; oks += T[k].oks; fails += T[k].fails;
         bf += T[k].backfill; bfb += T[k].bfbytes; eo += T[k].eoses; br += T[k].browses; cl += T[k].closed; no += T[k].notices;
-        const hist_t *src[3] = { &T[k].hist, &T[k].ehist, &T[k].bhist };
-        for (int j = 0; j < 3; j++) {
+        const hist_t *src[4] = { &T[k].hist, &T[k].ehist, &T[k].bhist, &T[k].ohist };
+        for (int j = 0; j < 4; j++) {
             for (int i = 0; i < HB; i++) h[j].b[i] += src[j]->b[i];
             h[j].n += src[j]->n; h[j].sum += src[j]->sum; if (src[j]->max > h[j].max) h[j].max = src[j]->max;
         }
@@ -754,6 +755,7 @@ int main(int argc, char **argv) {
         printf(" backfill_ev=%llu backfill_MB=%.1f eose=%llu eose_ms_p50=%.1f p99=%.1f browse=%llu browse_s=%.1f browse_ms_p50=%.2f p99=%.2f closed=%llu notices=%llu",
                (unsigned long long) bf, (double) bfb / 1e6, (unsigned long long) eo, hq(he, .5) / 1e6, hq(he, .99) / 1e6,
                (unsigned long long) br, (double) br / secs, hq(hb, .5) / 1e6, hq(hb, .99) / 1e6, (unsigned long long) cl, (unsigned long long) no);
+        printf(" ack_ms_p50=%.2f p99=%.2f", hq(ho, .5) / 1e6, hq(ho, .99) / 1e6);
         if (stormspec) {
             uint64_t d = ng_atomic_load(&storm_done_ns), s0 = ng_atomic_load(&storm_t0);
             printf(" storm_left=%d storm_recover_s=%.2f", ng_atomic_load(&storm_left), d > s0 ? (double) (d - s0) / 1e9 : -1.0);
