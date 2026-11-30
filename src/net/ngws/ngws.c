@@ -362,6 +362,41 @@ static bool port_free(const char *host, int port) {
     return ok;
 }
 
+/* A socket bound to a kernel-chosen port, SO_REUSEPORT so the loops can
+ * listen on the same port, same address family as port_free / uSockets
+ * (IPv6 any, dual stack, unless host is given). fd, or -1. */
+static int reserve_port(const char *host, int *port) {
+    int one = 1, zero = 0;
+    int fd = host ? -1 : socket(AF_INET6, SOCK_STREAM, 0);
+    if (fd >= 0) {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof(zero));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        struct sockaddr_in6 a; memset(&a, 0, sizeof(a));
+        a.sin6_family = AF_INET6; a.sin6_addr = in6addr_any;
+        socklen_t al = sizeof(a);
+        if (bind(fd, (struct sockaddr *) &a, sizeof(a)) == 0 && getsockname(fd, (struct sockaddr *) &a, &al) == 0) {
+            *port = ntohs(a.sin6_port);
+            return fd;
+        }
+        close(fd);
+    }
+    fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in a; memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (host && inet_pton(AF_INET, host, &a.sin_addr) != 1) { close(fd); return -1; }
+    socklen_t al = sizeof(a);
+    if (bind(fd, (struct sockaddr *) &a, sizeof(a)) == 0 && getsockname(fd, (struct sockaddr *) &a, &al) == 0) {
+        *port = ntohs(a.sin_port);
+        return fd;
+    }
+    close(fd);
+    return -1;
+}
+
 /* Effective listen backlog: configured, else the kernel maximum
  * (net.core.somaxconn), else 4096. Values above somaxconn are capped by the
  * kernel, so the result is also capped here to report the real value. */
@@ -376,7 +411,15 @@ int ngws_listen_backlog(const ngws_config_t *cfg) {
 
 bool ngws_server_run(ngws_server_t *srv) {
     signal(SIGPIPE, SIG_IGN);
-    if (!port_free(srv->cfg.host, srv->cfg.port)) {
+    int hold = -1;
+    if (srv->cfg.port == 0) {
+        /* any free port: the kernel picks one for a SO_REUSEPORT socket kept
+         * bound until every loop listens on it (uSockets sets SO_REUSEPORT
+         * only for a nonzero port), so no other process can take it between
+         * the pick and the listen */
+        hold = reserve_port(srv->cfg.host, &srv->cfg.port);
+        if (hold < 0) { fprintf(stderr, "ngws: no free port\n"); return false; }
+    } else if (!port_free(srv->cfg.host, srv->cfg.port)) {
         fprintf(stderr, "ngws: port %d is already in use\n", srv->cfg.port);
         return false;
     }
@@ -401,6 +444,8 @@ bool ngws_server_run(ngws_server_t *srv) {
                                          (int) (USER_OFF + srv->cfg.user_size));
         if (!l->ls) { fprintf(stderr, "ngws: listen on :%d failed\n", srv->cfg.port); return false; }
     }
+    if (hold >= 0) close(hold);                      /* the loops hold the port now */
+    if (srv->cfg.on_listen) srv->cfg.on_listen(srv->cfg.port);
     for (int i = 0; i < srv->n_loops; i++) pthread_create(&srv->loops[i].th, NULL, loop_thread, &srv->loops[i]);
     /* Loop threads were created with the caller's mask; from now on the
      * calling thread (idle in join) is the one that takes SIGINT/SIGTERM. */

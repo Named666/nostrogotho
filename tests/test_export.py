@@ -44,19 +44,6 @@ w.close(); r.stop()
 class ArgRelay(Relay):
     def __init__(self, args, **kw):
         self.args = args; super().__init__(**kw)
-    def start(self):
-        self.log = open(os.path.join(self.dir, "relay.log"), "ab")
-        self.p = subprocess.Popen([BIN, "--port", str(self.port), "--db", self.db, "--config", self.conf] + self.args,
-                                  cwd=self.dir, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
-        import socket
-        deadline = time.monotonic() + 60
-        while True:
-            if self.p.poll() is not None: raise RuntimeError("relay exited: " + self.logtext())
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=.1): break
-            except OSError:
-                if time.monotonic() > deadline: raise RuntimeError("relay did not listen")
-                time.sleep(.02)
     def wait_import(self):
         t0 = time.monotonic()
         while time.monotonic() - t0 < 30:

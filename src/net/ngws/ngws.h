@@ -60,7 +60,11 @@ typedef struct {
     void (*on_loop_start)(ngws_loop_t *loop);
     void (*on_loop_stop)(ngws_loop_t *loop);
 
-    int port;
+    /* Called once on the calling thread when every loop listens, with the
+     * bound port (the kernel's pick when port is 0), before serving (optional). */
+    void (*on_listen)(int port);
+
+    int port;                    /* 0 = any free port (reported to on_listen) */
     const char *host;            /* NULL = any */
     int loops;                   /* event-loop threads (default 1) */
     size_t max_payload;          /* max message size, close 1009 (default 16 MiB) */

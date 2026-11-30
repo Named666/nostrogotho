@@ -7,7 +7,7 @@ each, reconnects after the oversized frame, and the valid events before and
 after are stored exactly once."""
 import base64, hashlib, json, os, socket, struct, sys, threading, time, sqlite3
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary, free_port
+from ngtest import Key, WS, Relay, check, summary
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 

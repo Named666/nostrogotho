@@ -264,8 +264,8 @@ int main(int argc, const char **argv) {
             db_path = argv[++i];
         } else if ((strcmp(argv[i], "--port") == 0 || strcmp(argv[i], "-port") == 0) && i + 1 < argc) {
             if (!parse_int(argv[++i], &port)) return 1;
-            if (port < 1 || port > 65535) {
-                fprintf(stderr, "Invalid port number: %d (must be 1-65535)\n", port);
+            if (port < 0 || port > 65535) {
+                fprintf(stderr, "Invalid port number: %d (must be 0-65535; 0 = any free port)\n", port);
                 return 1;
             }
         } else if (strcmp(argv[i], "-service-url") == 0 && i + 1 < argc) {
@@ -302,7 +302,7 @@ int main(int argc, const char **argv) {
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [-database path] [-port num] [-service-url url] [--debug] [--help]\n", argv[0]);
             printf("  -database path                 SQLite database (default: ./nostrogotho.sqlite)\n");
-            printf("  -port num                      WebSocket port (default: 7447)\n");
+            printf("  -port num                      WebSocket port (default: 7447; 0 = any free port, logged)\n");
             printf("  -service-url url               Public relay URL for NIP-42/NIP-62\n");
             printf("  --config path                  Runtime config (default: ./nostrogotho.conf, optional)\n");
             printf("  --debug                        Print connects, disconnects and events to console\n");

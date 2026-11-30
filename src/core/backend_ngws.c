@@ -336,6 +336,14 @@ static void stats_log(void) {
             (unsigned long long) ng_atomic_load(&stat_shed_core), ngb_writer_shed(), q, f);
 }
 
+/* The startup line; tools read the port from it ("listening on :N"),
+ * which is the kernel's pick for --port 0. */
+static struct { int loops, backlog; } listen_info;
+static void on_listen(int port) {
+    fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d writer=1 backlog=%d\n",
+            port, listen_info.loops, n_shards, listen_info.backlog);
+}
+
 static long usable_cpus(void) {
     /* CPUs this process may run on (taskset/cgroup cpusets), not all online. */
     long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -346,7 +354,7 @@ static long usable_cpus(void) {
 }
 
 bool server_run(int port) {
-    if (!relay_core_storage() || port < 1 || port > 65535) return false;
+    if (!relay_core_storage() || port < 0 || port > 65535) return false;
     opt = *ng_cfg();
     long ncpu = usable_cpus();
     int n_loops = env_int("NG_IO_THREADS", opt.io_threads ? opt.io_threads : IO_THREADS_AUTO(ncpu));
@@ -381,14 +389,14 @@ bool server_run(int port) {
         cfg.user_size = sizeof(ng_conn_t *);
         cfg.on_open = on_open; cfg.on_message = on_message; cfg.on_close = on_close; cfg.on_drain = on_drain;
         cfg.on_http = on_http;
+        cfg.on_listen = on_listen;
         srv = ngws_server_create(&cfg);
         if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
         if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
         if (srv && ok && segment_import_requested() && !segment_import_begin()) ok = false;   /* --segment-import */
-        fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d writer=1 backlog=%d\n",
-                port, n_loops, n_shards, ngws_listen_backlog(&cfg));
+        listen_info.loops = n_loops; listen_info.backlog = ngws_listen_backlog(&cfg);
         ok = ok && srv && ngws_server_run(srv);
     }
 

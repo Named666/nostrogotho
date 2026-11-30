@@ -7,6 +7,9 @@ import socket
 import subprocess
 import tempfile
 import time
+import sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ngtest import wait_listen
 
 BINARY = os.environ.get("RELAY_BIN") or str(Path(__file__).resolve().parents[1] / "build/main")
 
@@ -16,36 +19,29 @@ def check(text, valid, explicit=True):
         config = Path(root) / "nostrogotho.conf"
         if text is not None:
             config.write_text(text)
-        with socket.socket() as sock:
-            sock.bind(("127.0.0.1", 0))
-            port = sock.getsockname()[1]
-        args = [BINARY, "--port", str(port), "--db", str(Path(root) / "test.sqlite")]
+        args = [BINARY, "--port", "0", "--db", str(Path(root) / "test.sqlite")]
         if explicit:
             args += ["--config", str(config)]
         env = dict(os.environ, NG_SYNC="NORMAL")  # obsolete override must not matter
-        proc = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE)
+        errp = Path(root) / "err.log"
+        errf = open(errp, "wb")
+        proc = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.DEVNULL, stderr=errf)
         try:
             if valid:
-                deadline = time.monotonic() + 10
-                while True:
-                    assert proc.poll() is None, proc.communicate()[1].decode()
-                    try:
-                        with socket.create_connection(("127.0.0.1", port), timeout=.1):
-                            break
-                    except OSError:
-                        assert time.monotonic() < deadline, "relay failed to listen"
-                        time.sleep(.02)
+                port = wait_listen(proc, errp, timeout=10)
+                with socket.create_connection(("127.0.0.1", port), timeout=2):
+                    pass
                 proc.send_signal(signal.SIGINT)
-                _, err = proc.communicate(timeout=10)
-                assert proc.returncode == 0, err.decode()
+                proc.wait(timeout=10)
+                assert proc.returncode == 0, errp.read_text(errors="replace")
             else:
-                _, err = proc.communicate(timeout=10)
+                proc.wait(timeout=10)
                 assert proc.returncode != 0, "invalid config was accepted"
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
+            errf.close()
 
 
 for text, valid, explicit in [

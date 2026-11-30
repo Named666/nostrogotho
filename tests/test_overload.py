@@ -22,6 +22,8 @@ G outbox allocation failure (NG_FAULT_OUTBOX_OOM fault hook): the connection
 """
 import hashlib, json, os, pathlib, signal, socket, struct, subprocess, sys, tempfile, threading, time
 from coincurve import PrivateKey
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ngtest import wait_listen
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = os.environ.get("RELAY_BIN", str(ROOT / "build/main"))
@@ -95,16 +97,12 @@ class WS:
 class Relay:
     def __init__(self, conf, extra_env=None):
         self.td = tempfile.TemporaryDirectory(prefix="ng-overload-")
-        with socket.socket() as s: s.bind(("127.0.0.1", 0)); self.port = s.getsockname()[1]
         pathlib.Path(self.td.name, "r.conf").write_text(conf)
         self.err = open(pathlib.Path(self.td.name, "err.log"), "w+")
         env = dict(os.environ, NG_IO_THREADS="2", NG_WORKERS="2", **(extra_env or {}))
-        self.p = subprocess.Popen([BIN, "--port", str(self.port), "--db", self.td.name + "/t.sqlite",
+        self.p = subprocess.Popen([BIN, "--port", "0", "--db", self.td.name + "/t.sqlite",
                                    "--config", self.td.name + "/r.conf"], stdout=subprocess.DEVNULL, stderr=self.err, env=env)
-        for _ in range(200):
-            try: socket.create_connection(("127.0.0.1", self.port), timeout=.1).close(); return
-            except OSError: time.sleep(.02)
-        raise RuntimeError("relay did not start")
+        self.port = wait_listen(self.p, self.err.name)
     def stop(self):
         alive = self.p.poll() is None
         if alive: self.p.send_signal(signal.SIGINT)

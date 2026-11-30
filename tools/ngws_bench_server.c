@@ -51,6 +51,12 @@ static void on_message(ngws_socket_t *ws, char *d, size_t n, int op) {
     for (size_t i = nsocks; i-- > 0;) if (i < nsocks) ngws_send_shared(socks[i], b.f, b.n);
 }
 
+static const char *mode_name = "echo";
+static int n_loops;
+static void on_listen(int port) {    /* port 0 = the kernel's pick, read by run_all_tests.sh */
+    fprintf(stderr, "ngws bench server :%d loops=%d mode=%s\n", port, n_loops, mode_name);
+}
+
 int main(int argc, char **argv) {
     ngws_config_t c = {0};
     c.port = argc > 1 ? atoi(argv[1]) : 9001;
@@ -62,7 +68,8 @@ int main(int argc, char **argv) {
     c.max_backpressure = 64u << 20;
     c.idle_timeout = 120;
     if (__gcov_dump) { signal(SIGTERM, on_term); signal(SIGINT, on_term); }
+    c.on_listen = on_listen;
+    n_loops = c.loops; mode_name = mode_bcast ? "broadcast" : "echo";
     ngws_server_t *s = ngws_server_create(&c);
-    fprintf(stderr, "ngws bench server :%d loops=%d mode=%s\n", c.port, c.loops, mode_bcast ? "broadcast" : "echo");
     return ngws_server_run(s) ? 0 : 1;
 }

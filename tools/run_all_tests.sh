@@ -1,7 +1,8 @@
 #!/bin/bash
 # Functional suite against build/${1:-main} (a sanitizer build: main_<san>,
-# with $2 the tool suffix, e.g. _thread). Every test starts its own relay on
-# a free port with its own temp dir, so tests run in parallel: J jobs
+# with $2 the tool suffix, e.g. _thread). Every test starts its own relay
+# with --port 0 (the relay binds a port the kernel picks and logs it: no
+# free-port race) and its own temp dir, so tests run in parallel: J jobs
 # (default nproc; J=1 runs them one by one). ONLY="a b" runs a subset.
 # Logs: build/suite$2/<name>.log. Prints "== <name>" and the test's result
 # lines in list order; exit 1 if any test failed.
@@ -19,16 +20,19 @@ interest_share metrics export backup migration follow_list replaceable_compat
 replaceable_compat_sqlite reload config listen_backlog nip13 core dedupe dedupe_norecent
 strfry_interop ws_conformance"
 
-free_port() { $PY -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])'; }
-listening() { for _ in $(seq 400); do (exec 3<>/dev/tcp/127.0.0.1/$1) 2>/dev/null && return 0; sleep 0.05; done; return 1; }
+# listen_port LOG PID: the port a server started with port 0 bound, from its
+# startup line ("listening on :N" / "server :N"); no free-port race.
+listen_port() { local n p; for n in $(seq 1200); do
+    p=$(grep -oE '(listening on|server) :[0-9]+' "$1" 2>/dev/null | head -1 | grep -oE '[0-9]+$')
+    [ -n "$p" ] && { echo $p; return 0; }; kill -0 $2 2>/dev/null || return 1; sleep 0.05; done; return 1; }
 
 # with_relay <config text> <command...>: a relay for tests that expect one
 # running (RELAY_URL, RELAY_DB).
 with_relay() {
-  local d p rc; d=$(mktemp -d /tmp/ngsuite.XXXXXX); p=$(free_port)
+  local d p rc; d=$(mktemp -d /tmp/ngsuite.XXXXXX)
   printf '%s\n' "$1" > $d/r.conf; shift
-  $B --port $p --db $d/t.sqlite --config $d/r.conf > $d/relay.log 2>&1 & local pid=$!
-  listening $p || { echo "relay did not listen"; cat $d/relay.log; kill $pid; return 1; }
+  $B --port 0 --db $d/t.sqlite --config $d/r.conf > $d/relay.log 2>&1 & local pid=$!
+  p=$(listen_port $d/relay.log $pid) || { echo "relay did not listen"; cat $d/relay.log; kill $pid; return 1; }
   RELAY_URL=ws://127.0.0.1:$p RELAY_DB=$d/t.sqlite "$@"; rc=$?
   kill -INT $pid; wait $pid
   [ $rc = 0 ] && rm -rf $d || echo "kept: $d"
@@ -36,14 +40,14 @@ with_relay() {
 }
 # with_echo <command...>: the ngws echo server (RFC 6455 conformance, fuzz); ECHO_PORT.
 with_echo() {
-  local p rc; p=$(free_port)
-  $PWD/build/ngws_bench_server$S $p 2 echo > $L/echo.log 2>&1 & local pid=$!
-  listening $p || { echo "echo server did not listen"; kill $pid; return 1; }
+  local p rc
+  $PWD/build/ngws_bench_server$S 0 2 echo > $L/echo.log 2>&1 & local pid=$!
+  p=$(listen_port $L/echo.log $pid) || { echo "echo server did not listen"; kill $pid; return 1; }
   ECHO_PORT=$p "$@"; rc=$?
   kill $pid; wait $pid 2>/dev/null
   return $rc
 }
-export -f free_port listening with_relay with_echo
+export -f listen_port with_relay with_echo
 
 one() {
   case $1 in

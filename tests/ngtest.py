@@ -1,6 +1,6 @@
 """Shared helpers for the relay functional tests: a minimal WebSocket client,
 signed event construction (coincurve) and relay process management."""
-import atexit, hashlib, json, os, pathlib, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import atexit, hashlib, json, os, pathlib, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 from coincurve import PrivateKey
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -157,8 +157,29 @@ class WS:
 
 
 def free_port():
+    """A port free right now (for servers that cannot bind port 0 themselves,
+    e.g. strfry). Racy: another process may take it before it is bound."""
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
+
+
+LISTEN_RE = re.compile(rb"listening on :(\d+)")
+
+
+def wait_listen(proc, log_path, start=0, timeout=60):
+    """Port a relay started with --port 0 bound, from its startup line in
+    log_path after byte start (no free-port race: the relay picks the port
+    when it binds)."""
+    deadline = time.monotonic() + timeout          # box freezes of 30-40 s were observed
+    while True:
+        try:
+            with open(log_path, "rb") as f:
+                f.seek(start); m = LISTEN_RE.search(f.read())
+            if m: return int(m.group(1))
+        except OSError: pass
+        if proc.poll() is not None: raise RuntimeError("relay exited: " + open(log_path, errors="replace").read()[-2000:])
+        if time.monotonic() > deadline: raise RuntimeError("relay did not listen")
+        time.sleep(.02)
 
 
 class Relay:
@@ -166,7 +187,7 @@ class Relay:
     def __init__(self, conf="", env=None, db=None, port=None):
         self.dir = tempfile.mkdtemp(prefix="ngtest-")
         relays.append(self)
-        self.port = port or free_port()
+        self.port = port or 0                        # 0: the relay picks (start reads it back)
         self.db = db or os.path.join(self.dir, "t.sqlite")
         self.conf = os.path.join(self.dir, "nostrogotho.conf")
         # NG_TEST_CONF: extra config lines for every relay (e.g. "tag_index = sqlite"
@@ -177,17 +198,16 @@ class Relay:
         self.start()
 
     def start(self):
-        self.log = open(os.path.join(self.dir, "relay.log"), "ab")
-        self.p = subprocess.Popen([BIN, "--port", str(self.port), "--db", self.db, "--config", self.conf],
+        """Start (or restart on the same port). The first start binds port 0
+        and reads the port back from the log; a restart asks for that port."""
+        path = os.path.join(self.dir, "relay.log")
+        self.log = open(path, "ab")
+        start = self.log.tell()                      # the startup line of this run only
+        self.p = subprocess.Popen([BIN, "--port", str(self.port), "--db", self.db, "--config", self.conf]
+                                  + list(getattr(self, "args", [])),             # extra CLI args (subclasses)
                                   cwd=self.dir, env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
-        deadline = time.monotonic() + 60     # box freezes of 30-40 s were observed
-        while True:
-            if self.p.poll() is not None: raise RuntimeError("relay exited: " + self.logtext())
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=.1): break
-            except OSError:
-                if time.monotonic() > deadline: raise RuntimeError("relay did not listen")
-                time.sleep(.02)
+        self.port = wait_listen(self.p, path, start)
+        self.url = f"ws://127.0.0.1:{self.port}"
 
     def logtext(self):
         try: return open(os.path.join(self.dir, "relay.log"), errors="replace").read()
