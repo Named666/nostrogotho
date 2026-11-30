@@ -163,7 +163,7 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | Trick | Where | Could be wrong when | Covered by |
 |---|---|---|---|
 | **memidx**: lossy tag index, every candidate re-read with the full filter | memidx.c | key collision (same 8-byte hash); deleted or rolled-back postings; stale snapshot; event with more tags than the cap (false negative) | test_storage_tags (collision a/b, overflow ×11), test_memidx (tombstones, reclaim, overflow), test_memidx_crash |
-| **qcache**: per-kind change generation, max over 256 buckets | storage_sqlite.c, qcache.c | a delete that bypasses the writer connection's trigger; a filter without kinds (uses `gen_all`); a time-dependent reply (expiration) | test_qcache (insert, delete, replace, expiration, COUNT), test_qcache_churn; ✗ test_tricks: a filter without kinds sees a kind-7 write, a NIP-09 delete and a NIP-62 vanish, with no duplicate ids |
+| **qcache** (off by default since 219c064; `query_cache_mb` turns it on): per-kind change generation, max over 256 buckets | storage_sqlite.c, qcache.c | a delete that bypasses the writer connection's trigger; a filter without kinds (uses `gen_all`); a time-dependent reply (expiration) | test_qcache (insert, delete, replace, expiration, COUNT), test_qcache_churn; ✗ test_tricks: a filter without kinds sees a kind-7 write, a NIP-09 delete and a NIP-62 vanish, with no duplicate ids |
 | **qcache** anonymous-only | relay_core.c | a plugin whose `can_deliver` depends on the viewer even when anonymous (gift wraps, NIP-29 groups) | test_qcache (gift wrap), `cache_unsafe` / `personalized` hooks |
 | **Projection fast path** for follower COUNT | storage_read.c | projector lagging behind a kind-3 commit; list over the follow_edge cap; uppercase / short p value | test_followers_count, test_projections |
 | **Batch Schnorr pre-verify**: (id, pk, sig) peeked from raw bytes before the parse, triples cached | ngb_workers.c, relay_wire.c, crypto.c | duplicate `"sig"` / `"id"` keys (the peek takes the first, the parser may take another); uppercase hex in the peek; one bad signature in a batch | test_schnorr_batch (bad among good, different message, cache clear); ✗ test_tricks: six duplicate-key shapes pipelined, same OK verdicts with NG_BATCH_VERIFY=1 and 0 (the first key wins in both), every stored event verifies |
@@ -179,10 +179,11 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | **Two expiry parsers**: C on insert (`event_expiration`), SQL for the one-time backfill of an old database (`NGDB_EXPIRY_FILL_SQL`) | event_tags.c, storage_internal.h | the parsers disagree on a shape (escapes, 18/19 digits, non-string, several tags) | test_nip40: 17 shapes, C rows == SQL rows |
 | **NIP-50 index kinds**: allowlist `NG_SEARCH_KINDS`, one list for the C check, the SQL fragment and meta `search_kinds` | nostrogotho.h, storage_sqlite.c | the C and SQL checks disagree (the FTS5 delete trigger then touches rows the index never got); an index built with another list | test_storage_query: C == SQL on kinds -1..70000; test_nips: index with another list rebuilt at start, then FTS5 integrity-check and docs == searchable rows; test_consistency |
 | **FTS feed by rowid** (`+kind` in `NGDB_FTS_FEED_SQL`) | storage_internal.h | the planner takes `kindtimeidx` for `kind IN (...)` and walks every stored text event per commit | ✗ **bug** found by the loop bench (live p50 ×2), fixed; EXPLAIN test in test_storage_query |
+| **SQLite pcache1Rekey patch**: a rekey to the lock-page number does not raise `iMaxKey` | thirdparty/sqlite3.c (VENDOR.md) | a page left under that key at a truncate would stay cached past the end of the file | test_sqlite_pcache: ~32k such rekeys in balance-heavy commits and rollbacks on 2 KiB pages, row counts and integrity_check on two connections |
 | **Writer batch policy** (`NG_BATCH_MAX` 4096, one transaction per wakeup) | ngb_writer.c | OK before commit (must never happen); batch with a duplicate | test_durability, test_nips; bench WAL frames/event |
 | **Interned hex64 authors** | nostrogotho.c | release / intern race across threads | TSan tier |
 
 ## 6. Change log of this map
 
-The refactor commits that close the B- and ✗-items are listed in
-docs/PERF-REFACTOR.md §7.
+The refactor commits that close the B- and ✗-items, and the measurements
+behind each design change, are in docs/PERF-REFACTOR.md §7.

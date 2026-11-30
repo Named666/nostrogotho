@@ -336,3 +336,61 @@ are unchanged: no schema change was worth it.
   this change used the slices for every relay, so the strfry comparisons
   stay like for like.
 * REQ throughput was not worked on in this pass.
+
+## 7. Fourth pass (t55u): the realistic workload, and following it
+
+### Work loop
+
+`tools/loop.sh` = incremental build (no-op 0.15 s, one .c 6.7 s, clean 34 s),
+the tests mapped to the changed files (`tools/testmap.txt`, typically 60-70 s),
+and `tools/bench/realbench.sh` on the realistic workload, REF and this build
+interleaved (3 reps, order alternating), compared by `loopcmp.py` against the
+noise (regression = worse by more than max(spreads, 5 %)). `abenv.sh` runs
+one binary under several env/config variants the same way; `walattr.py`
+attributes WAL frames to b-trees; `bisect_run.sh` drives `git bisect run`.
+
+Workload (`realshape.py`): 46k real events (nos.lol, damus, primal samples)
+re-signed with derived keys, 3 copies: 96k preload, 41k live, 2000 startup
+REQ users, 20k browse REQs. Kind 1 49 %, 7 12 %, 1059 11.6 %, 7368 6.5 %;
+size p50 730 B, p99 22 KB, mean content 1.5 KB.
+
+### What the real workload contradicted
+
+Earlier passes reasoned from a synthetic schema simulation (rows 0.1 page per
+event, ~3 WAL pages per event). Real events are 7x larger and 20 % carry an
+expiration tag. Measured at a9d97c0: 5.3 WAL frames/event, 2485 B/event,
+publish 20k ev/s at p50 49 ms.
+
+**Where the bytes are** (96k-event database, dbstat): event rows 223 MB
+(78 %), FTS5 49 MB (17 %), pubkindtimeidx 5.5, ididx 4.5, kindtimeidx 1.6,
+timeidx 1.4, expiry 0.25 MB. Tag index: memidx, 8.2 MiB of RAM plus a 5 MB
+snapshot file, no table.
+
+**Where the WAL frames are** (walattr, first 30k events, never checkpointed):
+
+| b-tree | before (a87d8e2) f/ev | after (e7c6c1e) f/ev |
+|---|---|---|
+| event (rows + overflow) | 1.66 | 1.31 |
+| ididx | 0.555 | 0.554 |
+| pubkindtimeidx | 0.535 | 0.537 |
+| event_fts_* | 0.33 | 0.10 |
+| kindtimeidx + timeidx | 0.12 | 0.12 |
+| total | 3.25 | 2.64 |
+
+(A page is charged to its owner at the end, so pages FTS5 merges freed and
+the event table reused count as "event"; FTS's real share was larger.)
+
+### Decisions, each from an interleaved A/B (3 reps, medians)
+
+| part | measured | decision |
+|---|---|---|
+| **FTS5 over all non-encrypted kinds** | `search = 0` vs on (09c5eaf): pub 25.5k vs 16.9k ev/s, pub p50 33 vs 53 ms, live p50 1.4 vs 2.6 ms, WAL 3.7 vs 5.4 f/ev. Of the indexed bytes, 44 % were kind 4420 (base64 payloads), 5 % 31733 (base64), 5 % 30078 (app JSON), 3 % reposts, 3 % encrypted mute lists; notes, articles and profiles were ~33 % | **revised** (621a8fb): index an allowlist of text kinds. FTS 49 -> 10.5 MB; existing databases rebuild once at start (1.5 s for 96k events). |
+| FTS feed query | the loop flagged live p50 +120 % after the allowlist: `kind IN (...)` made the planner read the batch through kindtimeidx (every stored text event, per commit) | **bug, fixed** (e7c6c1e, `+kind`, EXPLAIN test). Live p50 back to 3.2 ms (= base), WAL 5.24 -> 4.57 f/ev, B/ev 2500 -> 2323 |
+| **memidx** (tag index in RAM) | `tag_index = sqlite` vs memidx: WAL 6.9 vs 4.6 f/ev, pub 13.9k vs 17.9k, EOSE p50 1258 vs 797 ms, p99 2584 vs 1627 ms | **kept** |
+| **projections** (opt-in) | `projections = 1`: pub 8.0k vs 17.9k, WAL 7.0 vs 4.6 f/ev, B/ev 3162 vs 2325 | **kept opt-in**; the cost is now documented; follower COUNT is 0.35 vs 2.7 ms when on (test_followers_count) |
+| **qcache** (default 16 MB) | 47 % hits on startup REQs, 12 % on browse at 2000 REQ/s; EOSE, browse and publish equal with `query_cache_mb = 0` within noise | **default off** (219c064); kept for operators with one hot anonymous feed |
+| page size 4 KiB | WAL 3.7 f/ev but 4 KiB frames (15 vs 11 KB/ev), pub equal, B/ev equal | kept 2 KiB |
+| **SQLite page-cache truncate** | perf on the bench: `pcache1TruncateUnsafe` = 46 % of the writer thread's CPU. `balance_nonroot` rekeys a page to the lock-page number while swapping; that raises the cache's iMaxKey, so every commit's truncate scans the whole cache (any DB < 1 GiB) | **vendored patch** (4c960ea, VENDOR.md, test_sqlite_pcache). Live p50 2.3 -> 1.0 ms, pub 19.4k -> 21.9k, pub p50 48.8 -> 42.5 ms, browse p50 0.82 -> 0.66 ms |
+| hot-path copies | perf: user-space memcpy/memmove 0.75 % of all samples (~1.3 % of busy CPU), kernel socket/WAL copies ~1 % | **no change**: nothing worth cutting |
+| writer batch policy | not re-measured in this pass (the writer takes all queued work, cap 4096; see 5c) | unchanged |
+
