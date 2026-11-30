@@ -19,7 +19,7 @@ src/*/negentropy.*        negentropy nip77
 src/*/dedupe.*            dedupe dedupe_norecent nips
 src/*/memidx.*            ctest:test_memidx ctest:test_storage_tags memidx_crash consistency
 src/*/storage_query.*     ctest:test_storage_query ctest:test_storage_tags nips_sqlite consistency
-src/*/storage_read.c      ctest:test_storage ctest:test_storage_topk followers_count nips
+src/*/storage_read.c      ctest:test_storage ctest:test_storage_topk followers_count nips query_merge
 src/*/storage_write.c     ctest:test_storage ctest:test_storage_tags durability nips replaceable_compat ctest:test_nip40
 src/*/storage_sqlite.c    ctest:test_storage durability wal_truncate migration backup
 src/*/storage_project.c   projections follow_list followers_count interest_share

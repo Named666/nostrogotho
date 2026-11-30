@@ -359,6 +359,42 @@ static void heap_push(int64_t *h, size_t *n, int64_t v) {
     while (i > 0 && h[(i - 1) / 2] > h[i]) { int64_t t = h[i]; h[i] = h[(i - 1) / 2]; h[(i - 1) / 2] = t; i = (i - 1) / 2; }
 }
 
+typedef struct { int64_t ca; int64_t seq; uint8_t id[32]; } mcand_t;
+typedef struct { uint8_t pk[32]; int kind; } mkey_t;
+
+static int mcand_cmp(const void *a, const void *b) {
+    const mcand_t *x = (const mcand_t *) a, *y = (const mcand_t *) b;
+    if (x->ca != y->ca) return x->ca > y->ca ? -1 : 1;     /* newest first */
+    return x->seq < y->seq ? -1 : x->seq > y->seq;
+}
+static int mcand_id_cmp(const void *a, const void *b) {
+    const mcand_t *x = (const mcand_t *) a, *y = (const mcand_t *) b;
+    int c = memcmp(x->id, y->id, 32);
+    return c ? c : (x->seq < y->seq ? -1 : x->seq > y->seq);
+}
+static int pk_cmp(const void *a, const void *b) { return memcmp(a, b, 32); }
+static int int_cmp(const void *a, const void *b) { int x = *(const int *) a, y = *(const int *) b; return (x > y) - (x < y); }
+
+/* Sorted unique 32-byte authors (malformed hex matches nothing: skipped). */
+static size_t unique_authors(const filter_t *f, uint8_t (*out)[32]) {
+    size_t n = 0;
+    for (size_t a = 0; a < f->authors_count; a++) {
+        size_t bl = 0, hl = f->authors[a] ? strlen(f->authors[a]) : 0;
+        if (hl == 64 && hex_to_bytes(f->authors[a], hl, out[n], 32, &bl) && bl == 32) n++;
+    }
+    if (n > 1) qsort(out, n, 32, pk_cmp);
+    size_t u = 0;
+    for (size_t i = 0; i < n; i++) if (!u || memcmp(out[u - 1], out[i], 32)) { if (u != i) memcpy(out[u], out[i], 32); u++; }
+    return u;
+}
+static size_t unique_kinds(const filter_t *f, int *out) {
+    for (size_t k = 0; k < f->kinds_count; k++) out[k] = f->kinds[k];
+    if (f->kinds_count > 1) qsort(out, f->kinds_count, sizeof(int), int_cmp);
+    size_t u = 0;
+    for (size_t i = 0; i < f->kinds_count; i++) if (!u || out[u - 1] != out[i]) out[u++] = out[i];
+    return u;
+}
+
 static bool topk_applies(const filter_t *f) {
     if (f->ids_count || f->tags_count || f->search || f->hide_gift_wraps || f->authors_count == 0) return false;
     size_t probes = f->authors_count * (f->kinds_count ? f->kinds_count : 1);
@@ -384,11 +420,16 @@ static ng_status_t topk_since(const filter_t *f, size_t need, time_t *since_out)
     ng_status_t rs = NG_OK;
     sqlite3_bind_int64(st, 4, f->until > 0 ? (sqlite3_int64) f->until : INT64_MAX);
     sqlite3_bind_int64(st, 5, (sqlite3_int64) need);
-    size_t nk = f->kinds_count ? f->kinds_count : 1;
-    for (size_t a = 0; a < f->authors_count && rs == NG_OK; a++) {
-        bind_hex(st, 1, f->authors[a]);
+    /* each (author, kind) once: a repeat would count its rows twice */
+    uint8_t (*pks)[32] = (uint8_t (*)[32]) ng_malloc_array(f->authors_count, 32);
+    int *kinds = (int *) ng_malloc_array(f->kinds_count ? f->kinds_count : 1, sizeof(int));
+    if (!pks || !kinds) { free(pks); free(kinds); free(h); sqlite3_finalize(st); return NG_E_NOMEM; }
+    size_t na = unique_authors(f, pks);
+    size_t nk = f->kinds_count ? unique_kinds(f, kinds) : 1;
+    for (size_t a = 0; a < na && rs == NG_OK; a++) {
+        sqlite3_bind_blob(st, 1, pks[a], 32, SQLITE_STATIC);
         for (size_t k = 0; k < nk && rs == NG_OK; k++) {
-            if (f->kinds_count) sqlite3_bind_int(st, 2, f->kinds[k]);
+            if (f->kinds_count) sqlite3_bind_int(st, 2, kinds[k]);
             sqlite3_bind_int64(st, 3, n == need ? h[0] : (f->since > 0 ? (sqlite3_int64) f->since : 0));
             int rc;
             while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
@@ -402,8 +443,157 @@ static ng_status_t topk_since(const filter_t *f, size_t need, time_t *since_out)
         }
     }
     if (rs == NG_OK && n == need && (time_t) h[0] > f->since) *since_out = (time_t) h[0];
+    sqlite3_reset(st);                                   /* before pks (bound STATIC) goes */
+    free(pks); free(kinds);
     free(h);
     sqlite3_finalize(st);
+    return rs;
+}
+
+/* ------------------------------------------- authors x kinds merge ---- */
+/* strfry's DBScan shape (one newest-first cursor per (author, kind) key,
+ * merged by created_at, limit pushed down) on cached statements: a filter
+ * of only authors, kinds and since/until costs one covering index probe per
+ * (author, kind) plus one row read per event sent, and compiles no SQL (the
+ * 500-parameter IN statement cost more to prepare than to run).
+ *
+ * Exactness: every probe returns its key's rows with created_at >= the
+ * current heap minimum (the need-th newest so far), newest first, up to
+ * need rows; all of them are kept as candidates. T = the final minimum is
+ * the need-th newest created_at overall, so every row of the answer has
+ * created_at >= T and is a candidate, except rows tied at T beyond a probe's
+ * LIMIT: those keys are re-read at exactly T. Candidates below T are
+ * dropped, the rest sorted NIP-01 order (created_at DESC, id ASC: ids are
+ * read only for created_at ties), deduplicated by seq. Duplicate authors or
+ * kinds in the filter are removed first: counted twice they would raise T
+ * and drop rows. Probe and rows share the REQ's read snapshot. */
+static bool merge_applies(const filter_t *f) {
+    return !scan_mode && f->kinds_count && topk_applies(f);
+}
+
+static bool mcand_push(mcand_t **c, size_t *n, size_t *cap, int64_t ca, int64_t seq) {
+    if (*n == *cap) {
+        size_t ncap = ng_grow_cap(*cap, *n + 1, 64);
+        mcand_t *nc = (mcand_t *) ng_realloc_array(*c, ncap, sizeof(**c));
+        if (!nc) return false;
+        *c = nc; *cap = ncap;
+    }
+    (*c)[*n].ca = ca; (*c)[*n].seq = seq; (*n)++;
+    return true;
+}
+
+/* Bind one (pubkey, kind) probe for created_at in [lo, hi], at most lim rows. */
+static void probe_bind(sqlite3_stmt *st, const uint8_t pk[32], int kind, int64_t lo, int64_t hi, int64_t lim) {
+    sqlite3_reset(st);
+    sqlite3_bind_blob(st, 1, pk, 32, SQLITE_STATIC);
+    sqlite3_bind_int(st, 2, kind);
+    sqlite3_bind_int64(st, 3, lo);
+    sqlite3_bind_int64(st, 4, hi);
+    sqlite3_bind_int64(st, 5, lim);
+}
+
+static ng_status_t merge_filter(const filter_t *f, int limit, send_records_callback_t sender,
+                                const char *sub, bool *more) {
+    const size_t need = (size_t) limit + 1;
+    const int64_t since = f->since > 0 ? (int64_t) f->since : 0;
+    const int64_t until = f->until > 0 ? (int64_t) f->until : INT64_MAX;
+    uint8_t (*pks)[32] = (uint8_t (*)[32]) ng_malloc_array(f->authors_count ? f->authors_count : 1, 32);
+    int *kinds = (int *) ng_malloc_array(f->kinds_count, sizeof(int));
+    int64_t *h = (int64_t *) ng_malloc_array(need, sizeof(int64_t));
+    mkey_t *trunc = NULL;                        /* keys whose probe hit its LIMIT */
+    size_t tn = 0, tcap = 0;
+    mcand_t *c = NULL;
+    size_t cn = 0, ccap = 0, hn = 0;
+    ng_status_t rs = NG_OK;
+    if (!pks || !kinds || !h) { rs = NG_E_NOMEM; goto out; }
+    size_t na = unique_authors(f, pks), nk = unique_kinds(f, kinds);
+    sqlite3_stmt *pr = ngdb_ps(PS_Q_PROBE);
+    if (!pr) { rs = NG_E_IO; goto out; }
+    for (size_t a = 0; a < na && rs == NG_OK; a++) {
+        for (size_t k = 0; k < nk && rs == NG_OK; k++) {
+            probe_bind(pr, pks[a], kinds[k], hn == need ? h[0] : since, until, (int64_t) need);
+            size_t got = 0;
+            int rc;
+            while ((rc = sqlite3_step(pr)) == SQLITE_ROW) {
+                int64_t ca = sqlite3_column_int64(pr, 0);
+                if (!mcand_push(&c, &cn, &ccap, ca, sqlite3_column_int64(pr, 1))) { rs = NG_E_NOMEM; break; }
+                if (hn < need) heap_push(h, &hn, ca);
+                else if (ca > h[0]) { h[0] = ca; heap_sift_down(h, hn, 0); }
+                got++;
+            }
+            if (rs == NG_OK && rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); rs = NG_E_IO; }
+            if (rs == NG_OK && got == need) {
+                if (tn == tcap) {
+                    size_t ncap = ng_grow_cap(tcap, tn + 1, 8);
+                    mkey_t *nt = (mkey_t *) ng_realloc_array(trunc, ncap, sizeof(*trunc));
+                    if (!nt) { rs = NG_E_NOMEM; break; }
+                    trunc = nt; tcap = ncap;
+                }
+                memcpy(trunc[tn].pk, pks[a], 32); trunc[tn].kind = kinds[k]; tn++;
+            }
+            /* keep the candidate list near the answer size */
+            if (rs == NG_OK && hn == need && cn > 4 * need) {
+                size_t w = 0;
+                for (size_t i = 0; i < cn; i++) if (c[i].ca >= h[0]) c[w++] = c[i];
+                cn = w;
+            }
+        }
+    }
+    const int64_t T = hn == need ? h[0] : since;
+    /* rows tied at T past a truncated probe's LIMIT */
+    for (size_t t = 0; t < tn && rs == NG_OK && hn == need; t++) {
+        probe_bind(pr, trunc[t].pk, trunc[t].kind, T, T, -1);
+        int rc;
+        while ((rc = sqlite3_step(pr)) == SQLITE_ROW)
+            if (!mcand_push(&c, &cn, &ccap, sqlite3_column_int64(pr, 0), sqlite3_column_int64(pr, 1))) { rs = NG_E_NOMEM; break; }
+        if (rs == NG_OK && rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); rs = NG_E_IO; }
+    }
+    sqlite3_reset(pr);
+    if (rs != NG_OK) goto out;
+    {
+        size_t w = 0;
+        for (size_t i = 0; i < cn; i++) if (c[i].ca >= T) c[w++] = c[i];
+        cn = w;
+    }
+    if (cn > 1) qsort(c, cn, sizeof(*c), mcand_cmp);
+    {
+        size_t w = 0;                            /* drop repeats (same seq, adjacent) */
+        for (size_t i = 0; i < cn; i++) if (!w || c[w - 1].seq != c[i].seq) c[w++] = c[i];
+        cn = w;
+    }
+    /* created_at ties that reach the sent range: lowest id first */
+    sqlite3_stmt *ids = NULL;
+    for (size_t i = 0; i < cn && i < (size_t) limit && rs == NG_OK; ) {
+        size_t j = i + 1;
+        while (j < cn && c[j].ca == c[i].ca) j++;
+        if (j - i > 1) {
+            if (!ids && !(ids = ngdb_ps(PS_Q_ID))) { rs = NG_E_IO; break; }
+            for (size_t z = i; z < j; z++) {
+                sqlite3_reset(ids);
+                sqlite3_bind_int64(ids, 1, c[z].seq);
+                const void *b = sqlite3_step(ids) == SQLITE_ROW ? sqlite3_column_blob(ids, 0) : NULL;
+                if (b && sqlite3_column_bytes(ids, 0) == 32) memcpy(c[z].id, b, 32);
+                else memset(c[z].id, 0, 32);
+            }
+            sqlite3_reset(ids);
+            qsort(c + i, j - i, sizeof(*c), mcand_id_cmp);
+        }
+        i = j;
+    }
+    if (rs != NG_OK) goto out;
+    sqlite3_stmt *row = ngdb_ps(PS_Q_ROW);
+    if (!row) { rs = NG_E_IO; goto out; }
+    for (size_t i = 0; i < cn && i < (size_t) limit; i++) {
+        sqlite3_reset(row);
+        sqlite3_bind_int64(row, 1, c[i].seq);
+        int rc = sqlite3_step(row);
+        if (rc == SQLITE_ROW) render_row(row, sender, sub);
+        else if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); rs = NG_E_IO; break; }
+    }
+    sqlite3_reset(row);
+    if (cn > (size_t) limit) *more = true;
+out:
+    free(pks); free(kinds); free(h); free(trunc); free(c);
     return rs;
 }
 
@@ -557,6 +747,13 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
             if (ms == NG_OK) { total_count += n; continue; }
             if (ms != NG_E_UNKNOWN) return ms;
             /* the letter was dropped by the memory cap meanwhile: SQL path */
+        }
+        if (!do_count && merge_applies(filter)) {
+            bool sp = sqlite3_exec(ngdb_conn, "SAVEPOINT ng_merge", NULL, NULL, NULL) == SQLITE_OK;
+            ng_status_t ms = merge_filter(filter, limit, sender, sub, &more);
+            if (sp) sqlite3_exec(ngdb_conn, "RELEASE ng_merge", NULL, NULL, NULL);
+            if (ms != NG_OK) return ms;
+            continue;
         }
         /* authors x kinds: bound by the top-k threshold inside one read snapshot */
         filter_t bounded;

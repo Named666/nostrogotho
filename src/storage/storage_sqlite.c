@@ -98,6 +98,13 @@ static const char *const ps_sql[PS_COUNT] = {
                        " WHERE o.seq > ?1 AND (e.kind IS NULL OR e.kind = 3))",
     [PS_PJ_FOLLOWERS_N] = "SELECT count(*) FROM follow_edge WHERE followed = ?",
     [PS_PJ_FOLLOWERS] = "SELECT follower FROM follow_edge WHERE followed = ?",
+    /* Reads (storage_read.c merge_filter): one (pubkey, kind) range newest
+     * first from pubkindtimeidx alone (covering: created_at + rowid), then
+     * rows / ids by seq. */
+    [PS_Q_PROBE] = "SELECT created_at, seq FROM event WHERE pubkey = ?1 AND kind = ?2 AND created_at >= ?3"
+                   " AND created_at <= ?4 ORDER BY created_at DESC LIMIT ?5",
+    [PS_Q_ROW] = "SELECT " NGDB_EVENT_COLUMNS " FROM event WHERE seq = ?",
+    [PS_Q_ID] = "SELECT id FROM event WHERE seq = ?",
 };
 static NG_THREAD_LOCAL sqlite3_stmt *ps[PS_COUNT];
 
