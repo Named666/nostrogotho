@@ -195,10 +195,10 @@ storage_put_t ngdb_insert_event(const event_t *ev) {
 }
 
 /* The NIP-40 expiry row of a just-inserted event (none without a valid
- * expiration; the substring test skips the tag walk for most events). */
+ * expiration; event_expiration skips the tag walk for most events). */
 static bool store_expiry(const event_t *ev, sqlite3_int64 seq) {
     time_t at;
-    if (!ev->tags_json || !strstr(ev->tags_json, "\"expiration\"") || !event_expiration(ev, &at)) return true;
+    if (!event_expiration(ev, &at)) return true;
     sqlite3_stmt *st = ngdb_ps(PS_EXPIRY_PUT);
     if (!st) return false;
     sqlite3_bind_int64(st, 1, seq);

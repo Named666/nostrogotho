@@ -48,7 +48,7 @@ enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INS
     "INSERT OR REPLACE INTO event_expiry (seq, at)" \
     " SELECT e.seq, MIN(CAST(json_extract(j.value, '$[1]') AS INTEGER)) FROM event e," \
     " json_each(CASE WHEN json_valid(e.tags) THEN e.tags ELSE '[]' END) AS j" \
-    " WHERE e.tags LIKE '%\"expiration\"%' AND json_type(j.value, '$[0]') = 'text'" \
+    " WHERE (e.tags LIKE '%\"expiration\"%' OR instr(e.tags, '\\') > 0) AND json_type(j.value, '$[0]') = 'text'" \
     " AND json_extract(j.value, '$[0]') = 'expiration' AND json_type(j.value, '$[1]') = 'text'" \
     " AND length(json_extract(j.value, '$[1]')) BETWEEN 1 AND 18" \
     " AND json_extract(j.value, '$[1]') NOT GLOB '*[^0-9]*' GROUP BY e.seq"

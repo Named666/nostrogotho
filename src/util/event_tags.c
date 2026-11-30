@@ -81,6 +81,12 @@ static bool parse_expiration(const char *s, size_t n, time_t *out) {
 
 bool event_expiration(const event_t *event, time_t *at) {
     if (!event || !event->tags_json) return false;
+    /* Runs per delivered event: without a backslash the name can only be
+     * the literal "expiration", so its absence ends the search (an escaped
+     * name such as "\u0065xpiration" has a backslash and gets the walk). */
+    size_t tl = event->tags_json_len && event->tags_json[event->tags_json_len] == '\0'
+              ? event->tags_json_len : strlen(event->tags_json);
+    if (!memchr(event->tags_json, '\\', tl) && !strstr(event->tags_json, "\"expiration\"")) return false;
     jstr_t key, tag, value, tags = jl_str(event->tags_json);
     size_t offset = 0;
     bool any = false;

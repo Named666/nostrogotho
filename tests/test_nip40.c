@@ -60,6 +60,10 @@ static void parse_cases(void) {
     snprintf(t, sizeof t, "[[\"expiration\",\"abc\"],[\"expiration\",\"%lld\"]]", now + 3600);
     check("malformed + future: not expired", !expired(t));
     check("escaped digits decode: \"\\u0035\" = 5, expired", expired("[[\"expiration\",\"\\u0035\"]]"));
+    /* the no-"expiration"-substring shortcut must not skip an escaped name */
+    check("escaped name \"\\u0065xpiration\": expired", expired("[[\"\\u0065xpiration\",\"5\"]]"));
+    check("name split by an escape elsewhere: expired", expired("[[\"t\",\"a\\nb\"],[\"expiration\",\"5\"]]"));
+    check("no tag named expiration, no escapes: not expired", !expired("[[\"t\",\"expiratio\"],[\"xpiration\",\"5\"]]"));
 }
 
 /* The sweep collected at most 10000 candidates in rowid order and deleted
@@ -105,6 +109,7 @@ static void purge_cases(void) {
         "[[\"expiration\",\"0\"]]", "[[\"expiration\",\"\\u0035\"]]", "[[\"expiration\",\"50\"],[\"expiration\",\"40\"]]",
         "[[\"expiration\",\"x\"],[\"expiration\",\"60\"]]", "[[\"e\",\"expiration\"],[\"t\",\"\\\"expiration\\\"\"]]",
         "[[\"Expiration\",\"5\"]]", "[[\"expiration\",\"007\"]]", "[[[\"expiration\"],\"5\"]]",
+        "[[\"\\u0065xpiration\",\"80\"]]",            /* an escaped name is still the name */
     };
     int nshape = (int) (sizeof shapes / sizeof shapes[0]);
     sqlite3_exec(ngdb_conn, "DELETE FROM event", NULL, NULL, NULL);
@@ -120,7 +125,7 @@ static void purge_cases(void) {
     }
     sqlite3_finalize(st);
     char msg[96]; snprintf(msg, sizeof msg, "C and SQL index the same rows (%d indexed, %d differ)", nrows, diff);
-    check(msg, diff == 0 && nrows == 6);   /* 18 digits, "0", "\u0035", 50|40, x|60, "007" */
+    check(msg, diff == 0 && nrows == 7);   /* 18 digits, "0", "\u0035", 50|40, x|60, "007", \u0065xpiration */
     s.deinit();
     char side[96];
     unlink(path);
