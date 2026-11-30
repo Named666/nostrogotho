@@ -422,9 +422,11 @@ void json_builder_append_bool(json_builder_t *builder, bool value) {
 }
 
 static void json_builder_number(json_builder_t *builder, long long value) {
-    char num[24];
-    int n = snprintf(num, sizeof(num), "%lld", value);
-    if (n > 0 && (size_t) n < sizeof(num)) json_builder_raw(builder, num, (size_t) n);
+    char num[24], *e = num + sizeof num, *p = e;
+    unsigned long long u = value < 0 ? 0ULL - (unsigned long long) value : (unsigned long long) value;
+    do { *--p = (char) ('0' + u % 10); u /= 10; } while (u);
+    if (value < 0) *--p = '-';
+    json_builder_raw(builder, p, (size_t) (e - p));
 }
 
 void json_builder_append_number(json_builder_t *builder, long long value) {
@@ -432,40 +434,70 @@ void json_builder_append_number(json_builder_t *builder, long long value) {
     json_builder_number(builder, value);
 }
 
-/* escaped_length - Number of bytes json_builder_escape_string writes for s */
-static size_t escaped_length(const char *s) {
-    size_t n = 0;
-    for (; s && *s; s++) {
-        unsigned char c = (unsigned char) *s;
-        if (c == '"' || c == '\\' || c == '\b' || c == '\f' ||
-            c == '\n' || c == '\r' || c == '\t') {
-            n += 2;
-        } else if (c < 0x20) {
-            n += 6;
-        } else {
-            n += 1;
-        }
+/* Bytes before the first one JSON must escape ('"', '\\', or below 0x20,
+ * NUL included) in s[0..n): eight at a time (SWAR), the rest one by one.
+ * Most content has none, so it is copied in one memcpy. */
+#define SWAR_ONES  0x0101010101010101ULL
+#define SWAR_HIGHS 0x8080808080808080ULL
+static size_t plain_prefix(const char *s, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t x;
+        memcpy(&x, s + i, 8);
+        uint64_t q = x ^ (SWAR_ONES * '"'), b = x ^ (SWAR_ONES * '\\');
+        uint64_t hit = ((x - SWAR_ONES * 0x20) & ~x) | ((q - SWAR_ONES) & ~q) | ((b - SWAR_ONES) & ~b);
+        if (hit & SWAR_HIGHS) break;
     }
-    return n;
+    for (; i < n; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c < 0x20 || c == '"' || c == '\\') break;
+    }
+    return i;
 }
 
-/* json_builder_escape_string - Append a JSON-escaped string value
+/* Number of bytes json_builder_escape_n writes for s[0..n) (up to a NUL). */
+static size_t escaped_length_n(const char *s, size_t n) {
+    size_t out = 0;
+    for (size_t i = 0; i < n && s[i]; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '"' || c == '\\' || c == '\b' || c == '\f' ||
+            c == '\n' || c == '\r' || c == '\t') {
+            out += 2;
+        } else if (c < 0x20) {
+            out += 6;
+        } else {
+            out += 1;
+        }
+    }
+    return out;
+}
+
+/* escaped_length - Number of bytes json_builder_escape_string writes for s */
+static size_t escaped_length(const char *s) {
+    return s ? escaped_length_n(s, strlen(s)) : 0;
+}
+
+/* json_builder_escape_n - Append s[0..n) JSON-escaped (a NUL ends it early,
+ * as the C string it also is).
  *
  * Escapes everything the JSON spec requires: `"`, `\` and every control
  * character below 0x20 (\b \f \n \r \t as short escapes, the rest as \u00XX).
  * Bytes >= 0x20 (including UTF-8 sequences and 0x7f) pass through.
- * Sizes the output exactly first (one reservation, plain memcpy when nothing
- * needs escaping), then writes without per-byte bound checks.
+ * The plain prefix is copied as is; the rest is sized exactly first (one
+ * reservation), then written without per-byte bound checks.
  */
-static void json_builder_escape_string(json_builder_t *builder, const char *value) {
+static void json_builder_escape_n(json_builder_t *builder, const char *value, size_t n) {
     static const char hex[] = "0123456789abcdef";
-    size_t out = escaped_length(value);
+    size_t k = plain_prefix(value, n);
+    if (k == n || value[k] == '\0') { json_builder_raw(builder, value, k); return; }
+    size_t out = k + escaped_length_n(value + k, n - k);
     if (!json_builder_reserve(builder, out)) return;
     char *w = builder->buf + builder->pos;
     builder->pos += out;
-    if (out == strlen(value)) { memcpy(w, value, out); return; }
-    for (; *value; value++) {
-        unsigned char c = (unsigned char) *value;
+    memcpy(w, value, k);
+    w += k;
+    for (size_t i = k; i < n && value[i]; i++) {
+        unsigned char c = (unsigned char) value[i];
         if (c == '"' || c == '\\') { *w++ = '\\'; *w++ = (char) c; }
         else if (c >= 0x20) *w++ = (char) c;
         else if (c == '\b') { *w++ = '\\'; *w++ = 'b'; }
@@ -475,6 +507,10 @@ static void json_builder_escape_string(json_builder_t *builder, const char *valu
         else if (c == '\t') { *w++ = '\\'; *w++ = 't'; }
         else { memcpy(w, "\\u00", 4); w[4] = hex[c >> 4]; w[5] = hex[c & 15]; w += 6; }
     }
+}
+
+static void json_builder_escape_string(json_builder_t *builder, const char *value) {
+    json_builder_escape_n(builder, value, strlen(value));
 }
 
 static void json_builder_quoted(json_builder_t *builder, const char *value) {
@@ -930,15 +966,29 @@ size_t json_serialized_event_size(const event_t *event) {
 void json_serialize_event(const event_t *event, json_builder_t *builder) {
     if (!event || !builder) return;
     
-    json_builder_start_object(builder);
-    json_builder_object_key_string(builder, "id", event->id);
-    json_builder_object_key_string(builder, "pubkey", event->pubkey);
-    json_builder_object_key_number(builder, "created_at", event->created_at);
-    json_builder_object_key_number(builder, "kind", event->kind);
-    json_builder_key(builder, "tags");
+    /* Fixed key order and spelling: the punctuation is literal segments. */
+#define SEG(lit) json_builder_raw(builder, lit, sizeof(lit) - 1)
+    json_builder_add_comma(builder);
+    SEG("{\"id\":\"");
+    json_builder_escape_string(builder, event->id);
+    SEG("\",\"pubkey\":\"");
+    json_builder_escape_string(builder, event->pubkey);
+    SEG("\",\"created_at\":");
+    json_builder_number(builder, (long long) event->created_at);
+    SEG(",\"kind\":");
+    json_builder_number(builder, event->kind);
+    SEG(",\"tags\":");
     if (event->tags_json) json_builder_raw(builder, event->tags_json, event->tags_json_len);
-    else json_builder_raw(builder, "null", 4);
-    json_builder_object_key_string(builder, "content", event->content ? event->content : "");
-    json_builder_object_key_string(builder, "sig", event->sig);
-    json_builder_end_object(builder);
+    else SEG("null");
+    SEG(",\"content\":\"");
+    if (event->content) {
+        /* content_len when it agrees with the C string (rows, parsed events) */
+        size_t n = event->content_len && event->content[event->content_len] == '\0'
+                 ? event->content_len : strlen(event->content);
+        json_builder_escape_n(builder, event->content, n);
+    }
+    SEG("\",\"sig\":\"");
+    json_builder_escape_string(builder, event->sig);
+    SEG("\"}");
+#undef SEG
 }

@@ -280,6 +280,77 @@ static void test_builder_scratch_reuse(void) {
     printf("%s: scratch builders reset per use, slots independent\n", ok ? "PASS" : "FAIL");
 }
 
+/* The escape fast path (plain_prefix: eight bytes at a time) against a
+ * byte-by-byte reference: every special byte at every position of strings
+ * around the 8-byte boundaries, through append_string and the event
+ * serializer (content by content_len); a NUL ends the string either way. */
+static size_t ref_escape(const char *s, size_t n, char *out) {
+    static const char hex[] = "0123456789abcdef";
+    size_t w = 0;
+    for (size_t i = 0; i < n && s[i]; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '"' || c == '\\') { out[w++] = '\\'; out[w++] = (char) c; }
+        else if (c >= 0x20) out[w++] = (char) c;
+        else if (c == '\b') { out[w++] = '\\'; out[w++] = 'b'; }
+        else if (c == '\f') { out[w++] = '\\'; out[w++] = 'f'; }
+        else if (c == '\n') { out[w++] = '\\'; out[w++] = 'n'; }
+        else if (c == '\r') { out[w++] = '\\'; out[w++] = 'r'; }
+        else if (c == '\t') { out[w++] = '\\'; out[w++] = 't'; }
+        else { memcpy(out + w, "\\u00", 4); out[w + 4] = hex[c >> 4]; out[w + 5] = hex[c & 15]; w += 6; }
+    }
+    out[w] = '\0';
+    return w;
+}
+static void test_escape_fast_path(void) {
+    const unsigned char specials[] = {0x00, 0x01, 0x08, 0x0a, 0x1f, '"', '\\', 0x20, 0x21, 0x5b, 0x5d, 0x7f, 0x80, 0xc3, 0xff, 0x22 ^ 0x80, 0x5c ^ 0x80};
+    int fails = 0, cases = 0;
+    for (size_t len = 0; len <= 26; len++)
+        for (size_t pos = 0; pos <= len; pos++)
+            for (size_t k = 0; k < sizeof specials; k++) {
+                char in[32], ref[256], want[300];
+                memset(in, 'a', len);
+                in[len] = '\0';
+                if (pos < len) in[pos] = (char) specials[k];
+                else if (k) continue;                      /* pos == len: the plain string once */
+                ref_escape(in, len, ref);
+                cases++;
+                json_builder_t b;
+                json_builder_start(&b);
+                json_builder_append_string(&b, in);
+                const char *r = json_builder_finish(&b);
+                snprintf(want, sizeof want, "[\"%s\"]", ref);
+                if (!r || strcmp(r, want) != 0) fails++;
+                json_builder_free(&b);
+
+                event_t ev;
+                memset(&ev, 0, sizeof ev);
+                strcpy(ev.id, "ab"); strcpy(ev.pubkey, "cd"); strcpy(ev.sig, "ef");
+                ev.created_at = -5; ev.kind = 0;
+                char *content = (char *) malloc(len + 1);
+                memcpy(content, in, len + 1);
+                ev.content = content; ev.content_len = len;
+                json_builder_start(&b);
+                json_serialize_event(&ev, &b);
+                r = json_builder_finish(&b);
+                snprintf(want, sizeof want,
+                         "[{\"id\":\"ab\",\"pubkey\":\"cd\",\"created_at\":-5,\"kind\":0,\"tags\":null,\"content\":\"%s\",\"sig\":\"ef\"}]", ref);
+                if (!r || strcmp(r, want) != 0) { if (fails < 3) printf("  got %s\n  want %s\n", r ? r : "(null)", want); fails++; }
+                if (r && strlen(r) - 2 != json_serialized_event_size(&ev)) fails++;
+                json_builder_free(&b);
+                free(content);
+            }
+    json_builder_t b;
+    json_builder_start(&b);
+    json_builder_append_number(&b, -9223372036854775807LL - 1);
+    json_builder_append_number(&b, 9223372036854775807LL);
+    json_builder_append_number(&b, 0);
+    const char *r = json_builder_finish(&b);
+    if (!r || strcmp(r, "[-9223372036854775808,9223372036854775807,0]") != 0) { printf("  numbers: %s\n", r ? r : "(null)"); fails++; }
+    json_builder_free(&b);
+    printf("%s: escape fast path and event serializer match the byte-by-byte reference (%d cases)\n",
+           fails ? "FAIL" : "PASS", cases);
+}
+
 int main(void) {
     printf("Running json_util security regression tests...\n");
     test_filter_many_ids();
@@ -293,6 +364,7 @@ int main(void) {
     test_builder_long_key();
     test_builder_overflow_is_error();
     test_builder_scratch_reuse();
+    test_escape_fast_path();
     printf("json_util security regression tests complete.\n");
     return 0;
 }
