@@ -7,7 +7,8 @@
 # nostr-real (startup REQs + RB_SECS of live mix, cores 4-7).
 # Reports: browse_p50/p99 (REQ->EOSE of browse REQs), eose_p50/p99 (startup
 # REQs), live_p50/p99 (publish -> delivery), ack_p50/p99 (EVENT -> OK, i.e.
-# writer + durable commit), attacker REQs/s, slow-consumer closes, peak WAL MB.
+# writer + durable commit), REQs, slow-consumer closes, peak WAL MB, peak RSS
+# (VmHWM: counts each reader's mmap of the database again) and RssAnon at the end.
 cd "$(dirname "$0")/../.."
 BIN=$1; ATK=$2; LABEL=${3:-$ATK}
 PORT=${PORT:-7482}; L=${L:-$PWD/build/ngload}; W=${REALWL:-/workspace/bench/realwl/w1}
@@ -36,11 +37,11 @@ lp99=$(grep -oE " lat_us_p50=[0-9.]+ p95=[0-9.]+ p99=[0-9.]+" <<< "$o" | grep -o
 cl=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 == "nostrogotho_closed_conn_limit_total" { print $2 }')
 if [ -n "$A" ]; then kill -INT $A 2>/dev/null; sleep 0.3; kill $A 2>/dev/null; wait $A 2>/dev/null; fi
 atk_req=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 == "nostrogotho_reqs_total" { print $2 }')
-rss=$(awk '/VmHWM/ { print $2 }' /proc/$P/status)
+rss=$(awk '/VmHWM/ { print $2 }' /proc/$P/status); anon=$(awk '/RssAnon/ { print $2 }' /proc/$P/status)
 awk -v l="$LABEL" -v b5="$(kv browse_ms_p50)" -v b9="$(p99 browse_ms_p50)" -v e5="$(kv eose_ms_p50)" -v e9="$(p99 eose_ms_p50)" \
     -v l5="$(kv lat_us_p50)" -v l9="${lp99:-0}" -v a5="$(kv ack_ms_p50)" -v a9="$(p99 ack_ms_p50)" -v fan="$(kv msgs_s)" \
-    -v rq="$atk_req" -v cl="${cl:-0}" -v wal="$(cat $D/walmax 2>/dev/null || echo 0)" -v rss="${rss:-0}" -v at="$(cat $D/atk.txt 2>/dev/null | tail -1)" 'BEGIN {
-  printf "%s browse_p50=%s browse_p99=%s eose_p50=%s eose_p99=%s live_p50=%.2f live_p99=%.2f ack_p50=%s ack_p99=%s fan=%s reqs=%s slowclose=%s wal_MB=%.0f rss_MB=%.0f", \
-    l, b5, b9, e5, e9, l5 / 1000, l9 / 1000, a5, a9, fan, rq, cl, wal / 1048576, rss / 1024
+    -v rq="$atk_req" -v cl="${cl:-0}" -v wal="$(cat $D/walmax 2>/dev/null || echo 0)" -v rss="${rss:-0}" -v anon="${anon:-0}" -v at="$(cat $D/atk.txt 2>/dev/null | tail -1)" 'BEGIN {
+  printf "%s browse_p50=%s browse_p99=%s eose_p50=%s eose_p99=%s live_p50=%.2f live_p99=%.2f ack_p50=%s ack_p99=%s fan=%s reqs=%s slowclose=%s wal_MB=%.0f rss_MB=%.0f anon_MB=%.0f", \
+    l, b5, b9, e5, e9, l5 / 1000, l9 / 1000, a5, a9, fan, rq, cl, wal / 1048576, rss / 1024, anon / 1024
   if (at != "") { sub(/^attack=[^ ]* /, "", at); printf " | atk: %s", at }
   printf "\n" }'

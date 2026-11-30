@@ -964,6 +964,11 @@ static bool storage_checkpoint_sqlite3(void) {
         sqlite3_wal_checkpoint_v2(ngdb_conn, NULL, SQLITE_CHECKPOINT_RESTART, &log, &done);
     return true;
 }
+static void storage_thread_cache_kib_sqlite3(int kib) {
+    char sql[64];
+    snprintf(sql, sizeof sql, "PRAGMA cache_size = -%d;", kib > 0 ? kib : 1);
+    if (ngdb_conn) sqlite3_exec(ngdb_conn, sql, NULL, NULL, NULL);
+}
 static bool storage_begin_sqlite3(void) {
     ngdb_fts_reset();
     mt_reset();
@@ -1025,6 +1030,7 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->put_seq = ngdb_put_seq;
     ctx->purge_expired = ngdb_purge_expired;
     ctx->thread_open = storage_thread_open_sqlite3;
+    ctx->thread_cache_kib = storage_thread_cache_kib_sqlite3;
     ctx->thread_close = storage_thread_close_sqlite3;
     ctx->begin_batch = storage_begin_sqlite3;
     ctx->commit_batch = storage_commit_sqlite3;
