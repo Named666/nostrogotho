@@ -183,4 +183,12 @@ evs, e = WS(r.port).req("alive", {"kinds": [1], "limit": 1})
 check("disconnects mid-query: relay still serves", e and e[0] == "EOSE" and len(evs) == 1)
 r.stop()
 check("clean shutdown", r.p.returncode == 0, r.p.returncode)
+# the same cases with every connection demoted to the heavy pool after its
+# first query (heavy threads, nice 10, work-conserving fallback)
+if not os.environ.get("NG_TEST_QUERY_HEAVY_US"):
+    import subprocess
+    p = subprocess.run([sys.executable, __file__], env=dict(os.environ, NG_TEST_QUERY_HEAVY_US="0"),
+                       capture_output=True, text=True, timeout=300)
+    last = (p.stdout.strip().splitlines() or [""])[-1]
+    check("all-heavy rerun: every case passes", p.returncode == 0, last)
 sys.exit(summary())

@@ -50,6 +50,7 @@ typedef struct ngb_qstate {
     void *park_head, *park_tail;    /* jobs waiting for the running query, in order */
     bool parked;                    /* a query of this connection is on a query thread */
     uint64_t qvtime;                /* fair queuing: virtual finish of its last query (ns) */
+    uint64_t cost_ns;               /* CPU per query, EWMA (heavy connections: ngb_workers.c) */
 } ngb_qstate_t;
 
 /* The connection's I/O loop (ngb_outbox.c holds the server). */

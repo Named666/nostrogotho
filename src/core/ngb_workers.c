@@ -7,6 +7,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "crypto.h"
 #include "ng_config.h"
@@ -250,33 +255,49 @@ static void preverify_events(job_t *j) {
  * bundle is not round-robined behind everyone else's); a connection that
  * just spent 300 ms queues its next query as if it arrived 300 ms x
  * threads later, behind everyone who asked meanwhile. Idle relay: no
- * effect (the queue is empty). */
+ * effect (the queue is empty).
+ *
+ * Heavy connections: fair queuing orders the queue, but once a query runs
+ * the kernel shares the CPU per thread, so 16 connections each running a
+ * 200 ms scan would take 16 threads and nearly all the CPU while a light
+ * REQ waits for a thread and then for its slice. A connection whose recent
+ * queries cost more than heavy_ns of CPU each (EWMA) queues on a second
+ * heap served only by the heavy threads: half as many, at nice 10 (Linux),
+ * so the kernel gives a light query's thread ~9x the CPU weight of each
+ * heavy one. The light threads never take heavy work; the heavy threads
+ * take light work when they have none (work-conserving). A connection's
+ * first query is light (least attained service first). */
+#define QUERY_HEAVY_NS 10000000ull             /* 10 ms CPU per query (EWMA) */
+#define QUERY_HEAVY_NICE 10
+typedef struct { job_t **heap; size_t n, cap; } qheap_t;   /* min-heap on t_ns */
 static struct {
     pthread_mutex_t mu;
     pthread_cond_t cv;
-    job_t **heap; size_t n, cap;           /* min-heap on t_ns */
-    pthread_t th[NG_MAX_QUERY_THREADS];
-    int threads, started;                  /* threads: cost multiplier, set before any starts */
+    qheap_t h[2];                          /* [0] light, [1] heavy */
+    pthread_t th[NG_MAX_QUERY_THREADS * 2];
+    int threads, heavy, total, started;    /* threads: light count = cost multiplier; set before any starts */
+    uint64_t heavy_ns;
     bool stop;
-} qpool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, 0, {0}, 0, 0, false };
+} qpool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {{NULL, 0, 0}, {NULL, 0, 0}}, {0}, 0, 0, 0, 0,
+            QUERY_HEAVY_NS, false };
 static NG_THREAD_LOCAL uint64_t cur_arrival;   /* worker: arrival of the J_MSG being run */
 
-static void heap_push(job_t *j) {               /* qpool.mu held, room checked */
-    size_t i = qpool.n++;
-    while (i && qpool.heap[(i - 1) / 2]->t_ns > j->t_ns) { qpool.heap[i] = qpool.heap[(i - 1) / 2]; i = (i - 1) / 2; }
-    qpool.heap[i] = j;
+static void heap_push(qheap_t *q, job_t *j) {   /* qpool.mu held, room checked */
+    size_t i = q->n++;
+    while (i && q->heap[(i - 1) / 2]->t_ns > j->t_ns) { q->heap[i] = q->heap[(i - 1) / 2]; i = (i - 1) / 2; }
+    q->heap[i] = j;
 }
-static job_t *heap_pop(void) {                  /* qpool.mu held, n > 0 */
-    job_t *top = qpool.heap[0], *last = qpool.heap[--qpool.n];
+static job_t *heap_pop(qheap_t *q) {            /* qpool.mu held, n > 0 */
+    job_t *top = q->heap[0], *last = q->heap[--q->n];
     size_t i = 0;
     for (;;) {
         size_t c = 2 * i + 1;
-        if (c >= qpool.n) break;
-        if (c + 1 < qpool.n && qpool.heap[c + 1]->t_ns < qpool.heap[c]->t_ns) c++;
-        if (qpool.heap[c]->t_ns >= last->t_ns) break;
-        qpool.heap[i] = qpool.heap[c]; i = c;
+        if (c >= q->n) break;
+        if (c + 1 < q->n && q->heap[c + 1]->t_ns < q->heap[c]->t_ns) c++;
+        if (q->heap[c]->t_ns >= last->t_ns) break;
+        q->heap[i] = q->heap[c]; i = c;
     }
-    if (qpool.n) qpool.heap[i] = last;
+    if (q->n) q->heap[i] = last;
     return top;
 }
 
@@ -287,45 +308,52 @@ static bool query_offload(relay_conn_t *rc, relay_query_t *q) {
     if (!j) return false;
     j->query = q;
     j->t_ns = cur_arrival > c->q->qvtime ? cur_arrival : c->q->qvtime;
+    qheap_t *hq = &qpool.h[qpool.heavy && c->q->cost_ns > qpool.heavy_ns];
     pthread_mutex_lock(&qpool.mu);
-    if (qpool.n == qpool.cap) {
-        size_t nc = qpool.cap ? qpool.cap * 2 : 1024;
-        job_t **h = qpool.stop ? NULL : (job_t **) ng_realloc_array(qpool.heap, nc, sizeof(*h));
-        if (h) { qpool.heap = h; qpool.cap = nc; }
+    if (hq->n == hq->cap) {
+        size_t nc = hq->cap ? hq->cap * 2 : 1024;
+        job_t **h = qpool.stop ? NULL : (job_t **) ng_realloc_array(hq->heap, nc, sizeof(*h));
+        if (h) { hq->heap = h; hq->cap = nc; }
     }
-    if (qpool.stop || qpool.n == qpool.cap) { pthread_mutex_unlock(&qpool.mu); free(j); return false; }   /* inline */
+    if (qpool.stop || hq->n == hq->cap) { pthread_mutex_unlock(&qpool.mu); free(j); return false; }   /* inline */
     relay_conn_retain(rc);
     c->q->parked = true;
-    heap_push(j);
+    heap_push(hq, j);
     pthread_mutex_unlock(&qpool.mu);
-    pthread_cond_signal(&qpool.cv);
+    pthread_cond_broadcast(&qpool.cv);         /* a light job must not wake only a heavy-only waiter, or vice versa */
     return true;
 }
 
 static void *query_thread(void *arg) {
+    int idx = (int) (intptr_t) arg;
+    bool heavy = idx >= qpool.threads;
 #ifdef __linux__
-    char name[16]; snprintf(name, sizeof(name), "ng-query-%d", (int) (intptr_t) arg);
+    char name[16]; snprintf(name, sizeof(name), heavy ? "ng-qheavy-%d" : "ng-query-%d", heavy ? idx - qpool.threads : idx);
     pthread_setname_np(pthread_self(), name);
-#else
-    (void) arg;
+    if (heavy) (void) setpriority(PRIO_PROCESS, (id_t) syscall(SYS_gettid), QUERY_HEAVY_NICE);   /* this thread only */
 #endif
     storage_context_t *st = relay_core_storage();
     if (st->thread_open && !st->thread_open(true)) fprintf(stderr, "query thread: no reader db\n");
     /* the workers' reader cache budget (64 MiB each), shared by the query
      * threads (there are more of them; mmap and the OS cache hold the rest) */
     else if (st->thread_cache_kib) {
-        int kib = (int) (65536LL * n_workers / (qpool.threads > 0 ? qpool.threads : 1));
+        int kib = (int) (65536LL * n_workers / (qpool.total > 0 ? qpool.total : 1));
         st->thread_cache_kib(kib < 8192 ? 8192 : kib > 65536 ? 65536 : kib);
     }
     for (;;) {
         pthread_mutex_lock(&qpool.mu);
-        while (!qpool.n && !qpool.stop) pthread_cond_wait(&qpool.cv, &qpool.mu);
-        job_t *j = qpool.n ? heap_pop() : NULL;
+        /* light threads: light heap only; heavy threads: heavy first, then light */
+        while (!qpool.h[0].n && !(heavy && qpool.h[1].n) && !qpool.stop) pthread_cond_wait(&qpool.cv, &qpool.mu);
+        job_t *j = heavy && qpool.h[1].n ? heap_pop(&qpool.h[1]) : qpool.h[0].n ? heap_pop(&qpool.h[0])
+                 : qpool.h[1].n ? heap_pop(&qpool.h[1]) : NULL;   /* stopping: drain both */
         pthread_mutex_unlock(&qpool.mu);
         if (!j) break;                              /* stopping and drained */
         uint64_t c0 = thread_cpu_ns();
         relay_core_query_run(j->query);
-        j->conn->q->qvtime = j->t_ns + (thread_cpu_ns() - c0) * (uint64_t) qpool.threads;   /* read by the worker after J_QDONE */
+        uint64_t cost = thread_cpu_ns() - c0;
+        ngb_qstate_t *qs = j->conn->q;             /* read by the worker after J_QDONE */
+        qs->qvtime = j->t_ns + cost * (uint64_t) qpool.threads;
+        qs->cost_ns = qs->cost_ns ? (qs->cost_ns * 3 + cost) / 4 : cost;
         ngb_outbox_flush_and_unref();               /* its rows reach the loop before the worker's EOSE */
         direct_queue(j->conn, j);                   /* J_QDONE: back to the connection's worker */
     }
@@ -427,8 +455,14 @@ int ngb_workers_start_queries(int n) {
     if (n > NG_MAX_QUERY_THREADS) n = NG_MAX_QUERY_THREADS;
     qpool.stop = false;
     qpool.threads = n;                          /* before any thread reads it */
+    qpool.heavy = n > 0 ? (n + 1) / 2 : 0;
+    const char *hv = getenv("NG_TEST_QUERY_HEAVY_US");     /* tests: classify cheaper queries as heavy */
+    qpool.heavy_ns = hv ? (uint64_t) strtoull(hv, NULL, 10) * 1000u : QUERY_HEAVY_NS;
+    qpool.total = n + qpool.heavy;
     int started = 0;
-    while (started < n && pthread_create(&qpool.th[started], NULL, query_thread, (void *) (intptr_t) started) == 0) started++;
+    while (started < n + qpool.heavy &&
+           pthread_create(&qpool.th[started], NULL, query_thread, (void *) (intptr_t) started) == 0) started++;
+    if (started < n + qpool.heavy) qpool.heavy = started > n ? started - n : 0;   /* heavy jobs need a heavy thread */
     qpool.started = started;
     if (started) relay_core_set_query_offload(query_offload);
     return started;
@@ -458,7 +492,7 @@ void ngb_workers_stop(void) {
     pthread_mutex_unlock(&qpool.mu);
     for (int i = 0; i < qpool.started; i++) pthread_join(qpool.th[i], NULL);
     qpool.started = 0;
-    free(qpool.heap); qpool.heap = NULL; qpool.cap = 0;
+    for (int h = 0; h < 2; h++) { free(qpool.h[h].heap); qpool.h[h].heap = NULL; qpool.h[h].cap = 0; }
     ng_atomic_store(&stopping, true);
     for (int i = 0; i < n_workers; i++) {
         pthread_mutex_lock(&workers[i].mu);
