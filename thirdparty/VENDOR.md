@@ -7,7 +7,22 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
 | uSockets/ | https://github.com/uNetworking/uSockets | 166a048 | v0.8.x | src/ (epoll backend; SSL/QUIC/io_uring/libuv sources removed, built with -DLIBUS_NO_SSL), LICENSE (Apache-2.0) |
 | secp256k1/ | https://github.com/bitcoin-core/secp256k1 | a9a61831bdcd97475e200a4bdd1ebed641f7268d (2026-08-30) | master | include/, src/, COPYING (MIT) |
 | bearssl/ | https://bearssl.org | release tarball bearssl-0.6.tar.gz, sha256 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14 | 0.6 | src/, inc/, LICENSE.txt (MIT), README.txt |
-| sqlite3.c/.h | https://sqlite.org amalgamation | 3.54.1 (zip sha3-256 92281c86…e30, matches sqlite.org) | 3.54.1 | sqlite3.c, sqlite3.h (public domain) |
+| sqlite3.c/.h | https://sqlite.org amalgamation | 3.54.1 (zip sha3-256 92281c86…e30, matches sqlite.org) | 3.54.1 | sqlite3.c (one local patch, below), sqlite3.h (public domain) |
+
+## SQLite local patch (pcache1Rekey)
+- One change, marked "nostrogotho patch" in `pcache1Rekey`: a rekey to the
+  lock-page number (PENDING_BYTE / page_size + 1) does not raise the cache's
+  `iMaxKey`. `balance_nonroot` parks a page under that number for a moment
+  while it swaps two pages; it is never a real page and is rekeyed away
+  before any truncate. Unpatched, every commit that balanced a b-tree then
+  makes `pcache1Truncate(dbSize + 1)` scan the whole page-cache hash table,
+  on any database under 1 GiB. Measured (docs/PERF-REFACTOR.md 7): 46% of
+  the writer thread's CPU; with the patch live p50 2.3 -> 1.0 ms, publish
+  +10%, browse p50 -20% on the realistic bench.
+- Tested by tests/test_sqlite_pcache.c (balance-heavy commits and rollbacks
+  on 2 KiB pages, integrity_check, row counts after reopen).
+- Update: re-apply the 3-line change after replacing sqlite3.c, or drop it if
+  upstream fixes `pcache1Rekey`.
 
 ## BearSSL
 - Upstream: https://bearssl.org/bearssl-0.6.tar.gz (latest release, 2018-08-14)
@@ -27,7 +42,7 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
   (`find thirdparty/bearssl/src -name '*.c' | sort`), update the hash above.
 
 ## Negentropy (ported, not vendored)
-- src/negentropy.c / .h are a C99 port of https://github.com/hoytech/negentropy
+- src/util/negentropy.c / .h are a C99 port of https://github.com/hoytech/negentropy
   (C++ reference, commit fe0bb8a), Copyright (c) 2023 Doug Hoyte, MIT license:
 
   Permission is hereby granted, free of charge, to any person obtaining a copy

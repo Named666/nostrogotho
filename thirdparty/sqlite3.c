@@ -58142,7 +58142,13 @@ static void pcache1Rekey(
   pPage->iKey = iNew;
   pPage->pNext = pCache->apHash[hNew];
   pCache->apHash[hNew] = pPage;
-  if( iNew>pCache->iMaxKey ){
+  /* nostrogotho patch (thirdparty/VENDOR.md): balance_nonroot() parks a page
+  ** under the lock-page number for a moment while it swaps two pages. That
+  ** number is never a real page and the page is rekeyed away again before
+  ** any truncate, so it must not raise iMaxKey: if it does, the next commit's
+  ** pcache1Truncate(dbSize+1) scans the whole hash table (every page in the
+  ** cache) on any database smaller than 1 GiB. */
+  if( iNew>pCache->iMaxKey && iNew!=(unsigned int)(PENDING_BYTE/pCache->szPage)+1 ){
     pCache->iMaxKey = iNew;
   }
 

@@ -44,3 +44,4 @@ src/*/event_tags.*        ctest:test_json_util ctest:test_nip40 nips core
 src_build/*               core
 tests/test_*.py           SELF
 tests/test_*.c            SELF
+thirdparty/sqlite3.c      ctest:test_sqlite_pcache nips durability consistency

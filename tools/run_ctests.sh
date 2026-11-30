@@ -11,7 +11,7 @@ F="${CT_OPT:--O1} -g -std=gnu99 -D_GNU_SOURCE -DSECP256K1_STATIC -DENABLE_MODULE
 LIB="src/util/ng_config.c src/core/relay_wire.c src/net/ws_proto.c src/util/json_lite.c src/util/json_util.c src/util/nostrogotho.c src/util/event_tags.c src/util/crypto.c src/core/relay_conn.c src/util/relay_body.c src/nips/*.c src/util/schnorr_batch.c src/util/ratelimit.c src/storage/memidx.c src/storage/qcache.c src/util/negentropy.c src/storage/storage_*.c src/core/relay_core.c src/util/dedupe.c thirdparty/secp256k1/src/precomputed_ecmult.c thirdparty/secp256k1/src/precomputed_ecmult_gen.c"
 O=build/tests/obj
 rm -rf $O; mkdir -p $O
-[ -f build/tests/sqlite3_fts5.o ] || cc -O2 -w -DSQLITE_ENABLE_FTS5=1 -c thirdparty/sqlite3.c -o build/tests/sqlite3_fts5.o
+[ build/tests/sqlite3_fts5.o -nt thirdparty/sqlite3.c ] || cc -O2 -w -DSQLITE_ENABLE_FTS5=1 -c thirdparty/sqlite3.c -o build/tests/sqlite3_fts5.o
 export F O
 # 1. shared objects
 if ! printf '%s\n' $LIB | xargs -P "$J" -I{} sh -c 'o=$O/$(basename {} .c).o; cc $F -c {} -o $o 2>$o.log || { echo "BUILD-FAIL {} (see $o.log)"; exit 1; }'; then exit 1; fi
