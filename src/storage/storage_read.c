@@ -755,7 +755,7 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
             if (ms != NG_OK) return ms;
             continue;
         }
-        /* authors x kinds: bound by the top-k threshold inside one read snapshot */
+        /* authors without kinds (or scan mode): bound by the top-k threshold inside one read snapshot */
         filter_t bounded;
         bool topk = !do_count && topk_applies(filter);
         if (topk) {
