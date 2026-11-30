@@ -36,7 +36,7 @@ output and posts it to the I/O loop that owns the socket.
 
 | Thread | Job |
 |---|---|
-| `ng-query-N` | stored phase of REQ/COUNT (2 x workers by default) |
+| `ng-query-N`, `ng-qheavy-N` | stored phase of REQ/COUNT: 2 x workers light threads, half as many at nice 10 for connections whose queries average > 10 ms CPU |
 | `projector` | follow graph and interest tables |
 | `acquire` | pulls from upstream relays |
 | `segment` | bulk import |
