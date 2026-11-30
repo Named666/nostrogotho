@@ -70,7 +70,8 @@ check("65 ids: over the bound, no fetch (finish)", eose[2:] == [["finish"]], eos
 ngf = until(lambda: [m for m in u.reqs() if m[1] == "ngf"], 10, ok=lambda v: len(v) >= 3)
 check("upstream got fetch REQs: ids + authors/kinds 0,3,10002 (3 total)",
       len(ngf) == 3 and ngf[0][2] == {"ids": [E["id"]]} and ngf[1][2] == {"authors": [P.pk], "kinds": [0, 3, 10002]}, ngf)
-check("fetch REQs closed after EOSE", sum(1 for m in u.msgs if m[0] == "CLOSE" and m[1] == "ngf") >= 3)
+closes = until(lambda: sum(1 for m in u.msgs if m[0] == "CLOSE" and m[1] == "ngf"), 5, ok=lambda n: n >= 3)
+check("fetch REQs closed after EOSE", closes and closes >= 3, closes)
 r.stop()
 m = re.search(r"fetch_asked=(\d+) fetch_reqs=(\d+) fetch_events=(\d+) fetch_timeouts=(\d+)", r.logtext())
 check("stats: 3 asked, 3 REQs, 2+ events", m and m.group(1) == "3" and m.group(2) == "3" and int(m.group(3)) >= 3, m and m.group(0))

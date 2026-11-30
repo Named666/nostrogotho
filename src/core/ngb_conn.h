@@ -39,12 +39,18 @@ typedef struct {
     ngws_task_t task;               /* fail (at most once, holds a ref), then free */
     ng_atomic_int pending;
     ng_atomic_int out_buffered;     /* <= max_backpressure (< 2 GiB) */
-    /* worker thread only: a query of this connection runs on a query
-     * thread (ngb_workers.c); its later jobs wait here, in order */
-    void *park_head, *park_tail;
-    bool parked;
-    uint64_t qvtime;                /* query fair queuing: virtual finish of its last query (ns) */
+    /* query state (ngb_workers.c), allocated at its first REQ/COUNT so an
+     * idle connection pays one pointer; freed with the connection */
+    struct ngb_qstate *q;
 } ng_conn_t;
+
+/* Worker thread only, except qvtime (written by the query thread before it
+ * queues J_QDONE, read by the worker after). */
+typedef struct ngb_qstate {
+    void *park_head, *park_tail;    /* jobs waiting for the running query, in order */
+    bool parked;                    /* a query of this connection is on a query thread */
+    uint64_t qvtime;                /* fair queuing: virtual finish of its last query (ns) */
+} ngb_qstate_t;
 
 /* The connection's I/O loop (ngb_outbox.c holds the server). */
 ngws_loop_t *ngb_conn_loop(const ng_conn_t *c);

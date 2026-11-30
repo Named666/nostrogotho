@@ -264,7 +264,9 @@ static void ngb_close(relay_conn_t *rc) {
 /* Last reference dropped: free on the connection's own loop (see header). */
 static void conn_free_task(ngws_task_t *t, ngws_loop_t *loop) {
     (void) loop;
-    free((char *) t - offsetof(ng_conn_t, task));
+    ng_conn_t *c = (ng_conn_t *) (void *) ((char *) t - offsetof(ng_conn_t, task));
+    free(c->q);
+    free(c);
 }
 static void ngb_destroy(relay_conn_t *rc) {
     ng_conn_t *c = ngb_conn(rc);

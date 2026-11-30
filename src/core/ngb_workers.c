@@ -282,10 +282,11 @@ static job_t *heap_pop(void) {                  /* qpool.mu held, n > 0 */
 
 static bool query_offload(relay_conn_t *rc, relay_query_t *q) {
     ng_conn_t *c = ngb_conn(rc);
+    if (!c->q && !(c->q = (ngb_qstate_t *) calloc(1, sizeof(*c->q)))) return false;   /* inline */
     job_t *j = job_new(J_QDONE, c, 0);
     if (!j) return false;
     j->query = q;
-    j->t_ns = cur_arrival > c->qvtime ? cur_arrival : c->qvtime;
+    j->t_ns = cur_arrival > c->q->qvtime ? cur_arrival : c->q->qvtime;
     pthread_mutex_lock(&qpool.mu);
     if (qpool.n == qpool.cap) {
         size_t nc = qpool.cap ? qpool.cap * 2 : 1024;
@@ -294,7 +295,7 @@ static bool query_offload(relay_conn_t *rc, relay_query_t *q) {
     }
     if (qpool.stop || qpool.n == qpool.cap) { pthread_mutex_unlock(&qpool.mu); free(j); return false; }   /* inline */
     relay_conn_retain(rc);
-    c->parked = true;
+    c->q->parked = true;
     heap_push(j);
     pthread_mutex_unlock(&qpool.mu);
     pthread_cond_signal(&qpool.cv);
@@ -324,7 +325,7 @@ static void *query_thread(void *arg) {
         if (!j) break;                              /* stopping and drained */
         uint64_t c0 = thread_cpu_ns();
         relay_core_query_run(j->query);
-        j->conn->qvtime = j->t_ns + (thread_cpu_ns() - c0) * (uint64_t) qpool.threads;   /* read by the worker after J_QDONE */
+        j->conn->q->qvtime = j->t_ns + (thread_cpu_ns() - c0) * (uint64_t) qpool.threads;   /* read by the worker after J_QDONE */
         ngb_outbox_flush_and_unref();               /* its rows reach the loop before the worker's EOSE */
         direct_queue(j->conn, j);                   /* J_QDONE: back to the connection's worker */
     }
@@ -336,21 +337,22 @@ static void *query_thread(void *arg) {
 /* ------------------------------------------------------------ thread --- */
 static bool run_job(worker_t *wk, job_t *j);
 
-static void park(ng_conn_t *c, job_t *j) {
+static void park(ngb_qstate_t *q, job_t *j) {
     j->next = NULL;
-    if (c->park_tail) ((job_t *) c->park_tail)->next = j; else c->park_head = j;
-    c->park_tail = j;
+    if (q->park_tail) ((job_t *) q->park_tail)->next = j; else q->park_head = j;
+    q->park_tail = j;
 }
 
 /* The connection's query finished: reply, then its parked jobs in order
  * until one parks it again. */
 static void query_done(worker_t *wk, ng_conn_t *c, relay_query_t *q) {
     relay_core_query_done(q);
-    c->parked = false;
-    while (!c->parked && c->park_head) {
-        job_t *pj = (job_t *) c->park_head;
-        c->park_head = pj->next;
-        if (!c->park_head) c->park_tail = NULL;
+    ngb_qstate_t *s = c->q;
+    s->parked = false;
+    while (!s->parked && s->park_head) {
+        job_t *pj = (job_t *) s->park_head;
+        s->park_head = pj->next;
+        if (!s->park_head) s->park_tail = NULL;
         pj->next = NULL;
         if (!run_job(wk, pj)) free(pj);
     }
@@ -359,7 +361,7 @@ static void query_done(worker_t *wk, ng_conn_t *c, relay_query_t *q) {
 /* true: j was parked on its connection (the caller must not free it). */
 static bool run_job(worker_t *wk, job_t *j) {
     relay_conn_t *rc = j->conn ? &j->conn->base : NULL;
-    if ((j->type == J_MSG || j->type == J_CLOSE) && j->conn->parked) { park(j->conn, j); return true; }
+    if ((j->type == J_MSG || j->type == J_CLOSE) && j->conn->q && j->conn->q->parked) { park(j->conn->q, j); return true; }
     switch (j->type) {
     case J_OPEN: relay_core_on_open(rc); ngb_unref_later(rc); break;
     case J_MSG:
