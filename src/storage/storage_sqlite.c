@@ -655,6 +655,11 @@ static void sql_tagkey(sqlite3_context *ctx, int argc, sqlite3_value **argv) {
     sqlite3_result_blob(ctx, k, 8, SQLITE_TRANSIENT);
 }
 static void register_fns(sqlite3 *db) {
+    /* Plans never depend on bound values (query planner stability): without
+     * this, a cached statement whose LIMIT or range is a parameter
+     * (PS_Q_PROBE) is re-prepared on every rebind (sqlite3ExprIsInteger
+     * marks LIMIT ? reprepare-on-bind), which cost more than the probe. */
+    sqlite3_db_config(db, SQLITE_DBCONFIG_ENABLE_QPSG, 1, (int *) 0);
     sqlite3_create_function(db, "ng_tagkey", 1, SQLITE_UTF8 | SQLITE_DETERMINISTIC, NULL, sql_tagkey, NULL, NULL);
     sqlite3_create_function(db, "ng_tomb", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_tomb, NULL, NULL);
     sqlite3_create_function(db, "ng_touch", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_touch, NULL, NULL);
