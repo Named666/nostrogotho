@@ -137,4 +137,20 @@ check("no-kinds filter after NIP-62 vanish: nothing of the author's old events",
 got = q({"authors": [P.pk], "kinds": [1]})
 check("kinds filter after NIP-62 vanish: empty", got == [], len(got))
 r.stop()
+
+# --- the two JSON escapers --------------------------------------------------
+# crypto.c escapes for the id hash (must equal NIP-01 / JSON.stringify),
+# json_util for what the relay sends back (must decode to the same string).
+# Every control character, quote, backslash, slash, U+2028/2029, astral.
+r = Relay("")
+ws = WS(r.port)
+nasty = "".join(chr(c) for c in range(1, 32)) + '"\\/ \u2028\u2029 \U0001F600 \u00e9 end'
+evs = [K.ev(nasty + f" #{i}", 1, [["t", nasty]], now - i) for i in range(3)]
+oks_ = [ws.publish(e) for e in evs]
+check("escapers: events with every control char accepted (id hash agrees)", all(m and m[2] for m in oks_), oks_)
+got, _ = ws.req("esc", {"ids": [e["id"] for e in evs]})
+by = {g["id"]: g for g in got}
+check("escapers: content and tags come back byte-identical and verify",
+      len(by) == 3 and all(by[e["id"]]["content"] == e["content"] and by[e["id"]]["tags"] == e["tags"] and valid(by[e["id"]]) for e in evs))
+r.stop()
 sys.exit(summary())
