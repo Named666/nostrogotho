@@ -681,6 +681,12 @@ static void query_sender(const char *json, const event_t *event) {
  * and the caller must drop the subscription. */
 /* highest event seq the stored phase of the last REQ covered (0 = unknown) */
 static NG_THREAD_LOCAL int64_t query_snap_seq;
+/* Test hook (NG_TEST_QUERY_SLEEP_MS, read at init): REQs whose id starts
+ * with "ngtest-slow" sleep half before and half inside their read snapshot,
+ * so the tests can race live events, deletes and later messages with a
+ * stored phase deterministically (tests/test_query_offload.py). */
+static int test_sleep_ms;
+static void sleep_ms(int ms) { struct timespec ts = { ms / 1000, (long) (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
 
 /* One REQ / COUNT's stored phase and its results (see query_run). */
 struct relay_query {
@@ -775,7 +781,10 @@ static void query_run(relay_query_t *rq) {
         } else {
             /* a REQ reads one snapshot (all filters) and learns its highest seq */
             int64_t snap = 0;
+            bool slow = test_sleep_ms > 0 && strncmp(sub, "ngtest-slow", 11) == 0;
+            if (slow) sleep_ms(test_sleep_ms / 2);           /* test: registered, before the snapshot */
             bool rd = !do_count && storage_ctx->read_begin && storage_ctx->read_end && storage_ctx->read_begin(&snap);
+            if (slow) sleep_ms(test_sleep_ms - test_sleep_ms / 2);   /* test: inside the snapshot */
             st = storage_ctx->send_records(query_sender, sub, filters, count, do_count, &total_count, &more);
             if (rd) { storage_ctx->read_end(); query_snap_seq = snap; }
         }
@@ -1339,6 +1348,10 @@ void relay_core_configure(storage_context_t *storage) {
         if (!dedupe_ready) { dedupe_init(v ? (size_t) strtoull(v, NULL, 10) : 131072); dedupe_ready = true; }
     }
     storage_ctx = storage;
+    {
+        const char *t = getenv("NG_TEST_QUERY_SLEEP_MS");
+        test_sleep_ms = t ? atoi(t) : 0;
+    }
     nip_plugins_init(storage);
 }
 

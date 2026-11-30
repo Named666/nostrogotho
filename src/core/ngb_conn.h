@@ -24,6 +24,7 @@
 #define NGB_CONN_H_
 
 #include <stdbool.h>
+#include <stdint.h>
 #include "ngws/ngws.h"
 #include "platform/ng_atomic.h"
 #include "relay_conn_internal.h"
@@ -38,6 +39,11 @@ typedef struct {
     ngws_task_t task;               /* fail (at most once, holds a ref), then free */
     ng_atomic_int pending;
     ng_atomic_int out_buffered;     /* <= max_backpressure (< 2 GiB) */
+    /* worker thread only: a query of this connection runs on a query
+     * thread (ngb_workers.c); its later jobs wait here, in order */
+    void *park_head, *park_tail;
+    bool parked;
+    uint64_t qvtime;                /* query fair queuing: virtual finish of its last query (ns) */
 } ng_conn_t;
 
 /* The connection's I/O loop (ngb_outbox.c holds the server). */

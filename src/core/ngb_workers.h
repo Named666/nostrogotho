@@ -30,6 +30,10 @@
 /* Start n (1..RELAY_MAX_SHARDS) workers. batch_verify enables batch
  * Schnorr pre-verification of EVENT bursts. Returns the number started. */
 int ngb_workers_start(int n, bool batch_verify);
+/* Start n query threads (after the workers): the stored phase of every
+ * REQ / COUNT then runs on them, off the connections' workers
+ * (docs/FAIRNESS.md). 0 = inline on the workers. Returns the number started. */
+int ngb_workers_start_queries(int n);
 /* Workers running (shards 0..count-1). */
 int ngb_workers_count(void);
 /* Wake every worker, let it finish queued jobs, join it. */

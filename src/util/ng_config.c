@@ -77,7 +77,7 @@ bool ng_config_publish(const ng_config_t *cfg) {
 
 bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     bool changed = false;
-    KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(listen_backlog);
+    KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(query_threads); KEEP(listen_backlog);
     KEEP(conn_outbound_max); KEEP(total_outbound_max); KEEP(worker_queue_max);
     KEEP(writer_queue_max); KEEP(conn_pending_max); KEEP(read_pause); KEEP(stats_log_secs);
     KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire);
@@ -93,6 +93,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
 void ng_config_defaults(ng_config_t *cfg) {
     memset(cfg, 0, sizeof(*cfg));
     cfg->db_sync = NG_DB_SYNC_FULL;
+    cfg->query_threads = -1;
     cfg->conn_outbound_max = (size_t) 4 << 20;
     cfg->total_outbound_max = (size_t) 1 << 30;
     cfg->worker_queue_max = (size_t) 16 << 20;
@@ -255,6 +256,7 @@ static const cfg_key_t keys[] = {
     { "db_max_mb",          K_INT,     0, 1 << 30,                     F(db_max_mb) },
     { "io_threads",         K_THREADS, 1, NG_MAX_IO_LOOPS,             F(io_threads) },
     { "workers",            K_THREADS, 1, NG_MAX_WORKERS,              F(workers) },
+    { "query_threads",      K_INT,     0, NG_MAX_QUERY_THREADS,        F(query_threads) },
     { "listen_backlog",     K_BACKLOG, 1, (size_t) 1 << 20,            F(listen_backlog) },
     { "conn_outbound_max",  K_SIZE,    (size_t) 64 << 10,  (size_t) 1 << 32, F(conn_outbound_max) },
     { "total_outbound_max", K_SIZE,    (size_t) 256 << 10, (size_t) 1 << 40, F(total_outbound_max) },

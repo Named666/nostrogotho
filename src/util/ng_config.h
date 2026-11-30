@@ -24,6 +24,7 @@
 
 #define NG_MAX_IO_LOOPS 64      /* io_threads upper bound */
 #define NG_MAX_WORKERS  64      /* workers upper bound (== RELAY_MAX_SHARDS) */
+#define NG_MAX_QUERY_THREADS 256 /* query_threads upper bound */
 
 #define NG_MAX_FILTERS  64      /* max_filters upper bound (stack-sized index) */
 
@@ -171,6 +172,7 @@ typedef struct {
     int db_max_mb;              /* db_max_mb: database size cap in MiB (0 = unlimited); past it EVENT -> OK false "error: storage full" */
     int io_threads;             /* io_threads: 0 = auto */
     int workers;                /* workers: 0 = auto */
+    int query_threads;          /* query_threads: -1 = auto (= workers), 0 = queries inline on the workers */
     int listen_backlog;         /* listen_backlog: 0 = auto (somaxconn) */
     size_t conn_outbound_max;   /* conn_outbound_max: per-connection output budget */
     size_t total_outbound_max;  /* total_outbound_max: process-wide output budget */

@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "crypto.h"
 #include "ng_config.h"
@@ -15,7 +16,7 @@
 #include "relay_core.h"
 #include "relay_wire.h"
 
-enum { J_OPEN, J_MSG, J_CLOSE, J_BSET };
+enum { J_OPEN, J_MSG, J_CLOSE, J_BSET, J_QDONE };
 
 /* One committed batch's broadcasts, shared by every worker (one job per
  * worker per batch); the last worker to finish frees it. */
@@ -26,6 +27,8 @@ typedef struct job {
     int type;
     ng_conn_t *conn;
     bset_t *bset;
+    relay_query_t *query;       /* J_QDONE (and while on the query queue) */
+    uint64_t t_ns;              /* J_MSG: arrival (monotonic ns); on the query queue: fair-queuing tag */
     size_t len;
     char payload[];             /* J_MSG: NUL-terminated message */
 } job_t;
@@ -86,6 +89,15 @@ static void loop_flush_jobs(void *arg) {
     }
 }
 
+static uint64_t mono_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+static uint64_t thread_cpu_ns(void) {
+    struct timespec ts; clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+    return (uint64_t) ts.tv_sec * 1000000000ull + (uint64_t) ts.tv_nsec;
+}
+
 static size_t job_cost(const job_t *j) { return sizeof(job_t) + (j->type == J_MSG ? j->len + 1 : 0); }
 
 static job_t *job_new(int type, ng_conn_t *c, size_t extra) {
@@ -118,6 +130,7 @@ bool ngb_queue_message(ng_conn_t *c, const char *msg, size_t len) {
     if (!j) return false;
     ng_atomic_fetch_add_explicit(&c->pending, 1, NG_MO_RELAXED);
     memcpy(j->payload, msg, len); j->payload[len] = '\0'; j->len = len;
+    j->t_ns = mono_ns();
     relay_conn_retain(&c->base);
     loop_queue_job(ngb_conn_loop(c), c->base.shard, j);
     return true;
@@ -150,6 +163,7 @@ bool ngb_queue_message_direct(ng_conn_t *c, const char *msg, size_t len) {
     if (!j) return false;
     ng_atomic_fetch_add_explicit(&c->pending, 1, NG_MO_RELAXED);
     memcpy(j->payload, msg, len); j->payload[len] = '\0'; j->len = len;
+    j->t_ns = mono_ns();
     relay_conn_retain(&c->base);
     direct_queue(c, j);
     return true;
@@ -221,16 +235,134 @@ static void preverify_events(job_t *j) {
     if (n >= 2) ng_atomic_fetch_add_explicit(&stat_preverified, (unsigned long long) crypto_batch_verify(ps, pm, pp, n), NG_MO_RELAXED);
 }
 
+/* ------------------------------------------------------- query threads --
+ * The stored phase of REQ / COUNT runs here, not on the connection's worker
+ * (relay_core_set_query_offload): a worker never spends a long query's time
+ * while its other connections wait (docs/FAIRNESS.md). The connection is
+ * parked meanwhile: its later jobs wait on it, in order, and run after
+ * J_QDONE, so a connection has at most one query here at a time.
+ *
+ * Order: start-time fair queuing by connection. A query's tag is
+ * max(its REQ's arrival, the connection's virtual time); the free thread
+ * takes the smallest tag. After it runs, the connection's virtual time is
+ * tag + its CPU cost x threads (one connection's share is one thread). A
+ * light connection's tags stay its arrival times (FIFO, so a startup
+ * bundle is not round-robined behind everyone else's); a connection that
+ * just spent 300 ms queues its next query as if it arrived 300 ms x
+ * threads later, behind everyone who asked meanwhile. Idle relay: no
+ * effect (the queue is empty). */
+static struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    job_t **heap; size_t n, cap;           /* min-heap on t_ns */
+    pthread_t th[NG_MAX_QUERY_THREADS];
+    int threads, started;                  /* threads: cost multiplier, set before any starts */
+    bool stop;
+} qpool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, NULL, 0, 0, {0}, 0, 0, false };
+static NG_THREAD_LOCAL uint64_t cur_arrival;   /* worker: arrival of the J_MSG being run */
+
+static void heap_push(job_t *j) {               /* qpool.mu held, room checked */
+    size_t i = qpool.n++;
+    while (i && qpool.heap[(i - 1) / 2]->t_ns > j->t_ns) { qpool.heap[i] = qpool.heap[(i - 1) / 2]; i = (i - 1) / 2; }
+    qpool.heap[i] = j;
+}
+static job_t *heap_pop(void) {                  /* qpool.mu held, n > 0 */
+    job_t *top = qpool.heap[0], *last = qpool.heap[--qpool.n];
+    size_t i = 0;
+    for (;;) {
+        size_t c = 2 * i + 1;
+        if (c >= qpool.n) break;
+        if (c + 1 < qpool.n && qpool.heap[c + 1]->t_ns < qpool.heap[c]->t_ns) c++;
+        if (qpool.heap[c]->t_ns >= last->t_ns) break;
+        qpool.heap[i] = qpool.heap[c]; i = c;
+    }
+    if (qpool.n) qpool.heap[i] = last;
+    return top;
+}
+
+static bool query_offload(relay_conn_t *rc, relay_query_t *q) {
+    ng_conn_t *c = ngb_conn(rc);
+    job_t *j = job_new(J_QDONE, c, 0);
+    if (!j) return false;
+    j->query = q;
+    j->t_ns = cur_arrival > c->qvtime ? cur_arrival : c->qvtime;
+    pthread_mutex_lock(&qpool.mu);
+    if (qpool.n == qpool.cap) {
+        size_t nc = qpool.cap ? qpool.cap * 2 : 1024;
+        job_t **h = qpool.stop ? NULL : (job_t **) ng_realloc_array(qpool.heap, nc, sizeof(*h));
+        if (h) { qpool.heap = h; qpool.cap = nc; }
+    }
+    if (qpool.stop || qpool.n == qpool.cap) { pthread_mutex_unlock(&qpool.mu); free(j); return false; }   /* inline */
+    relay_conn_retain(rc);
+    c->parked = true;
+    heap_push(j);
+    pthread_mutex_unlock(&qpool.mu);
+    pthread_cond_signal(&qpool.cv);
+    return true;
+}
+
+static void *query_thread(void *arg) {
+#ifdef __linux__
+    char name[16]; snprintf(name, sizeof(name), "ng-query-%d", (int) (intptr_t) arg);
+    pthread_setname_np(pthread_self(), name);
+#else
+    (void) arg;
+#endif
+    storage_context_t *st = relay_core_storage();
+    if (st->thread_open && !st->thread_open(true)) fprintf(stderr, "query thread: no reader db\n");
+    for (;;) {
+        pthread_mutex_lock(&qpool.mu);
+        while (!qpool.n && !qpool.stop) pthread_cond_wait(&qpool.cv, &qpool.mu);
+        job_t *j = qpool.n ? heap_pop() : NULL;
+        pthread_mutex_unlock(&qpool.mu);
+        if (!j) break;                              /* stopping and drained */
+        uint64_t c0 = thread_cpu_ns();
+        relay_core_query_run(j->query);
+        j->conn->qvtime = j->t_ns + (thread_cpu_ns() - c0) * (uint64_t) qpool.threads;   /* read by the worker after J_QDONE */
+        ngb_outbox_flush_and_unref();               /* its rows reach the loop before the worker's EOSE */
+        direct_queue(j->conn, j);                   /* J_QDONE: back to the connection's worker */
+    }
+    ngb_outbox_thread_done();
+    if (st->thread_close) st->thread_close();
+    return NULL;
+}
+
 /* ------------------------------------------------------------ thread --- */
-static void run_job(worker_t *wk, job_t *j) {
+static bool run_job(worker_t *wk, job_t *j);
+
+static void park(ng_conn_t *c, job_t *j) {
+    j->next = NULL;
+    if (c->park_tail) ((job_t *) c->park_tail)->next = j; else c->park_head = j;
+    c->park_tail = j;
+}
+
+/* The connection's query finished: reply, then its parked jobs in order
+ * until one parks it again. */
+static void query_done(worker_t *wk, ng_conn_t *c, relay_query_t *q) {
+    relay_core_query_done(q);
+    c->parked = false;
+    while (!c->parked && c->park_head) {
+        job_t *pj = (job_t *) c->park_head;
+        c->park_head = pj->next;
+        if (!c->park_head) c->park_tail = NULL;
+        pj->next = NULL;
+        if (!run_job(wk, pj)) free(pj);
+    }
+}
+
+/* true: j was parked on its connection (the caller must not free it). */
+static bool run_job(worker_t *wk, job_t *j) {
     relay_conn_t *rc = j->conn ? &j->conn->base : NULL;
+    if ((j->type == J_MSG || j->type == J_CLOSE) && j->conn->parked) { park(j->conn, j); return true; }
     switch (j->type) {
     case J_OPEN: relay_core_on_open(rc); ngb_unref_later(rc); break;
     case J_MSG:
+        cur_arrival = j->t_ns;
         if (rc->core_open && !ng_atomic_load(&rc->closed)) relay_core_on_message(rc, j->payload, j->len);
         ng_atomic_fetch_sub_explicit(&j->conn->pending, 1, NG_MO_RELAXED);
         ngb_unref_later(rc); break;
     case J_CLOSE: if (rc->core_open) relay_core_on_close(rc); ngb_unref_later(rc); break;
+    case J_QDONE: query_done(wk, j->conn, j->query); ngb_unref_later(rc); break;
     case J_BSET:
         for (int i = 0; i < j->bset->n; i++) {
             relay_core_broadcast_shard(wk->idx, j->bset->b[i]);
@@ -244,6 +376,7 @@ static void run_job(worker_t *wk, job_t *j) {
             left < drained_below && ng_atomic_exchange(&wk->want_drained, false))
             drained_hook(wk->idx);
     }
+    return false;
 }
 
 void ngb_workers_on_drained(void (*fn)(int w), size_t below) { drained_hook = fn; drained_below = below; }
@@ -267,8 +400,7 @@ static void *worker_thread(void *arg) {
         if (batch_verify) preverify_events(j);
         while (j) {
             job_t *next = j->next;
-            run_job(wk, j);
-            free(j);
+            if (!run_job(wk, j)) free(j);
             j = next;
         }
         ngb_outbox_flush_and_unref();
@@ -282,6 +414,17 @@ static void *worker_thread(void *arg) {
 }
 
 int ngb_workers_count(void) { return n_workers; }
+
+int ngb_workers_start_queries(int n) {
+    if (n > NG_MAX_QUERY_THREADS) n = NG_MAX_QUERY_THREADS;
+    qpool.stop = false;
+    qpool.threads = n;                          /* before any thread reads it */
+    int started = 0;
+    while (started < n && pthread_create(&qpool.th[started], NULL, query_thread, (void *) (intptr_t) started) == 0) started++;
+    qpool.started = started;
+    if (started) relay_core_set_query_offload(query_offload);
+    return started;
+}
 
 int ngb_workers_start(int n, bool bv) {
     if (n < 1) n = 1;
@@ -299,6 +442,15 @@ int ngb_workers_start(int n, bool bv) {
 }
 
 void ngb_workers_stop(void) {
+    /* query threads first: they drain their queue and hand every J_QDONE
+     * to a worker, which still runs it below */
+    pthread_mutex_lock(&qpool.mu);
+    qpool.stop = true;
+    pthread_cond_broadcast(&qpool.cv);
+    pthread_mutex_unlock(&qpool.mu);
+    for (int i = 0; i < qpool.started; i++) pthread_join(qpool.th[i], NULL);
+    qpool.started = 0;
+    free(qpool.heap); qpool.heap = NULL; qpool.cap = 0;
     ng_atomic_store(&stopping, true);
     for (int i = 0; i < n_workers; i++) {
         pthread_mutex_lock(&workers[i].mu);

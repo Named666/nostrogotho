@@ -82,6 +82,7 @@ static ng_config_t opt;
 /* ---------------------------------------------------------------- state -- */
 static ngws_server_t *srv;              /* set once in server_run */
 static int n_shards = 1;                /* workers running; immutable while loops run */
+static int n_query;                     /* query threads running (0: queries inline on the workers) */
 static ng_atomic_ullong next_conn_id = { 1 };   /* round-robin shard assignment */
 static ng_atomic_llong stat_open_conns;
 static ng_atomic_ullong stat_shed_loop, stat_shed_core, stat_read_paused;
@@ -340,8 +341,8 @@ static void stats_log(void) {
  * which is the kernel's pick for --port 0. */
 static struct { int loops, backlog; } listen_info;
 static void on_listen(int port) {
-    fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d writer=1 backlog=%d\n",
-            port, listen_info.loops, n_shards, listen_info.backlog);
+    fprintf(stderr, "nostrogotho (ngws) listening on :%d  io_loops=%d workers=%d query=%d writer=1 backlog=%d\n",
+            port, listen_info.loops, n_shards, n_query, listen_info.backlog);
 }
 
 static long usable_cpus(void) {
@@ -372,6 +373,7 @@ bool server_run(int port) {
     n_io_loops = n_loops;
     ngb_workers_on_drained(on_worker_drained, opt.worker_queue_max / 2);
     n_shards = ngb_workers_start(n_workers, !(bv && strcmp(bv, "0") == 0));
+    n_query = n_shards > 0 ? ngb_workers_start_queries(env_int("NG_QUERY_THREADS", opt.query_threads < 0 ? n_shards : opt.query_threads)) : 0;
     if (opt.stats_log_secs > 0) ngb_writer_set_periodic(stats_log, opt.stats_log_secs);
     bool ok = n_shards > 0 && ngb_writer_start(opt.writer_queue_max);
     if (!ok) fprintf(stderr, "server: could not start worker/writer threads\n");
