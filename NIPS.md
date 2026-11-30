@@ -9,7 +9,7 @@ Scope decision (owner, 2026-11-10 13:08 CST): implement everything below **excep
 
 ## Final status (2026-11-10, branch `usockets`, local only, not pushed)
 
-Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
+Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. (Later: NIP-77 was implemented as an opt-in, `sync_enabled = 1`, off by default.) The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
 
 | Item | Status | Commit(s) | Notes / remaining |
 |---|---|---|---|

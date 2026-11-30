@@ -1,6 +1,13 @@
 # NOSTR Compatibility & Feature Completeness
 
 > **Status:** Living document — one section per implemented NIP.
+>
+> **Paths (2026-11-29):** sections written before the relayout name
+> `server.c` / `storage.c`. That code now lives in `src/core/relay_core.c`
+> (dispatch, `query_events`, `query_sender`, EOSE), `src/core/backend_ngws.c`
+> (threads, HTTP / NIP-11 serving) and `src/storage/` (`storage_sqlite.c`,
+> `storage_write.c`, `storage_read.c`, `storage_query.c`). The current
+> as-built map is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 > Each NIP is audited by comparing `src/nips/nip<X>.c` against the reference
 > specification in `thirdparty/nips/<X>.md`.
 >
@@ -158,14 +165,14 @@
 
 ## NIP-67 — EOSE Completeness Hint
 
-**Reference:** `thirdparty/nips/67.md` · **Implementation:** `src/nips/nip67.c`
+**Reference:** `thirdparty/nips/67.md` · **Implementation:** `src/core/relay_core.c` (EOSE), `src/storage/storage_read.c` (the `more` probe)
 
 ### What is implemented ✅
 
-- **`nip67_build_eose_response(_ex)`** — now emits plain NIP-01 `["EOSE", sub_id]`; the former non-standard hint array was removed.
-- **Integration** — `server.c` `query_events()` calls it after the initial
-  query, with `has_more` computed by the storage layer (`send_records` fills
-  it).
+- **EOSE hints** — `["EOSE", sub, [hints]]`: `more` when a filter hit its
+  effective limit (storage reads `LIMIT n+1`) or the reply byte budget dropped
+  rows; `finish` when neither, unless a filter asked for `limit: 0`; `auth`
+  when a plugin withheld rows behind an AUTH challenge.
 - **`auth` hint** — when an unauthenticated client REQs gift-wrap kinds
   (1059/21059), the relay sends a fresh `["AUTH", challenge]` (via
   `nip42_open_challenge`) followed by `EOSE` with the `auth` hint, meeting the
