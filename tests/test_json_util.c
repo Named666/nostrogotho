@@ -326,7 +326,7 @@ static void test_escape_fast_path(void) {
                 memset(&ev, 0, sizeof ev);
                 strcpy(ev.id, "ab"); strcpy(ev.pubkey, "cd"); strcpy(ev.sig, "ef");
                 ev.created_at = -5; ev.kind = 0;
-                char *content = (char *) malloc(len + 1);
+                char content[32];
                 memcpy(content, in, len + 1);
                 ev.content = content; ev.content_len = len;
                 json_builder_start(&b);
@@ -337,7 +337,6 @@ static void test_escape_fast_path(void) {
                 if (!r || strcmp(r, want) != 0) { if (fails < 3) printf("  got %s\n  want %s\n", r ? r : "(null)", want); fails++; }
                 if (r && strlen(r) - 2 != json_serialized_event_size(&ev)) fails++;
                 json_builder_free(&b);
-                free(content);
             }
     json_builder_t b;
     json_builder_start(&b);
