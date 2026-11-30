@@ -26,7 +26,7 @@ static void limits_defaults(ng_limits_t *l) {
     snprintf(l->tag_index, sizeof(l->tag_index), "%s", "memory");
     l->tag_index_memory_mb = 0;
     l->tag_index_snapshot_secs = 300;
-    l->query_cache_mb = 16;
+    l->query_cache_mb = 0;          /* off: no measured gain on the realistic workload (docs/PERF-REFACTOR.md 7) */
     l->query_cache_ttl = 30;
     l->sync_enabled = 0;
     l->sync_max_sessions = 4;

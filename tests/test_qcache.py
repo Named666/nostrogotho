@@ -19,7 +19,7 @@ def stats(r):
 
 now = int(time.time())
 A = [Key() for _ in range(5)]
-r = Relay("")
+r = Relay("query_cache_mb = 16\n")
 ws, ws2 = WS(r.port), WS(r.port)
 evs = [A[i % 5].ev(f"note {i}", 1, [], now - 1000 + i) for i in range(120)]
 for e in evs:
@@ -93,7 +93,7 @@ check("hits + coalesced = 16 (c, d + 14 of the 16 concurrent), misses = 9", st a
 print("  stats:", st)
 
 # viewer isolation: AUTH-ed viewers bypass; anonymous never see gift wraps
-r = Relay("nip42 = 1\n")
+r = Relay("nip42 = 1\nquery_cache_mb = 16\n")
 anon, authed, pub = WS(r.port), WS(r.port), WS(r.port)
 me = Key()
 wrap = Key().ev("wrap", 1059, [["p", me.pk]], now)
@@ -121,7 +121,7 @@ check("1 MB cache: evictions happen and bytes stay <= 1 MiB", st and st["evictio
 check("a repeated reply over 1/64 of the cache (~80 KB) is not admitted", st and st["big"] == 1, st)
 
 # live counters: stats_log_secs
-r = Relay("stats_log_secs = 1\n")
+r = Relay("stats_log_secs = 1\nquery_cache_mb = 16\n")
 w = WS(r.port)
 for i in range(3): w.req(f"l{i}", {"kinds": [1], "limit": 3})
 stats = lambda: re.findall(r"stats: conns=(\d+) .*qcache_hits=(\d+) .*qcache_misses=(\d+) qcache_cold=(\d+)", r.logtext())
@@ -129,7 +129,7 @@ m = until(stats, 10, ok=lambda v: v and v[-1][1:] == ("1", "1", "1"))
 check("stats_log_secs = 1: live stats line with the cache counters (1 cold, 1 miss, 1 hit)",
       m and m[-1][1:] == ("1", "1", "1") and int(m[-1][0]) >= 1, m[-1:] if m else r.logtext()[-300:])
 r.stop()
-r = Relay("")
+r = Relay("query_cache_mb = 16\n")
 w = WS(r.port); w.req("a", F); time.sleep(1.5); r.stop()
 check("stats_log_secs default 0: no live stats line", "stats: " not in r.logtext())
 

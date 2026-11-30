@@ -87,7 +87,7 @@ check("duplicate keys: same OK verdicts with and without batch pre-verify",
       verdicts["1"] == verdicts["0"], (verdicts["1"], verdicts["0"]))
 
 # --- id fast paths: case and length ------------------------------------------
-r = Relay("")
+r = Relay("query_cache_mb = 16\n")   # the qcache wrong cases below need the cache on (default off)
 ws = WS(r.port)
 e = K.ev("case", 1, [], now)
 assert ws.publish(e)[2]
