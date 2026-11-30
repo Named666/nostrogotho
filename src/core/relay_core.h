@@ -96,6 +96,18 @@ void relay_core_set_fetcher(relay_fetch_fn fn);
 /* Max bytes of stored events one REQ may queue (0 = unlimited); results
  * past it are dropped, EOSE still follows. */
 void relay_core_set_query_bytes_max(size_t n);
+/* Stored phase of REQ / COUNT off the shard thread (docs/FAIRNESS.md).
+ * When set, the core hands each query to fn on the connection's shard
+ * thread; true = taken: the backend must then call relay_core_query_run(q)
+ * on any thread with a read connection (thread_open), and afterwards
+ * relay_core_query_done(q) on the connection's shard thread, before
+ * running any later message or the close of that connection. false = the
+ * core runs it inline. NULL = always inline. */
+typedef struct relay_query relay_query_t;
+typedef bool (*relay_query_offload_fn)(relay_conn_t *conn, relay_query_t *q);
+void relay_core_set_query_offload(relay_query_offload_fn fn);
+void relay_core_query_run(relay_query_t *q);
+void relay_core_query_done(relay_query_t *q);
 
 nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t *event);
 /* Writer: after a batch commits (or rolls back with r->accepted cleared),

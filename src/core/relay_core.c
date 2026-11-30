@@ -67,6 +67,12 @@ typedef struct subscription {
     sub_entry_t *entries; size_t entries_count;   /* index entries */
     uint64_t gen;                                 /* last broadcast delivered */
     int64_t hist_seq;                             /* handoff: live events with seq <= this are in its history (0 = none) */
+    /* Offloaded stored phase (relay_core_set_query_offload): while pending,
+     * live matches are held here and sent after EOSE (seq <= the query's
+     * snapshot dropped: already in its history). */
+    struct held_ev { relay_body_t *body; int64_t seq; } *held;
+    uint32_t n_held, cap_held;
+    uint8_t pending, held_over;
     struct subscription *shard_prev, *shard_next; /* shard-wide list */
     struct subscription *conn_next;               /* per-connection list */
 } subscription_t;
@@ -419,6 +425,8 @@ static void handoff_forget(int shard, subscription_t *s) {
 }
 
 static void subscription_free(subscription_t *s) {
+    for (uint32_t i = 0; i < s->n_held; i++) relay_body_release(s->held[i].body);
+    free(s->held);
     for (size_t i = 0; i < s->filters_count; i++) filter_release(&s->filters[i]);
     free(s->filters); free(s->id); free(s->id_json); free(s->entries); free(s);
 }
@@ -555,10 +563,23 @@ void relay_bcast_free(relay_bcast_t *b) {
     free(b);
 }
 
+#define HELD_MAX 4096                   /* live matches held per pending subscription */
 static void deliver(shard_index_t *ix, subscription_t *s, const relay_bcast_t *b) {
     s->gen = ix->gen;                           /* at most once per subscription */
     if (ix->n_pend && s->hist_seq && b->seq && b->seq <= s->hist_seq) return;   /* already in its history */
     if (!plugins_can_deliver(&b->ev, s->connection)) return;
+    if (s->pending) {                           /* stored phase still running: after its EOSE */
+        if (s->held_over) return;
+        if (s->n_held == s->cap_held) {
+            uint32_t nc = s->cap_held ? s->cap_held * 2 : 8;
+            struct held_ev *v = nc <= HELD_MAX ? (struct held_ev *) realloc(s->held, nc * sizeof(*v)) : NULL;
+            if (!v) { s->held_over = 1; return; }
+            s->held = v; s->cap_held = nc;
+        }
+        relay_body_retain(b->body, 1);
+        s->held[s->n_held].body = b->body; s->held[s->n_held++].seq = b->seq;
+        return;
+    }
     relay_conn_send_event(s->connection, s->id_json, s->id_json_len, b->body);
 }
 
@@ -661,8 +682,26 @@ static void query_sender(const char *json, const event_t *event) {
 /* highest event seq the stored phase of the last REQ covered (0 = unknown) */
 static NG_THREAD_LOCAL int64_t query_snap_seq;
 
-static bool query_events(relay_conn_t *connection, const char *sub,
-                         filter_t *filters, size_t count, bool do_count) {
+/* One REQ / COUNT's stored phase and its results (see query_run). */
+struct relay_query {
+    relay_conn_t *conn;
+    const char *sub;
+    filter_t *filters; size_t count;
+    bool do_count;
+    subscription_t *s;                 /* REQ: the pending subscription (owns filters) */
+    ng_status_t st;
+    int total_count;
+    bool more, have_hll, fetching, withheld, bytes_dropped, render_failed;
+    int64_t snap_seq;
+    uint8_t hll[256];
+};
+
+static void query_run(relay_query_t *rq) {
+    relay_conn_t *connection = rq->conn;
+    const char *sub = rq->sub;
+    filter_t *filters = rq->filters;
+    size_t count = rq->count;
+    bool do_count = rq->do_count;
     query_snap_seq = 0;
     int total_count = 0;
     bool more = false;
@@ -671,7 +710,7 @@ static bool query_events(relay_conn_t *connection, const char *sub,
     query_bytes_dropped = false;
     query_render_failed = false;
     query_withheld = false;
-    uint8_t hll[256];
+    uint8_t *hll = rq->hll;
     bool have_hll = false;
     int hll_offset = do_count && storage_ctx->count_hll ? plugins_count_hll_offset(filters, count) : -1;
     bool use_hll = hll_offset >= 0 && count == 1;
@@ -762,6 +801,24 @@ static bool query_events(relay_conn_t *connection, const char *sub,
         }
     }
     query_connection = NULL;
+    rq->st = st; rq->total_count = total_count; rq->more = more; rq->have_hll = have_hll;
+    rq->fetching = fetching; rq->snap_seq = query_snap_seq; rq->withheld = query_withheld;
+    rq->bytes_dropped = query_bytes_dropped; rq->render_failed = query_render_failed;
+}
+
+/* The reply after the stored phase (the connection's shard thread): CLOSED
+ * on failure, else COUNT or EOSE with the NIP-67 hints. false = CLOSED was
+ * sent (the caller drops the subscription). */
+static bool query_finish(relay_query_t *rq) {
+    relay_conn_t *connection = rq->conn;
+    const char *sub = rq->sub;
+    filter_t *filters = rq->filters;
+    size_t count = rq->count;
+    bool do_count = rq->do_count;
+    ng_status_t st = rq->st;
+    int total_count = rq->total_count;
+    bool more = rq->more, have_hll = rq->have_hll, fetching = rq->fetching;
+    const uint8_t *hll = rq->hll;
     if (st != NG_OK) {
         nip_plugin_send_status(connection, "CLOSED", sub, false,
             st == NG_E_TOOBIG ? "error: query too complex (see NIP-11 limitation)"
@@ -794,11 +851,11 @@ static bool query_events(relay_conn_t *connection, const char *sub,
          * it) or the reply byte budget dropped rows. "finish": neither, and
          * no filter asked for limit 0 (live only). */
         bool auth = false;
-        for (nip_plugin_t *plugin = query_withheld ? nip_plugins() : NULL; plugin; plugin = plugin->next)
+        for (nip_plugin_t *plugin = rq->withheld ? nip_plugins() : NULL; plugin; plugin = plugin->next)
             if (plugin->eose_auth_hint && plugin->eose_auth_hint(connection, filters, count, plugin->ctx)) { auth = true; break; }
         bool live_only = false;
         for (size_t i = 0; i < count; i++) if (filters[i].limit_set && filters[i].limit == 0) live_only = true;
-        more = more || query_bytes_dropped;
+        more = more || rq->bytes_dropped;
         {
             json_builder_t builder;
             json_builder_start(&builder);
@@ -807,14 +864,14 @@ static bool query_events(relay_conn_t *connection, const char *sub,
             json_builder_start_array(&builder);
             if (auth) json_builder_append_string(&builder, "auth");
             if (more) json_builder_append_string(&builder, "more");
-            else if (!live_only && !query_render_failed && !fetching) json_builder_append_string(&builder, "finish");
+            else if (!live_only && !rq->render_failed && !fetching) json_builder_append_string(&builder, "finish");
             json_builder_end_array(&builder);
             const char *j = json_builder_finish(&builder);
             response = j ? string_dup(j) : NULL;
             json_builder_free(&builder);
         }
     }
-    if (query_render_failed)
+    if (rq->render_failed)
         nip_plugin_send_json(connection, "[\"NOTICE\",\"error: some stored events could not be sent (out of memory)\"]");
     if (response) {
         nip_plugin_send_json(connection, response);
@@ -903,6 +960,7 @@ static void release_filters(filter_t *filters, size_t n) {
     free(filters);
 }
 
+static void query_start(relay_query_t *rq);
 static ng_atomic_ullong ctr_req, ctr_count;
 static void handle_req(relay_conn_t *connection, json_value_t *values, size_t count, bool do_count) {
     ng_atomic_fetch_add_explicit(do_count ? &ctr_count : &ctr_req, 1, NG_MO_RELAXED);
@@ -929,8 +987,14 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
         nip_plugin_send_status(connection, "CLOSED", sub, false, reason); return;
     }
     if (do_count) {
-        (void) query_events(connection, sub, filters, filter_count, true);
-        release_filters(filters, filter_count);
+        relay_query_t *rq = (relay_query_t *) calloc(1, sizeof(*rq));
+        char *sub_copy = rq ? string_dup(sub) : NULL;
+        if (!sub_copy) {
+            free(rq); release_filters(filters, filter_count);
+            nip_plugin_send_status(connection, "CLOSED", sub, false, "error: server unavailable"); return;
+        }
+        rq->conn = connection; rq->sub = sub_copy; rq->filters = filters; rq->count = filter_count; rq->do_count = true;
+        query_start(rq);
         return;
     }
     int others = 0;
@@ -970,10 +1034,74 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
     s->shard_next = shard_subs[shard];
     if (s->shard_next) s->shard_next->shard_prev = s;
     shard_subs[shard] = s;
-    if (!query_events(connection, sub, filters, filter_count, false))
-        remove_subscriptions(connection, sub);          /* CLOSED was sent */
-    else handoff_arm(shard, s, query_snap_seq);
+    relay_query_t *rq = (relay_query_t *) calloc(1, sizeof(*rq));
+    if (!rq) {
+        remove_subscriptions(connection, sub);
+        nip_plugin_send_status(connection, "CLOSED", sub, false, "error: server unavailable"); return;
+    }
+    rq->conn = connection; rq->sub = s->id; rq->filters = filters; rq->count = filter_count; rq->s = s;
+    query_start(rq);
 }
+
+/* ---- stored phase off the shard thread ---------------------------------
+ * With an offload hook (the ngws backend's query threads) the shard thread
+ * registers the subscription as pending and hands the stored phase over;
+ * it keeps serving its other connections meanwhile (one slow REQ no longer
+ * stalls every connection pinned to the same worker: docs/FAIRNESS.md).
+ * The backend runs relay_core_query_run on another thread and then
+ * relay_core_query_done back on the shard thread; the connection's later
+ * messages wait for that (per-connection order is unchanged). Live matches
+ * of a pending subscription are held and sent after its EOSE, minus those
+ * the stored phase already returned (seq <= its snapshot). */
+static relay_query_offload_fn query_offload;
+void relay_core_set_query_offload(relay_query_offload_fn fn) { query_offload = fn; }
+
+/* Drop subscription s of its connection (s->id is freed with it). */
+static void remove_subscription(relay_conn_t *connection, subscription_t *s) {
+    subscription_t **link = (subscription_t **) &connection->subs;
+    while (*link && *link != s) link = &(*link)->conn_next;
+    if (!*link) return;
+    *link = s->conn_next;
+    shard_unlink(connection->shard, s);
+    subscription_free(s);
+}
+
+static void query_complete(relay_query_t *rq) {
+    subscription_t *s = rq->s;
+    relay_conn_t *connection = rq->conn;
+    if (s) s->pending = 0;
+    if (s && s->held_over) {
+        nip_plugin_send_status(connection, "CLOSED", s->id, false,
+                               "error: too many live events while the stored ones loaded, subscribe again");
+        remove_subscription(connection, s);
+    } else if (!query_finish(rq)) {
+        if (s) remove_subscription(connection, s);          /* CLOSED was sent */
+    } else if (s) {
+        for (uint32_t i = 0; i < s->n_held; i++)
+            if (!(s->held[i].seq && rq->snap_seq && s->held[i].seq <= rq->snap_seq))
+                relay_conn_send_event(connection, s->id_json, s->id_json_len, s->held[i].body);
+        relay_conn_commit_bodies();
+        for (uint32_t i = 0; i < s->n_held; i++) relay_body_release(s->held[i].body);
+        free(s->held); s->held = NULL; s->n_held = s->cap_held = 0;
+        handoff_arm(connection->shard, s, rq->snap_seq);
+    }
+    if (!s) { release_filters(rq->filters, rq->count); free((char *) rq->sub); }
+    free(rq);
+}
+
+static void query_start(relay_query_t *rq) {
+    if (rq->s) rq->s->pending = 1;
+    if (query_offload && query_offload(rq->conn, rq)) return;
+    if (rq->s) rq->s->pending = 0;
+    query_run(rq);
+    query_complete(rq);
+}
+
+void relay_core_query_run(relay_query_t *rq) {
+    if (ng_atomic_load_explicit(&rq->conn->closed, NG_MO_RELAXED)) return;   /* gone: st NG_OK, no rows */
+    query_run(rq);
+}
+void relay_core_query_done(relay_query_t *rq) { query_complete(rq); }
 
 nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t *event) {
     if (storage_ctx && storage_ctx->put_seq) storage_ctx->put_seq(0);
