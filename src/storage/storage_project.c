@@ -32,7 +32,7 @@
 #include "storage_internal.h"
 #include "hex.h"
 
-#define PJ_VERSION 1
+#define PJ_VERSION 2
 #define PJ_KINDS "1, 3, 6, 7, 16, 10002"
 #define PJ_MAX_RELAYS_PER_LIST 32       /* NIP-65 / kind-3 hint rows taken per event */
 
@@ -138,13 +138,63 @@ static bool step_ok(sqlite3_stmt *st) {
     return false;
 }
 
-static bool relay_id_of(jstr_t urltok, int64_t now, int64_t *rid) {
-    char raw[256], canon[256];
-    size_t n = sizeof(raw) - 1;
-    if (urltok.len >= sizeof(raw) || !jl_unescape(urltok, raw, &n)) return false;
-    raw[n] = '\0';
-    if (!storage_relay_url_canon(raw, canon, sizeof canon)) return false;
-    return ngdb_relay_source_ensure(canon, now, rid) == NG_OK;
+static bool relay_url(jstr_t token, char canon[256]) {
+    /* JSON may use six input bytes for one URL character (a Unicode escape). */
+    char raw[256 * 6 + 2];
+    size_t len;
+    if (token.len > sizeof raw || !jl_unescape(token, raw, &len) || len >= 256 || memchr(raw, 0, len)) return false;
+    raw[len] = '\0';
+    return storage_relay_url_canon(raw, canon, 256);
+}
+
+static int nip65_relay(jstr_t tag, char canon[256]) {
+    jstr_t el[4];
+    int n = tag_elems(tag, el);
+    if (n < 2 || !jl_tok_eq(el[0], "r") || !relay_url(el[1], canon)) return 0;
+    if (n == 2) return DIR_BOTH;
+    if (jl_tok_eq(el[2], "write")) return DIR_WRITE;
+    if (jl_tok_eq(el[2], "read")) return DIR_READ;
+    return 0;
+}
+
+static uint64_t outbox_matches(jstr_t tags, const char *const *urls, int count) {
+    uint64_t matches = 0;
+    jstr_t tag;
+    for (size_t off = 0; (off = jl_next(tags, off, NULL, &tag)) != 0; ) {
+        jstr_t name;
+        if (jl_next(tag, 0, NULL, &name) && jl_tok_eq(name, "h")) return 0; /* group-scoped list */
+        char canon[256];
+        if (!(nip65_relay(tag, canon) & DIR_WRITE)) continue;
+        for (int i = 0; i < count; i++)
+            if (urls[i] && !strcmp(canon, urls[i])) matches |= UINT64_C(1) << i;
+    }
+    return matches;
+}
+
+/* Projections may be disabled, behind the writer, or capped after 32
+ * relays. Only the stored winner distinguishes absence from an empty list. */
+ng_status_t ngdb_author_outbox(const char *pubkey, char winner[65], const char *const *urls, int count, uint64_t *matches) {
+    uint8_t pk[32];
+    if (!pubkey || !hex_decode(pubkey, 32, pk) || count < 0 || count > 64 || (count && (!urls || !matches))) return NG_E_INVALID;
+    if (matches) *matches = 0;
+    sqlite3_stmt *st = ngdb_ps(PS_AUTHOR_OUTBOX);
+    if (!st || sqlite3_bind_blob(st, 1, pk, sizeof pk, SQLITE_STATIC) != SQLITE_OK ||
+        sqlite3_bind_int(st, 2, count) != SQLITE_OK) return NG_E_IO;
+    int rc = sqlite3_step(st);
+    ng_status_t status = NG_E_IO;
+    if (rc == SQLITE_DONE || (rc == SQLITE_ROW && sqlite3_column_int(st, 2))) {
+        status = NG_E_UNKNOWN;
+    } else if (rc == SQLITE_ROW) {
+        const uint8_t *id = sqlite3_column_blob(st, 0);
+        const char *tags = count ? (const char *) sqlite3_column_text(st, 1) : NULL;
+        if (id && sqlite3_column_bytes(st, 0) == 32 && (!count || tags)) {
+            if (winner) hex_encode(id, 32, winner);
+            if (count) *matches = outbox_matches(jl_str_n(tags, (size_t) sqlite3_column_bytes(st, 1)), urls, count);
+            status = NG_OK;
+        }
+    }
+    sqlite3_reset(st);
+    return status;
 }
 
 static bool ar_add(const uint8_t pk[32], int64_t rid, int dir, int evk, const uint8_t eid[32], int64_t at) {
@@ -179,15 +229,14 @@ static bool by_pubkey(int ps, const uint8_t pk[32], int evk) {
 
 static bool apply_nip65(const uint8_t pk[32], const uint8_t eid[32], int64_t at, jstr_t tags) {
     if (!by_pubkey(PS_PJ_AR_CLEAR, pk, EV_NIP65)) return false;
-    jstr_t tag, el[4];
+    jstr_t tag;
     int taken = 0;
     for (size_t o = 0; taken < PJ_MAX_RELAYS_PER_LIST && (o = jl_next(tags, o, NULL, &tag)) != 0; ) {
-        int k = tag_elems(tag, el);
-        if (k < 2 || !jl_tok_eq(el[0], "r")) continue;
-        int dir = DIR_BOTH;
-        if (k >= 3) { if (jl_tok_eq(el[2], "read")) dir = DIR_READ; else if (jl_tok_eq(el[2], "write")) dir = DIR_WRITE; }
+        char canon[256];
+        int dir = nip65_relay(tag, canon);
+        if (!dir) continue;
         int64_t rid;
-        if (!relay_id_of(el[1], at, &rid)) continue;          /* not a ws(s):// URL: ignored */
+        if (ngdb_relay_source_ensure(canon, at, &rid) != NG_OK) return false;
         if (!ar_add(pk, rid, dir, EV_NIP65, eid, at)) return false;
         taken++;
     }
@@ -210,8 +259,8 @@ static bool apply_follows(const uint8_t pk[32], const uint8_t eid[32], int64_t a
         if (!step_ok(st)) return false;
         n++;
         /* legacy relay hint: where the followed author may be read */
-        int64_t rid;
-        if (k >= 3 && el[2].len > 2 && hints < PJ_MAX_RELAYS_PER_LIST && relay_id_of(el[2], at, &rid)) {
+        int64_t rid; char canon[256];
+        if (k >= 3 && hints < PJ_MAX_RELAYS_PER_LIST && relay_url(el[2], canon) && ngdb_relay_source_ensure(canon, at, &rid) == NG_OK) {
             if (!ar_add(f, rid, DIR_WRITE, EV_KIND3, eid, at)) return false;
             hints++;
         }

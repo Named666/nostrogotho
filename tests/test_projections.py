@@ -38,7 +38,7 @@ def pub(e):
     m = ws.publish(e); assert m and m[0] == "OK" and m[2], m; return e
 
 rl = pub(A.ev("", 10002, [["r", "ws://r1.example"], ["r", "wss://R2.example/", "read"], ["r", "ws://r3.example", "write"],
-                         ["r", "https://not-a-relay"]], now))
+                         ["r", "https://not-a-relay"], ["r", "ws://wrong.example", "other"]], now))
 k3 = pub(A.ev("", 3, [["p", B.pk, "ws://hint.example"], ["p", C.pk], ["p", "zz"]], now))
 n1 = pub(B.ev("note", 1, [], now + 1))
 c1 = pub(C.ev("reply", 1, [["e", n1["id"], "", "root"], ["e", n1["id"], "", "reply"]], now + 2))
@@ -50,7 +50,7 @@ check("projector caught up", settle(r.db))
 s = snap(r.db)
 check("follow edges from kind 3", [(f, t) for f, t, _ in s["follow"]] == sorted([(A.pk, B.pk), (A.pk, C.pk)]), s["follow"])
 nip65 = sorted((u, d) for p, u, d, k, _ in s["ar"] if p == A.pk and k == 1)
-check("NIP-65 read/write/both rows, URLs canonical, non-relay ignored",
+check("NIP-65 read/write/both rows, URLs canonical, invalid URL and unknown marker ignored",
       nip65 == sorted([("ws://r1.example", 3), ("wss://r2.example", 1), ("ws://r3.example", 2)]), nip65)
 hint = [(p, u, k) for p, u, d, k, _ in s["ar"] if k == 2]
 check("kind-3 relay hint for the followed author", hint == [(B.pk, "ws://hint.example", 2)], hint)

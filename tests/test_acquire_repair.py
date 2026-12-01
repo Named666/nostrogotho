@@ -9,6 +9,7 @@ offers its DMs to the anonymous acquirer)."""
 import os, re, sqlite3, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary
+from fakeup import Upstream
 
 k = Key()
 now = int(time.time())
@@ -33,7 +34,8 @@ def published(up, ev):
 up = Relay("sync_enabled = 1\n")
 first = k.ev("before", 1, [], now - 30)
 check("upstream: first event", published(up, first))
-c = catcher(up, "acquire_repair_secs = 1\nacquire_repair_window_secs = 86400\n")
+observer = Upstream([])
+c = catcher(up, f"acquire_repair_secs = 1\nacquire_repair_window_secs = 86400\nacquire_relay = {observer.url}\n")
 check("live stream delivers the first event", has(c, first["id"], 30))
 late = k.ev("backdated", 1, [], now - 7200)                 # before the live since (now - overlap)
 old = k.ev("out of window", 1, [], now - 3 * 86400)          # outside the repair window
@@ -48,7 +50,9 @@ def stored(relay, eid):
 check("DM never offered to the anonymous acquirer", not stored(c, dm["id"]) and stored(c, late["id"]))
 stats = re.findall(r"repair_runs=(\d+) repair_done=(\d+) repair_failed=(\d+) repair_need=(\d+)", c.logtext())
 check("stats: repair runs completed, the late event counted as needed", stats and int(stats[-1][1]) >= 1 and int(stats[-1][3]) >= 1, stats[-1:] if stats else c.logtext()[-400:])
-c.stop(); up.stop()
+check("the other connected seed never receives the repaired id",
+      observer.conns > 0 and all(late["id"] not in f.get("ids", []) for m in observer.reqs() for f in m[2:]))
+c.stop(); up.stop(); observer.stop()
 
 # ---- repair off (default) -----------------------------------------------
 up = Relay("sync_enabled = 1\n")

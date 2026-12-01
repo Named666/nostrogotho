@@ -44,11 +44,11 @@ typedef struct {
 } acquire_stats_t;
 void acquire_stats(acquire_stats_t *out);
 
-/* On-demand fetch (Phase D, any thread): ask the open upstreams for these
- * event ids and for kinds 0 / 3 / 10002 of these authors (64-hex each),
- * bounded and deduplicated (acquire_fetch_misses). true when at least one
- * of them is being fetched now, so the caller's reply must not claim
- * completeness (no NIP-67 "finish"). */
+/* On-demand public misses (on a query thread with a storage reader).
+ * Bare ids use configured discovery relays. For kinds 0 / 3 / 10002 use
+ * the author's signed write relays, or configured relays if no list is
+ * known. Only open connections are eligible. True means a lookup is
+ * pending and the caller should omit the NIP-67 finish hint. */
 bool acquire_fetch(const char (*ids)[65], int nids, const char (*authors)[65], int naut);
 /* acquire = 1, acquire_fetch_misses = 1 and a REQ left for it (after acquire_prepare). */
 bool acquire_fetch_enabled(void);

@@ -107,8 +107,21 @@ ws.close(); cat.stop()
 
 # 4. on by default (8, within acquire_max_connections)
 c2 = h2.conns
-cat, ws, pub, have = setup("acquire_hinted_private = 1\n")
+cat, ws, pub, have = setup("acquire_hinted_private = 1\nacquire_fetch_misses = 1\n")
 check("acquire_hinted_relays default (8): hinted connection made", wait(lambda: h2.conns > c2), (h2.conns, c2))
+# The connected hinted outbox can serve its author's metadata. A bare id
+# and an unknown author's metadata belong only on the configured seed.
+def miss_keys(peer, field):
+    return [key for msg in peer.reqs() if msg[1] == "ngf" for f in msg[2:] for key in f.get(field, [])]
+
+unknown = Key().pk
+ghost = "97" * 32
+ws.req("miss", {"authors": [Y.pk, unknown], "kinds": [0]}, {"ids": [ghost]})
+check("hinted outbox receives its author's public metadata miss",
+      wait(lambda: Y.pk in miss_keys(h2, "authors") and unknown in miss_keys(u1, "authors") and ghost in miss_keys(u1, "ids")))
+check("seed and learned relays receive only their own lookup keys",
+      Y.pk not in miss_keys(u1, "authors") and miss_keys(h2, "authors") == [Y.pk] and not miss_keys(h2, "ids") and
+      not any(miss_keys(peer, field) for peer in (h1, h3) for field in ("authors", "ids")))
 ws.close(); cat.stop()
 shutil.rmtree(D, ignore_errors=True)
 sys.exit(summary())

@@ -165,40 +165,55 @@ static void send_close(sess_t *s, const char *sub);
 static long long wall_s(void);
 
 /* ------------------------------------------------ on-demand fetch ------ */
-/* A local REQ asked for event ids, or for the profile / relay list / follow
- * list of authors, that this relay does not have (relay_core: misses).
- * They are asked of every open upstream in one bounded REQ ("ngf": ids, and
- * authors with kinds 0, 3, 10002); what comes back takes the same
- * ingestion path as everything else and reaches the asking client through
- * its still-open subscription. Each item is asked at most once per
- * F_RECENT_S (a small hash of recent asks), at most F_MAX_PENDING wait,
- * and only while some upstream is open. */
+/* Workers enqueue keys, the acquisition thread rechecks current signed
+ * preferences before it writes a per-relay REQ. Peer ids survive slot reuse. */
+#if NG_ACQ_MAX_RELAYS > 64
+#error "on-demand fetch destination masks hold 64 relay slots"
+#endif
+typedef struct { char hex[65]; int64_t source; } fetch_item_t;
+typedef struct { fetch_item_t items[F_MAX_PENDING]; int count; } fetch_queue_t;
+static fetch_queue_t f_ids, f_authors;
 static pthread_mutex_t f_mu = PTHREAD_MUTEX_INITIALIZER;
-static char f_ids[F_MAX_PENDING][65], f_aut[F_MAX_PENDING][65];
-static int f_nids, f_naut;
 static struct { uint64_t key; long long at; } f_recent[F_RECENT];
 static bool fetch_on;
-static ng_atomic_int n_open;                     /* sessions in S_OPEN */
+static ng_atomic_int n_open;
+static bool reader_open;                         /* acquisition thread only */
 
-static uint64_t f_key(char type, const char *hex) {
-    uint64_t h = 1469598103934665603ull ^ (unsigned char) type;
-    for (int i = 0; i < 64; i++) { h ^= (unsigned char) hex[i]; h *= 1099511628211ull; }
-    return h | 1;
+static bool acquire_reader(storage_context_t *st) {
+    if (!reader_open && st) reader_open = !st->thread_open || st->thread_open(true);
+    return reader_open;
 }
 
-/* worker threads: true when at least one item is now being fetched (newly
- * queued, or asked less than F_TIMEOUT_MS ago - its answer may still come) */
-static bool f_enqueue(char type, const char *hex, long long now_s) {
-    uint64_t k = f_key(type, hex);
-    size_t slot = (size_t) (k % F_RECENT);
-    if (f_recent[slot].key == k && now_s - f_recent[slot].at < F_RECENT_S)
-        return now_s - f_recent[slot].at <= F_TIMEOUT_MS / 1000;
-    char (*q)[65] = type == 'i' ? f_ids : f_aut;
-    int *n = type == 'i' ? &f_nids : &f_naut;
-    if (*n >= F_MAX_PENDING) return false;
-    memcpy(q[(*n)++], hex, 65);
-    f_recent[slot].key = k; f_recent[slot].at = now_s;
-    ng_atomic_fetch_add(&st_f_asked, 1);
+static uint64_t f_key(char type, const char *hex, uint64_t scope) {
+    uint64_t h = (UINT64_C(1469598103934665603) ^ scope) * UINT64_C(1099511628211) ^ (unsigned char) type;
+    for (int i = 0; i < 64; i++) { h ^= (unsigned char) hex[i]; h *= UINT64_C(1099511628211); }
+    return h;
+}
+
+static bool f_enqueue(fetch_queue_t *q, const char *hex, int64_t source, uint64_t key, long long now_s) {
+    /* One recent revision per author, so a known -> absent transition also
+     * replaces an earlier negative discovery result for that author. */
+    uint64_t item = q == &f_authors ? f_key('a', hex, 0) : key;
+    size_t slot = (size_t) (item % F_RECENT);
+    pthread_mutex_lock(&f_mu);
+    if (f_recent[slot].key == key && now_s - f_recent[slot].at < F_RECENT_S) {
+        bool pending = now_s - f_recent[slot].at <= F_TIMEOUT_MS / 1000;
+        pthread_mutex_unlock(&f_mu);
+        return pending;
+    }
+    /* A newer signed list may arrive while the same author is queued.
+     * Dispatch resolves the winner again, so one copy suffices. */
+    int i = 0;
+    while (i < q->count && (q->items[i].source != source || memcmp(q->items[i].hex, hex, 64))) i++;
+    if (i == F_MAX_PENDING) { pthread_mutex_unlock(&f_mu); return false; }
+    if (i == q->count) {
+        memcpy(q->items[i].hex, hex, 65);
+        q->items[i].source = source;
+        q->count++;
+        ng_atomic_fetch_add(&st_f_asked, 1);
+    }
+    f_recent[slot].key = key; f_recent[slot].at = now_s;
+    pthread_mutex_unlock(&f_mu);
     return true;
 }
 
@@ -208,22 +223,46 @@ bool acquire_fetch(const char (*ids)[65], int nids, const char (*authors)[65], i
     if (!fetch_on || ng_atomic_load(&n_open) <= 0) return false;
     long long now_s = wall_s();
     bool any = false;
-    pthread_mutex_lock(&f_mu);
-    for (int i = 0; i < nids; i++) any |= f_enqueue('i', ids[i], now_s);
-    for (int i = 0; i < naut; i++) any |= f_enqueue('a', authors[i], now_s);
-    pthread_mutex_unlock(&f_mu);
+    for (int i = 0; i < nids; i++)
+        any |= f_enqueue(&f_ids, ids[i], 0, f_key('i', ids[i], 0), now_s);
+    storage_context_t *st = relay_core_storage();
+    uint64_t connections = ng_atomic_load(&st_connects);
+    for (int i = 0; i < naut && st && st->author_outbox; i++) {
+        char winner[65];
+        ng_status_t rc = st->author_outbox(authors[i], winner, NULL, 0, NULL);
+        if (rc != NG_OK && rc != NG_E_UNKNOWN) continue;
+        /* A replacement or a newly connected outbox can make a miss
+         * answerable before the negative cache expires. */
+        uint64_t key = rc == NG_OK ? f_key('w', winner, connections) : f_key('a', authors[i], connections);
+        any |= f_enqueue(&f_authors, authors[i], 0, key, now_s);
+    }
     if (any && loop) us_wakeup_loop(loop);
     return any;
 }
 
-static void f_list(char *b, size_t *n, char (*q)[65], int cnt) {
-    for (int i = 0; i < cnt; i++) {
-        if (i) b[(*n)++] = ',';
-        b[(*n)++] = '"'; memcpy(b + *n, q[i], 64); *n += 64; b[(*n)++] = '"';
-    }
+static int f_take(fetch_queue_t *q, fetch_item_t batch[F_PER_REQ]) {
+    int n = q->count < F_PER_REQ ? q->count : F_PER_REQ;
+    memcpy(batch, q->items, (size_t) n * sizeof *batch);
+    q->count -= n;
+    memmove(q->items, q->items + n, (size_t) q->count * sizeof *batch);
+    return n;
 }
 
-/* acquisition thread: one fetch REQ to every open upstream without one */
+/* Append one NIP-01 filter if this relay has any keys in it. Each quoted
+ * key plus separator fits in 67 bytes; the caller reserves both filters. */
+static size_t f_filter(char *out, const char *prefix, const char *suffix, const fetch_item_t *items,
+                       const uint64_t *masks, int count, uint64_t relay) {
+    size_t n = 0;
+    for (int i = 0; i < count; i++) {
+        if (!(masks[i] & relay)) continue;
+        if (!n) { n = strlen(prefix); memcpy(out, prefix, n); }
+        else out[n++] = ',';
+        out[n++] = '"'; memcpy(out + n, items[i].hex, 64); n += 64; out[n++] = '"';
+    }
+    if (n) { size_t len = strlen(suffix); memcpy(out + n, suffix, len); n += len; }
+    return n;
+}
+
 static void take_fetch(long long now) {
     for (int i = 0; i < n_sess; i++) {
         sess_t *s = &sess[i];
@@ -233,32 +272,47 @@ static void take_fetch(long long now) {
             ng_atomic_fetch_add(&st_f_timeouts, 1);
         }
     }
+    static fetch_item_t ids[F_PER_REQ], authors[F_PER_REQ];
     pthread_mutex_lock(&f_mu);
-    if (!f_nids && !f_naut) { pthread_mutex_unlock(&f_mu); return; }
-    static char ids[F_PER_REQ][65], aut[F_PER_REQ][65];
-    int ni = f_nids < F_PER_REQ ? f_nids : F_PER_REQ, na = f_naut < F_PER_REQ ? f_naut : F_PER_REQ;
-    memcpy(ids, f_ids, (size_t) ni * 65); memcpy(aut, f_aut, (size_t) na * 65);
-    memmove(f_ids, f_ids + ni, (size_t) (f_nids - ni) * 65); f_nids -= ni;
-    memmove(f_aut, f_aut + na, (size_t) (f_naut - na) * 65); f_naut -= na;
+    int ni = f_take(&f_ids, ids), na = f_take(&f_authors, authors);
     pthread_mutex_unlock(&f_mu);
-    size_t cap = 64 + (size_t) (ni + na) * 67 + 64;
-    char *b = (char *) malloc(cap);
-    if (!b) return;
-    size_t n = (size_t) snprintf(b, cap, "[\"REQ\",\"" SUB_FETCH "\"");
-    if (ni) { memcpy(b + n, ",{\"ids\":[", 9); n += 9; f_list(b, &n, ids, ni); memcpy(b + n, "]}", 2); n += 2; }
-    if (na) {
-        memcpy(b + n, ",{\"authors\":[", 13); n += 13; f_list(b, &n, aut, na);
-        n += (size_t) snprintf(b + n, cap - n, "],\"kinds\":[0,3,10002]}");
-    }
-    b[n++] = ']';
+    if (!ni && !na) return;
+
+    const char *urls[NG_ACQ_MAX_RELAYS] = {0};
+    uint64_t seeds = 0, id_relays[F_PER_REQ] = {0}, author_relays[F_PER_REQ] = {0};
     for (int i = 0; i < n_sess; i++) {
-        sess_t *s = &sess[i];
+        const sess_t *s = &sess[i];
         if (s->retired || s->state != S_OPEN || !s->vc) continue;
-        ws_send(s, WS_OP_TEXT, b, n);            /* replaces an open ngf REQ (NIP-01) */
-        s->f_open = true; s->f_sent_ms = now;
+        uint64_t bit = UINT64_C(1) << i;
+        urls[i] = s->url;
+        if (!s->dyn) seeds |= bit;
+        for (int j = 0; j < ni; j++)
+            if (ids[j].source == s->relay_id || (!ids[j].source && !s->dyn)) id_relays[j] |= bit;
+    }
+    storage_context_t *st = relay_core_storage();
+    if (na && st && st->author_outbox && acquire_reader(st)) {
+        for (int j = 0; j < na; j++) {
+            uint64_t matches = 0;
+            ng_status_t rc = st->author_outbox(authors[j].hex, NULL, urls, n_sess, &matches);
+            if (rc == NG_OK) author_relays[j] = matches;
+            else if (rc == NG_E_UNKNOWN) author_relays[j] = seeds;
+        }
+    }
+    for (int i = 0; i < n_sess; i++) {
+        if (!urls[i]) continue;
+        uint64_t bit = UINT64_C(1) << i;
+        char b[2 * F_PER_REQ * 67 + 128];
+        static const char req[] = "[\"REQ\",\"" SUB_FETCH "\"";
+        size_t n = sizeof req - 1;
+        memcpy(b, req, n);
+        size_t nf = f_filter(b + n, ",{\"ids\":[", "]}", ids, id_relays, ni, bit);
+        nf += f_filter(b + n + nf, ",{\"authors\":[", "],\"kinds\":[0,3,10002]}", authors, author_relays, na, bit);
+        if (!nf) continue;
+        n += nf; b[n++] = ']';
+        ws_send(&sess[i], WS_OP_TEXT, b, n);
+        sess[i].f_open = true; sess[i].f_sent_ms = now;
         ng_atomic_fetch_add(&st_f_reqs, 1);
     }
-    free(b);
 }
 
 static long long mono_ms(void) {
@@ -279,7 +333,6 @@ static long long wall_s(void) { return (long long) time(NULL); }
  * before anything is sent, so no read transaction waits on the network.
  * Events are never uploaded (direction down only). An upstream without
  * NIP-77 (NEG-ERR, a NOTICE and no answer) backs off exponentially. */
-static bool r_db;                                /* this thread's read connection is open */
 
 static void r_end(sess_t *s, bool ok, long long now) {
     if (s->r_open && s->state == S_OPEN) {
@@ -318,8 +371,7 @@ static void r_send_msg(sess_t *s, bool open, const char *flt, const neg_buf_t *o
 static void r_start(sess_t *s, long long now) {
     storage_context_t *st = relay_core_storage();
     s->r_next_ms = now + (long long) A.repair_secs * 1000;
-    if (!st || !st->scan_records) return;
-    if (!r_db) { if (st->thread_open && !st->thread_open(true)) return; r_db = true; }
+    if (!st || !st->scan_records || !acquire_reader(st)) return;
     long long until = wall_s() - 60, since = until - A.repair_window_secs;
     char flt[640];
     int fl = snprintf(flt, sizeof flt, "{%s%s\"since\":%lld,\"until\":%lld}", filter_body, filter_body[0] ? "," : "",
@@ -366,16 +418,12 @@ static void r_on_msg(sess_t *s, jstr_t hexv) {
     free(q);
     if (ok && need.n) {
         long long now_s = wall_s();
-        bool any = false;
         char h[65];
-        pthread_mutex_lock(&f_mu);
         for (size_t i = 0; i < need.n; i++) {
             hex_encode(need.v[i], 32, h);
-            any |= f_enqueue('i', h, now_s);
+            f_enqueue(&f_ids, h, s->relay_id, f_key('i', h, (uint64_t) s->relay_id), now_s);
         }
-        pthread_mutex_unlock(&f_mu);
         ng_atomic_fetch_add(&st_r_need, (unsigned long long) need.n);
-        (void) any;
     }
     neg_ids_free(&have); neg_ids_free(&need);
     if (!ok) { neg_buf_free(&out); r_end(s, false, now); return; }
@@ -1327,7 +1375,7 @@ static void *acq_thread(void *arg) {
     pthread_setname_np(pthread_self(), "ng-acquire");
 #endif
     us_loop_run(loop);
-    if (r_db) { storage_context_t *st = relay_core_storage(); if (st && st->thread_close) st->thread_close(); r_db = false; }
+    if (reader_open) { storage_context_t *st = relay_core_storage(); if (st && st->thread_close) st->thread_close(); reader_open = false; }
     return NULL;
 }
 

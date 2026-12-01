@@ -119,55 +119,96 @@ static relay_admit_fn admission;
 static relay_fetch_fn fetcher;
 void relay_core_set_fetcher(relay_fetch_fn fn) { fetcher = fn; }
 
-/* Miss tracking for the on-demand fetch: a REQ naming at most MISS_MAX ids
- * in all, or MISS_MAX authors for kinds 0 / 3 / 10002 only, records which
- * of them the stored rows covered (every row, delivered or withheld). */
+/* Exact public misses are bounded across all filters in one REQ. Track the
+ * requested kinds per author: finding Alice's relay list does not satisfy
+ * a request for both her list and her profile. */
 #define MISS_MAX 64
 static NG_THREAD_LOCAL bool miss_on;
-static NG_THREAD_LOCAL char miss_seen_id[MISS_MAX][65], miss_seen_pk[MISS_MAX][65];
-static NG_THREAD_LOCAL int miss_nid, miss_npk;
+static NG_THREAD_LOCAL char miss_ids[MISS_MAX][65], miss_authors[MISS_MAX][65];
+static NG_THREAD_LOCAL unsigned miss_kinds[MISS_MAX];
+static NG_THREAD_LOCAL int miss_nid, miss_naut;
+
+static unsigned metadata_kind(int kind) {
+    switch (kind) {
+    case 0: return 1;
+    case 3: return 2;
+    case 10002: return 4;
+    default: return 0;
+    }
+}
+
+static int miss_index(char (*keys)[65], int count, const char *hex) {
+    for (int i = 0; i < count; i++) if (!memcmp(keys[i], hex, 64)) return i;
+    return -1;
+}
+
 static void miss_note(const event_t *ev) {
-    if (miss_nid < MISS_MAX) memcpy(miss_seen_id[miss_nid++], ev->id, 65);
-    if (miss_npk < MISS_MAX) memcpy(miss_seen_pk[miss_npk++], ev->pubkey, 65);
+    int i = miss_index(miss_ids, miss_nid, ev->id);
+    if (i >= 0) miss_ids[i][0] = 0;
+    unsigned kind = metadata_kind(ev->kind);
+    if (kind) {
+        i = miss_index(miss_authors, miss_naut, ev->pubkey);
+        if (i >= 0) miss_kinds[i] &= ~kind;
+    }
 }
-static bool seen_in(char (*v)[65], int n, const char *hex) {
-    for (int i = 0; i < n; i++) if (!memcmp(v[i], hex, 64)) return true;
-    return false;
-}
-static bool profile_kinds(const filter_t *f) {
-    if (!f->kinds_count) return false;
-    for (size_t k = 0; k < f->kinds_count; k++)
-        if (f->kinds[k] != 0 && f->kinds[k] != 3 && f->kinds[k] != 10002) return false;
-    return true;
-}
-/* Which filters are candidates (before the query). */
-static bool miss_candidate(const filter_t *filters, size_t count) {
+
+/* Only unqualified ids may go to discovery relays. Keep mixed filters
+ * local until the outward request can preserve their constraints. */
+static bool miss_prepare(const filter_t *filters, size_t count) {
     size_t ni = 0, na = 0;
+    miss_nid = miss_naut = 0;
     for (size_t i = 0; i < count; i++) {
         const filter_t *f = &filters[i];
-        if (f->limit_set && f->limit == 0) continue;
-        ni += f->ids_count;
-        if (!f->ids_count && f->authors_count && profile_kinds(f) && !f->tags_count && !f->search && !f->since && !f->until)
+        if ((f->limit_set && f->limit == 0) || f->tags_count || f->search || f->since || f->until) continue;
+        if (f->ids_count) {
+            if (f->authors_count || f->kinds_count) continue;
+            ni += f->ids_count;
+            if (ni > MISS_MAX) return false;
+            for (size_t j = 0; j < f->ids_count; j++)
+                if (strlen(f->ids[j]) == 64 && miss_index(miss_ids, miss_nid, f->ids[j]) < 0)
+                    memcpy(miss_ids[miss_nid++], f->ids[j], 65);
+        } else if (f->authors_count && f->kinds_count) {
+            unsigned kinds = 0;
+            for (size_t j = 0; j < f->kinds_count; j++) {
+                unsigned k = metadata_kind(f->kinds[j]);
+                if (!k) { kinds = 0; break; }
+                kinds |= k;
+            }
+            if (!kinds) continue;
             na += f->authors_count;
+            if (na > MISS_MAX) return false;
+            for (size_t j = 0; j < f->authors_count; j++) {
+                if (strlen(f->authors[j]) != 64) continue;
+                int index = miss_index(miss_authors, miss_naut, f->authors[j]);
+                if (index < 0) {
+                    index = miss_naut++;
+                    memcpy(miss_authors[index], f->authors[j], 65);
+                    miss_kinds[index] = 0;
+                }
+                miss_kinds[index] |= kinds;
+            }
+        }
     }
-    return (ni || na) && ni <= MISS_MAX && na <= MISS_MAX;
+    return miss_nid || miss_naut;
 }
-/* After the query: hand the missed ones to the fetcher. */
-static bool miss_fetch(const filter_t *filters, size_t count) {
-    static NG_THREAD_LOCAL char ids[MISS_MAX][65], aut[MISS_MAX][65];
+
+static bool miss_fetch(bool *cacheable) {
     int ni = 0, na = 0;
-    for (size_t i = 0; i < count; i++) {
-        const filter_t *f = &filters[i];
-        if (f->limit_set && f->limit == 0) continue;
-        for (size_t j = 0; j < f->ids_count && ni < MISS_MAX; j++)
-            if (strlen(f->ids[j]) == 64 && !seen_in(miss_seen_id, miss_nid, f->ids[j]) && !seen_in(ids, ni, f->ids[j]))
-                memcpy(ids[ni++], f->ids[j], 65);
-        if (!f->ids_count && f->authors_count && profile_kinds(f) && !f->tags_count && !f->search && !f->since && !f->until)
-            for (size_t j = 0; j < f->authors_count && na < MISS_MAX; j++)
-                if (strlen(f->authors[j]) == 64 && !seen_in(miss_seen_pk, miss_npk, f->authors[j]) && !seen_in(aut, na, f->authors[j]))
-                    memcpy(aut[na++], f->authors[j], 65);
+    for (int i = 0; i < miss_nid; i++) {
+        if (!miss_ids[i][0]) continue;
+        if (ni != i) memcpy(miss_ids[ni], miss_ids[i], 65);
+        ni++;
     }
-    return (ni || na) && fetcher((const char (*)[65]) ids, ni, (const char (*)[65]) aut, na);
+    for (int i = 0; i < miss_naut; i++) {
+        if (!miss_kinds[i]) continue;
+        if (na != i) memcpy(miss_authors[na], miss_authors[i], 65);
+        na++;
+    }
+    if (!ni && !na) return false;
+    /* A new list or a reconnect can make this miss fetchable without any
+     * change to the kinds selected by the response-cache key. */
+    *cacheable = false;
+    return fetcher((const char (*)[65]) miss_ids, ni, (const char (*)[65]) miss_authors, na);
 }
 
 /* Per-thread query context for the storage streaming callback. */
@@ -775,8 +816,7 @@ static void query_run(relay_query_t *rq) {
         qe = NULL;
     } else {
         if (qr == QC_LEAD) { cap_on = true; cap_ok = true; cap_n = 0; cap_prefix = 9 + sub_len + 1; }
-        miss_on = fetcher && !do_count && miss_candidate(filters, count);
-        miss_nid = miss_npk = 0;
+        miss_on = fetcher && !do_count && miss_prepare(filters, count);
         if (use_hll) {
             st = storage_ctx->count_hll(&filters[0], hll_offset, &total_count, hll);
             have_hll = st == NG_OK;
@@ -795,7 +835,7 @@ static void query_run(relay_query_t *rq) {
             /* the fetched events reach this subscription live; until then
              * the stored phase is not known complete (no "finish"), and
              * the reply is not cached */
-            if (st == NG_OK && miss_fetch(filters, count)) { fetching = true; cap_ok = false; }
+            if (st == NG_OK) fetching = miss_fetch(&cap_ok);
         }
         if (qr == QC_COLD) qcache_cold_done(query_bytes);
         if (qr == QC_LEAD) {

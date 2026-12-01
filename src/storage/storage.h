@@ -350,6 +350,12 @@ typedef struct storage_context {
     ng_status_t (*cursor_put)(int64_t relay_id, const char *stream_id, const storage_cursor_t *c);
     ng_status_t (*relay_status)(int64_t relay_id, int64_t now, bool connected, const char *error);
 
+    /* Current signed NIP-65 list for a public author lookup (read connection).
+     * NG_E_UNKNOWN means no current list. NG_OK can have zero matches. For
+     * up to 64 canonical URLs, bit i is set for an eligible write relay.
+     * Passing count=0 and a winner buffer reads just the event revision. */
+    ng_status_t (*author_outbox)(const char *pubkey, char winner[65], const char *const *urls, int count, uint64_t *matches);
+
     /* Social projections (Phase C; writer thread, inside its batch).
      * project_step: apply up to max queued changes, advancing the
      * 'social' checkpoint; the count applied (max: more may wait), -1 on
