@@ -237,3 +237,40 @@ Raw results: `/workspace/bench/fair/m_sub1..4.txt`.
 - It is an open issue to look at, not a memory issue.
 
 **idle_B** (199 → about 221 B): the query-state pointer makes `ng_conn_t` 88 → 96 B, which moves it into the next malloc size class (+16 B). Moving the pointer out of the struct is not a simple change; we accept it.
+
+## 8. The rare fan-out collapse (SAT-12, 2026-11-30): the VM was paused, not the relay
+
+**Symptom.** In 2 of about 30 fair1 runs and 0 of about 20 base runs:
+- realbench fan-out fell from 266k to 25–34k msgs/s;
+- sub_B rose to 36–77k;
+- bytes per stored event went up (2,466 against 2,328);
+- WAL frames per event went down (4.06 against 5.0);
+- live p50 stayed normal (1.36 ms).
+
+**Measured (harness and watchdog in `/workspace/bench/stall`).** The watchdog sampled per-thread CPU and /metrics every 0.5 s, plus cgroup memory/IO pressure.
+
+| condition | head (b7968d9) | base (0a9300e) |
+|---|---|---|
+| plain live mix | 0 / 89 collapses | 0 / 20 |
+| writer fsync stalled 3 s (LD_PRELOAD shim) | fan 200–260k, browse 0.38 ms | fan 210–250k, browse 0.37 ms |
+| 2 CPU hogs on the relay's cores | normal | normal |
+| competing direct-IO writer with fsync | normal | normal |
+| **relay and load frozen 20 s (SIGSTOP)** | **fan 42–48k, sub_B 84–98k** | **fan 46k, sub_B 45–109k** |
+
+- **The whole box froze once.** In one plain run (18:14:23 → 18:15:15 CST), the watchdog recorded nothing for **52 s**: every process stopped, the watchdog included. That rules out a relay stall.
+- **The VM is paused regularly.** dmesg shows about 30 "crng reseeded due to virtual machine fork" events that day (VM snapshot or fork). CPU steal is 0.03%, so it is not host contention.
+- **The same signature comes back on demand.** Freezing relay and load for 15 s during realbench gave fan 87.7k, sub_B 76.9k, B_ev 2,413, wal_f_ev 4.43 and live p50 1.08 ms. That is the same pattern as the original collapses, and both binaries behave the same.
+- **Why the numbers look this way.** During a pause, the clock keeps running while nothing runs. When the load generator resumes, its rate pacer bursts every overdue event at once:
+  - output piles up, which raises sub_B;
+  - fewer events are stored before the window ends, which raises B_ev;
+  - fan-out is divided by a much longer wall time.
+
+**Ruled out.** A relay bug on the query-thread path:
+- under every induced condition, head and base behave the same;
+- in all 89 plain runs there was no stall, no CLOSED and no lost EOSE.
+
+The 2-versus-0 split between head and base is within sampling of a rare outside event.
+
+**Found on the way (load-generator bug, fixed).** `ngload` `send_frame` masked the payload at an offset taken before `wb_append` compacted a partly sent buffer. After any client stall that left output queued (`woff > 0`), it corrupted frames or crashed: the segfault in dmesg at 18:15:15 came right after the pause. It now locates the payload after the append.
+
+**Graceful handling (benchmarks).** realbench labels a run `<label>_stalled` when the live mix takes more than 1.5 × RB_SECS + 2 s, so `loopcmp.py` and `loop.sh` leave it out. The relay needs no change: after the pause it recovered by itself; churn and hold were normal in the same runs.

@@ -43,6 +43,10 @@ start
 o=$(load -c 64 -P 16 -d 60 -f $W/preload.txt -x $P nostr-pub)
 pub=$(kv msgs_s "$o"); pubp50=$(kv lat_us_p50 "$o"); pok=$(kv ok "$o"); prej=$(kv rejected "$o")
 o=$(load -c $((SUBS + 4)) -n 4 -R $RATE -d $SECS -f $W/events.txt -S $W/scenario.txt -B $W/browse.txt -b $BROWSE -x $P nostr-real)
+# A live mix that took far longer than RB_SECS was frozen from outside (a VM
+# pause stops relay and load alike: docs/FAIRNESS.md section 8). Its rates are
+# meaningless: the line is labelled <label>_stalled so loopcmp.py leaves it out.
+rsecs=$(kv secs "$o"); if awk -v r="$rsecs" -v s="$SECS" 'BEGIN { exit !(r > s * 1.5 + 2) }'; then LABEL="${LABEL}_stalled"; echo "realbench: live mix took ${rsecs}s for ${SECS}s requested: run marked ${LABEL}" >&2; fi
 fan=$(kv msgs_s "$o"); live=$(kv lat_us_p50 "$o"); eose=$(kv eose_ms_p50 "$o"); eose99=$(grep -oE "eose_ms_p50=[0-9.]+ p99=[0-9.]+" <<< "$o" | grep -oE "p99=[0-9.]+" | cut -d= -f2); brw=$(kv browse_ms_p50 "$o"); subB=$(kv idle_bytes_per_conn "$o")
 if [ "$BIN" != strfry ]; then
   stored=$(curl -s "http://127.0.0.1:$PORT/metrics" | awk '$1 ~ /events_total\{outcome="stored"\}/ { print $2 }')

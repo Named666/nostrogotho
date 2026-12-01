@@ -191,10 +191,9 @@ static void send_frame(conn_t *c, int op, const uint8_t *p, size_t n) {
     else if (n <= 0xFFFF) { h[1] = 0x80 | 126; h[2] = (uint8_t) (n >> 8); h[3] = (uint8_t) n; hl = 4; }
     else { h[1] = 0x80 | 127; for (int i = 0; i < 8; i++) h[2 + i] = (uint8_t) ((uint64_t) n >> (56 - 8 * i)); hl = 10; }
     memcpy(h + hl, MASK, 4); hl += 4;
-    if (c->wlen + hl + n > c->wcap) wb_append(c, h, 0);
     wb_append(c, h, hl);
-    size_t o = c->wlen;
-    wb_append(c, p, n);
+    wb_append(c, p, n);         /* may compact the buffer (woff > 0): find the payload after it */
+    size_t o = c->wlen - n;
     for (size_t i = 0; i < n; i++) c->wb[o + i] ^= MASK[i & 3];
 }
 
