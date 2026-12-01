@@ -412,8 +412,6 @@ static size_t slot_collect(const slot_t *s, const qf_t *q, size_t want, post_t *
 /* Per-thread scratch postings (the writer's merges, the snapshot thread). */
 static NG_THREAD_LOCAL post_t *ws;
 static NG_THREAD_LOCAL size_t ws_cap;
-static NG_THREAD_LOCAL char *vbuf;
-static NG_THREAD_LOCAL size_t vbuf_cap;
 
 static post_t *ws_get(size_t n) {
     if (n > ws_cap) {
@@ -427,7 +425,6 @@ static post_t *ws_get(size_t n) {
 
 void memidx_thread_done(void) {
     free(ws); ws = NULL; ws_cap = 0;
-    free(vbuf); vbuf = NULL; vbuf_cap = 0;
 }
 
 static void heap_free(slot_t *s) {
@@ -669,38 +666,71 @@ static void mark_broken(void) {
         fprintf(stderr, "memidx: out of memory updating the tag index; tag queries use the JSON scan until restart\n");
 }
 
-bool memidx_add_event(const char *tags_json, size_t len, uint64_t seq, uint32_t created_at, int kind) {
+/* The (letter, key) of each indexed tag: the first string value of every
+ * single-letter tag whose letter is on, at most per_event_cap of them
+ * (*overflow past that). Reads only the JSON and the letter flags, so any
+ * thread can call it (the workers do, off the writer). k: NULL when *n is
+ * 0, else malloc'd. false: not open, or out of memory. */
+bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size_t *n, bool *overflow) {
+    *k = NULL; *n = 0; *overflow = false;
+    if (!mi_open) return false;
+    if (!tags_json || !tags_json[0]) return true;
+    if (!len) len = strlen(tags_json);
+    char stackbuf[1024];                                      /* unescaped values never exceed the JSON */
+    char *vb = len < sizeof(stackbuf) ? stackbuf : (char *) malloc(len + 1);
+    if (!vb) return false;
+    size_t cap = 0;
+    bool ok = true;
+    jstr_t key, tag, tags = jl_str_n(tags_json, len);
+    size_t off = 0;
+    while ((off = jl_next(tags, off, &key, &tag)) != 0) {
+        jstr_t k2, nm, v;
+        size_t to = jl_next(tag, 0, &k2, &nm);
+        if (!to || nm.len != 3 || nm.buf[0] != '"' || !memidx_letter(nm.buf[1])) continue;
+        if (jl_next(tag, to, &k2, &v) == 0 || !v.buf || v.buf[0] != '"') continue;
+        if (*n >= per_event_cap) { *overflow = true; break; }
+        size_t vl;
+        if (!jl_unescape(v, vb, &vl) || memchr(vb, '\0', vl)) continue;
+        if (*n == cap) {
+            size_t c = ng_grow_cap(cap, *n + 1, 8);
+            memidx_key_t *nk = (memidx_key_t *) ng_realloc_array(*k, c, sizeof(memidx_key_t));
+            if (!nk) { ok = false; break; }
+            *k = nk; cap = c;
+        }
+        (*k)[*n].letter = (unsigned char) nm.buf[1];
+        (*k)[*n].key = key8(vb, vl);
+        (*n)++;
+    }
+    if (vb != stackbuf) free(vb);
+    if (!ok) { free(*k); *k = NULL; *n = 0; *overflow = false; }
+    return ok;
+}
+
+/* Writer: add an event's postings from memidx_event_keys. A letter turned
+ * off since the keys were taken (memory cap) is skipped, as the scan in
+ * memidx_event_keys would now skip it. */
+bool memidx_add_keys(const memidx_key_t *k, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind) {
     if (!mi_open || seq >= ((uint64_t) 1 << 48)) return false;
     bool ok = true;
-    if (tags_json && tags_json[0]) {
-        if (!len) len = strlen(tags_json);
-        if (len + 1 > vbuf_cap) {                            /* unescaped values never exceed the JSON */
-            size_t c = ng_grow_cap(vbuf_cap, len + 1, 1024);
-            char *nb = (char *) realloc(vbuf, c);
-            if (!nb) return false;
-            vbuf = nb; vbuf_cap = c;
-        }
-        post_t p = mkpost(created_at, seq, kind);
-        jstr_t key, tag, tags = jl_str_n(tags_json, len);
-        size_t off = 0, n = 0;
-        bool overflow = false;
-        while (ok && (off = jl_next(tags, off, &key, &tag)) != 0) {
-            jstr_t k2, nm, v;
-            size_t to = jl_next(tag, 0, &k2, &nm);
-            if (!to || nm.len != 3 || nm.buf[0] != '"' || !memidx_letter(nm.buf[1])) continue;
-            if (jl_next(tag, to, &k2, &v) == 0 || !v.buf || v.buf[0] != '"') continue;
-            if (n >= per_event_cap) { overflow = true; break; }
-            size_t vl;
-            if (!jl_unescape(v, vbuf, &vl) || memchr(vbuf, '\0', vl)) continue;
-            ok = add_posting((unsigned char) nm.buf[1], key8(vbuf, vl), &p);
-            n++;
-        }
-        if (ok && overflow) ok = add_posting(OVF_LETTER, OVF_KEY, &p);
-        if (!ok) mark_broken();
-    }
+    post_t p = mkpost(created_at, seq, kind);
+    for (size_t i = 0; ok && i < n; i++)
+        if (memidx_letter((char) k[i].letter)) ok = add_posting(k[i].letter, k[i].key, &p);
+    if (ok && overflow) ok = add_posting(OVF_LETTER, OVF_KEY, &p);
+    if (!ok) mark_broken();
     if (seq > ng_atomic_load_explicit(&max_seq_added, NG_MO_RELAXED))
         ng_atomic_store_explicit(&max_seq_added, seq, NG_MO_RELEASE);
     ng_atomic_fetch_add_explicit(&changes, 1, NG_MO_RELAXED);
+    return ok;
+}
+
+bool memidx_add_event(const char *tags_json, size_t len, uint64_t seq, uint32_t created_at, int kind) {
+    if (!mi_open || seq >= ((uint64_t) 1 << 48)) return false;
+    memidx_key_t *k;
+    size_t n;
+    bool overflow;
+    if (!memidx_event_keys(tags_json, len, &k, &n, &overflow)) { mark_broken(); return false; }
+    bool ok = memidx_add_keys(k, n, overflow, seq, created_at, kind);
+    free(k);
     return ok;
 }
 

@@ -185,6 +185,15 @@ void ngdb_bind_hex(sqlite3_stmt *stmt, int idx, const char *hex, uint8_t *buf, s
 
 static storage_put_t insert_event(const event_t *ev);
 
+void storage_prepare_event(event_t *ev) {
+    if (!ev || ev->tag_keys_set || !ngdb_tag_memory()) return;
+    memidx_key_t *k;
+    size_t n;
+    bool overflow;
+    if (!memidx_event_keys(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, &k, &n, &overflow)) return;
+    ev->tag_keys = k; ev->tag_keys_n = n; ev->tag_keys_overflow = overflow; ev->tag_keys_set = true;
+}
+
 /* A failure on a full disk or past db_max_mb (SQLITE_FULL) is told apart
  * so the publisher reads "error: storage full" (OK false); nothing is
  * stored, the transaction rolls back and reads keep working. */
@@ -283,9 +292,12 @@ static storage_put_t insert_event(const event_t *ev) {
         /* On OOM memidx marks itself broken and every tag query takes the
          * JSON scan until restart: the event is stored and found either way. */
         ngdb_mem_inserted(mseq);
-        (void) memidx_add_event(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, mseq,
-                                ev->created_at < 0 ? 0u : (uint64_t) ev->created_at > UINT32_MAX ? UINT32_MAX
-                                                        : (uint32_t) ev->created_at, ev->kind);
+        const uint32_t ca = ev->created_at < 0 ? 0u : (uint64_t) ev->created_at > UINT32_MAX ? UINT32_MAX
+                                                    : (uint32_t) ev->created_at;
+        if (ev->tag_keys_set)                    /* keys taken on the worker (storage_prepare_event) */
+            (void) memidx_add_keys((const memidx_key_t *) ev->tag_keys, ev->tag_keys_n, ev->tag_keys_overflow,
+                                   mseq, ca, ev->kind);
+        else (void) memidx_add_event(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, mseq, ca, ev->kind);
     }
     if ((!mem && !store_tags(ev, seq)) || !store_expiry(ev, seq)) {
         /* Undo the row (the delete triggers drop any tag / expiry rows

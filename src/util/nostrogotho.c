@@ -49,6 +49,10 @@ void event_release(event_t *ev) {
         free(ev->content);
         ev->content = NULL;
     }
+    free(ev->tag_keys);
+    ev->tag_keys = NULL;
+    ev->tag_keys_n = 0;
+    ev->tag_keys_set = false;
 }
 
 /* event_free - Free an event and all its dynamically allocated memory

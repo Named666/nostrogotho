@@ -53,6 +53,11 @@ typedef struct {
     char *content;
     size_t content_len;
     char sig[MAX_SIG_SIZE + 1];
+    /* Tag-index keys taken on the worker (storage_prepare_event), owned like
+     * tags_json; tag_keys_set false: the writer derives them itself. */
+    void *tag_keys;
+    size_t tag_keys_n;
+    bool tag_keys_set, tag_keys_overflow;
 } event_t;
 
 /* ============================================================================

@@ -385,6 +385,11 @@ typedef struct storage_context {
  */
 /* Writer durability: true = PRAGMA synchronous=FULL (default), false =
  * NORMAL. Startup only: call before init() and before any thread runs. */
+/* Worker side of a publish (any thread, before the event is queued for the
+ * writer): derive what the insert needs from the event alone (the memidx
+ * keys with tag_index = memory), so the one writer thread does less. A
+ * no-op when there is nothing to do or on OOM (the insert derives it). */
+void storage_prepare_event(event_t *ev);
 void storage_set_sync_full(bool full);
 /* db_max_mb: cap the database file (PRAGMA max_page_count on the writer);
  * 0 = unlimited. Past it, inserts answer STORAGE_PUT_FULL. Before init. */

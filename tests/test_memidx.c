@@ -126,6 +126,26 @@ int main(void) {
     check("past-cap value: overflow candidate", cands('t', "4", NULL, 0, 0, 0, 0, 10, out) == 1 && out[0].seq == 90005);
     check("overflow also merged into other values", cands('t', "a", NULL, 0, 0, 0, 0, 10, out) == 3);
 
+    /* keys taken off the writer (the overflow event above is a candidate too) (memidx_event_keys, any thread) then added
+     * (memidx_add_keys) index exactly what memidx_add_event would */
+    {
+        memidx_key_t *k = NULL;
+        size_t n = 0;
+        bool ovf = true;
+        const char *tj = "[[\"t\",\"k1\"],[\"x\",\"skip\"],[\"t\",\"k\\u0032\"],[\"tt\",\"no\"],[\"p\",1]]";
+        check("event keys: indexed letters' string values only", memidx_event_keys(tj, 0, &k, &n, &ovf) &&
+              n == 2 && !ovf && k[0].letter == 't' && k[1].letter == 't');
+        check("keys added", memidx_add_keys(k, n, ovf, 89990, 40, 1));
+        free(k);
+        check("keys: first value found", cands('t', "k1", NULL, 0, 0, 0, 0, 10, out) == 2 && out[0].seq == 89990);
+        check("keys: unescaped value found", cands('t', "k2", NULL, 0, 0, 0, 0, 10, out) == 2 && out[0].seq == 89990);
+        check("event keys: past the cap sets overflow",
+              memidx_event_keys("[[\"t\",\"1\"],[\"t\",\"2\"],[\"t\",\"3\"],[\"t\",\"4\"]]", 0, &k, &n, &ovf) &&
+              n == 3 && ovf);
+        free(k);
+        check("event keys: no tags", memidx_event_keys("[]", 0, &k, &n, &ovf) && n == 0 && k == NULL && !ovf);
+    }
+
     /* tombstones: hidden at once, reclaimed by the sweep */
     memidx_stats_t s0, s1;
     memidx_stats(&s0);

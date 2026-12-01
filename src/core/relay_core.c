@@ -1249,6 +1249,7 @@ static void handle_event(relay_conn_t *connection, json_value_t *values, size_t 
     }
 
     if (publisher) {
+        if (guarded) storage_prepare_event(&event);   /* writer work done here, on the worker */
         relay_bcast_t *b = relay_bcast_new(&event);   /* takes ownership */
         if (!b) {
             dedupe_release(event.id);

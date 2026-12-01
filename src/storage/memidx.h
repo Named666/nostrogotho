@@ -65,7 +65,17 @@ void memidx_close(void);
  * Any thread. */
 bool memidx_letter(char c);
 
+/* One posting key of an event: its tag letter and the 8-byte value key. */
+typedef struct { uint64_t key; unsigned char letter; } memidx_key_t;
+/* The keys memidx_add_event would add for tags_json (same selection), read
+ * from the JSON only: any thread, so the workers take them off the writer.
+ * *k is malloc'd (NULL when *n is 0); *overflow: more indexed tags than the
+ * per-event cap. false when not open or out of memory. */
+bool memidx_event_keys(const char *tags_json, size_t len, memidx_key_t **k, size_t *n, bool *overflow);
+
 /* ---- writer ---- */
+/* Add the postings memidx_event_keys returned for one stored event. */
+bool memidx_add_keys(const memidx_key_t *k, size_t n, bool overflow, uint64_t seq, uint32_t created_at, int kind);
 /* Index one stored event. false on OOM (the index is then incomplete: the
  * caller fails the insert so the batch rolls back). Same tag selection as
  * the SQLite tag table (store_tags). */
