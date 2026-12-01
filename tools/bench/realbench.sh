@@ -14,7 +14,7 @@
 #   hold   RB_HOLD (5000) idle connections -> idle_B=bytes per connection
 #   disk   (database bytes after a clean stop) / stored events -> B_ev
 #          wal_f_ev = WAL pages appended per stored event (nostrogotho only)
-# Env: PORT (7471) L (ngload binary) RB_SUBS RB_RATE RB_SECS RB_BROWSE RB_HOLD
+# Env: PORT (7471) L (ngload binary) RB_RAW (append the live mix's full ngload line) RB_SUBS RB_RATE RB_SECS RB_BROWSE RB_HOLD
 #      RB_CONF: extra config lines for nostrogotho, ';'-separated ("search=0;x=1")
 cd "$(dirname "$0")/../.."
 BIN=$1; W=$2; LABEL=${3:-$(basename "$BIN")}
@@ -46,6 +46,7 @@ o=$(load -c $((SUBS + 4)) -n 4 -R $RATE -d $SECS -f $W/events.txt -S $W/scenario
 # A live mix that took far longer than RB_SECS was frozen from outside (a VM
 # pause stops relay and load alike: docs/FAIRNESS.md section 8). Its rates are
 # meaningless: the line is labelled <label>_stalled so loopcmp.py leaves it out.
+[ -z "$RB_RAW" ] || echo "$LABEL $o" >> "$RB_RAW"   # the full ngload line of the live mix
 rsecs=$(kv secs "$o"); if awk -v r="$rsecs" -v s="$SECS" 'BEGIN { exit !(r > s * 1.5 + 2) }'; then LABEL="${LABEL}_stalled"; echo "realbench: live mix took ${rsecs}s for ${SECS}s requested: run marked ${LABEL}" >&2; fi
 fan=$(kv msgs_s "$o"); live=$(kv lat_us_p50 "$o"); eose=$(kv eose_ms_p50 "$o"); eose99=$(grep -oE "eose_ms_p50=[0-9.]+ p99=[0-9.]+" <<< "$o" | grep -oE "p99=[0-9.]+" | cut -d= -f2); brw=$(kv browse_ms_p50 "$o"); subB=$(kv idle_bytes_per_conn "$o")
 if [ "$BIN" != strfry ]; then
