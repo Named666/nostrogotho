@@ -55,31 +55,71 @@ static bool tag_rows_reserve(size_t rows, size_t bytes) {
  * A rolled back insert leaves it 1, which only costs an extra point lookup. */
 static NG_THREAD_LOCAL int vanished_state = -1, tomb_state = -1;
 
-/* NIP-50 bulk feed. seq is INTEGER PRIMARY KEY, increasing on insert (max
- * + 1, or ngdb_seq_take in tag_index = memory), and
- * every DELETE on event flushes first, so the rows inserted since the last
- * flush are exactly seq >= fts_pending: one INSERT ... SELECT feeds them.
- * 0 = nothing pending. */
-static NG_THREAD_LOCAL sqlite3_int64 fts_pending;
+/* NIP-50 index after OK (docs/PERF-REFACTOR.md section 8). The event table
+ * is the queue: meta 'fts_done' is the seq up to which every row has been
+ * fed to event_fts, written in the same transaction as the rows it covers,
+ * so a crash loses nothing and feeds nothing twice (the next start simply
+ * continues from it). seq only grows, so the rows still to index are
+ * exactly seq > fts_done. The delete trigger removes FTS rows only for
+ * seq <= fts_done: a row deleted before it was fed has nothing to remove,
+ * and the feed never sees it. */
+static NG_THREAD_LOCAL sqlite3_int64 fts_done = -1;   /* writer cache of the mark; -1: read it */
 
-void ngdb_fts_reset(void) { fts_pending = 0; }
+void ngdb_fts_reset(void) { fts_done = -1; }          /* rollback: the cache may be ahead */
 
-bool ngdb_fts_flush(void) {
-    if (!fts_pending) return true;
-    sqlite3_int64 from = fts_pending;
-    fts_pending = 0;
-    if (!ngdb_search_enabled()) return true;
-    sqlite3_stmt *st = ngdb_ps(PS_FTS_FEED);
+static bool fts_step_sql(int ps, sqlite3_int64 a, sqlite3_int64 b, sqlite3_int64 *out) {
+    sqlite3_stmt *st = ngdb_ps(ps);
     if (!st) return false;
-    sqlite3_bind_int64(st, 1, from);
+    if (ps != PS_FTS_HI) sqlite3_bind_int64(st, 1, a);
+    if (ps == PS_FTS_FEED) sqlite3_bind_int64(st, 2, b);
     int rc = sqlite3_step(st);
+    if (out) *out = rc == SQLITE_ROW ? sqlite3_column_int64(st, 0) : 0;
     sqlite3_reset(st);
-    if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); return false; }
+    if (rc != SQLITE_DONE && rc != SQLITE_ROW) { fprintf(stderr, "SQL error (fts): %s\n", sqlite3_errmsg(ngdb_conn)); return false; }
+    return true;
+}
+
+/* Rows waiting for the index, in seq units (0 with search off). */
+bool ngdb_fts_backlog(sqlite3_int64 *backlog) {
+    *backlog = 0;
+    if (!ngdb_search_enabled()) return true;
+    sqlite3_int64 hi;
+    if (fts_done < 0 && !fts_step_sql(PS_FTS_DONE_GET, 0, 0, &fts_done)) { fts_done = -1; return false; }
+    if (!fts_step_sql(PS_FTS_HI, 0, 0, &hi)) return false;
+    *backlog = hi > fts_done ? hi - fts_done : 0;
+    return true;
+}
+
+/* In the open transaction: feed the next `step` seqs, more when that would
+ * leave over lag_max waiting (the bound on how far search may lag). */
+bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max) {
+    sqlite3_int64 backlog;
+    if (!ngdb_fts_backlog(&backlog)) return false;
+    if (backlog <= 0) return true;
+    if (step > backlog) step = backlog;
+    if (backlog - step > lag_max) step = backlog - lag_max;
+    sqlite3_int64 upto = fts_done + step;
+    if (!fts_step_sql(PS_FTS_FEED, fts_done, upto, NULL) || !fts_step_sql(PS_FTS_DONE_SET, upto, 0, NULL)) return false;
+    fts_done = upto;
+    return true;
+}
+
+/* A seq can come back: tag_index = sqlite lets SQLite pick max + 1, and
+ * memory mode restarts past max(seq) when its snapshot is unusable, so a
+ * deleted newest row's seq is reused. A new row at or below the mark pulls
+ * the mark back to just under it (nothing else lies above max + 1), so it
+ * is fed like any other. */
+static bool fts_seq_inserted(sqlite3_int64 seq) {
+    if (!ngdb_search_enabled()) return true;
+    if (fts_done < 0 && !fts_step_sql(PS_FTS_DONE_GET, 0, 0, &fts_done)) { fts_done = -1; return false; }
+    if (seq > fts_done) return true;
+    if (!fts_step_sql(PS_FTS_DONE_SET, seq - 1, 0, NULL)) { fts_done = -1; return false; }
+    fts_done = seq - 1;
     return true;
 }
 
 void ngdb_write_scratch_free(void) {
-    fts_pending = 0;
+    fts_done = -1;
     vanished_state = tomb_state = -1;
     free(tr_rows); free(tr_buf);
     tr_rows = NULL; tr_buf = NULL; tr_cap = tr_buf_cap = 0;
@@ -286,8 +326,6 @@ static storage_put_t insert_event(const event_t *ev) {
      * failed tag index fails the insert; the writer rolls the batch back. */
     sqlite3_int64 seq = mem ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
     put_seq_last = (int64_t) seq;
-    if (ngdb_search_enabled() && !fts_pending && ev->content && ev->content[0] && ng_search_kind(ev->kind))
-        fts_pending = seq;
     if (mem) {
         /* On OOM memidx marks itself broken and every tag query takes the
          * JSON scan until restart: the event is stored and found either way. */
@@ -299,12 +337,11 @@ static storage_put_t insert_event(const event_t *ev) {
                                    mseq, ca, ev->kind);
         else (void) memidx_add_event(ev->tags_json, ev->tags_json ? ev->tags_json_len : 0, mseq, ca, ev->kind);
     }
-    if ((!mem && !store_tags(ev, seq)) || !store_expiry(ev, seq)) {
+    if (!fts_seq_inserted(seq) || (!mem && !store_tags(ev, seq)) || !store_expiry(ev, seq)) {
         /* Undo the row (the delete triggers drop any tag / expiry rows
          * written). The undo's own statements overwrite the connection's
          * error code: tell a full database apart first. */
         const bool full = (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
-        (void) ngdb_fts_flush();
         sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
         if (del) {
             BIND_ID(del, 1);
@@ -314,8 +351,13 @@ static storage_put_t insert_event(const event_t *ev) {
         ngdb_mem_settle();
         return full ? STORAGE_PUT_FULL : STORAGE_PUT_FAILED;
     }
-    /* Outside a batch transaction (tests, tools): feed it now. */
-    if (fts_pending && sqlite3_get_autocommit(ngdb_conn) && !ngdb_fts_flush()) return STORAGE_PUT_FAILED;
+    /* Outside a batch transaction (tests, tools): index it now, atomically
+     * with the mark. */
+    if (ngdb_search_enabled() && sqlite3_get_autocommit(ngdb_conn)) {
+        bool ok = sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
+        if (ok) ok = ngdb_fts_step((sqlite3_int64) 1 << 60, 0) && sqlite3_exec(ngdb_conn, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+        if (!ok) { if (!sqlite3_get_autocommit(ngdb_conn)) sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL); ngdb_fts_reset(); }
+    }
     return STORAGE_PUT_INSERTED;
 #undef BIND_ID
 #undef BIND_PK
@@ -430,7 +472,6 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
     if (verdict == STORAGE_ADMIT_NEWEST && rc != SQLITE_DONE) verdict = STORAGE_ADMIT_FAILED;
     sqlite3_reset(sel);
     if (verdict == STORAGE_ADMIT_NEWEST) verdict = address_deleted(ev, dtag);
-    if (verdict == STORAGE_ADMIT_NEWEST && nv && !ngdb_fts_flush()) verdict = STORAGE_ADMIT_FAILED;
     if (verdict == STORAGE_ADMIT_NEWEST) {
         sqlite3_stmt *del = ngdb_ps(PS_DEL_ID);
         for (size_t i = 0; del && i < nv; i++) {
@@ -449,7 +490,6 @@ storage_admit_t ngdb_replaceable_admit(const event_t *ev, const char *dtag) {
 /* Run a prepared DELETE to completion and finalize it. true on success,
  * *deleted (if not NULL) = rows changed. */
 static bool run_delete(sqlite3_stmt *stmt, size_t *deleted) {
-    if (!ngdb_fts_flush()) { sqlite3_finalize(stmt); return false; }   /* see fts_pending */
     bool ok = sqlite3_step(stmt) == SQLITE_DONE;
     if (!ok) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
     else if (deleted) *deleted = (size_t) sqlite3_changes(ngdb_conn);
@@ -645,7 +685,7 @@ static bool mem_delete_tagged(char name, const char *value, int kind, void (*for
     if (st == NG_OK) {
         ok = prepare(kind > 0 ? "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?3 AND x.kind = ?4 AND " TAG_JSON_MATCH
                               : "SELECT lower(hex(x.id)) FROM event x WHERE x.seq = ?3 AND " TAG_JSON_MATCH, &sel) &&
-             prepare("DELETE FROM event WHERE seq = ?", &del) && ngdb_fts_flush();
+             prepare("DELETE FROM event WHERE seq = ?", &del);
         for (size_t i = 0; ok && i < got; i++) {
             sqlite3_bind_text(sel, 1, n, 1, SQLITE_STATIC);
             sqlite3_bind_text(sel, 2, value, -1, SQLITE_STATIC);
@@ -751,7 +791,7 @@ bool ngdb_vanish(const char *pubkey, time_t until, void (*forget)(const char *he
 }
 
 bool ngdb_delete_by_id(const char *id, size_t *deleted) {
-    if (!id || !ngdb_fts_flush()) return false;
+    if (!id) return false;
     sqlite3_stmt *stmt = ngdb_ps(PS_DEL_ID);
     if (!stmt) return false;
     uint8_t idb[32];

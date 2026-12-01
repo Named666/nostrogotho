@@ -114,20 +114,32 @@ typedef struct {
     int batch_max;
     unsigned timer_ms;
     long long next_timer;
+    bool (*idle)(void);                 /* storage idle_work (the NIP-50 feed) */
+    bool idle_more;                     /* it may have work: set by every batch */
 } knobs_t;
 
 static unsigned long long stat_batches, stat_events;
-static unsigned long long stat_us[3];   /* dispatch, commit, post (writer thread) */
+static unsigned long long stat_us[4];   /* dispatch, commit, post, idle work (writer thread) */
 
 /* Wait for work (or the next plugin timer) and dequeue up to batch_max
  * events into batch: group commit takes whatever queued while the previous
  * batch committed and never waits for more (a size/time linger was tried:
  * COMMIT cost scales with pages dirtied, not commits, and waiting starved
  * the publishers' in-flight window down to batches of 1-5 events).
+ * While nothing is queued, the storage's idle work (the NIP-50 feed) runs
+ * a chunk at a time, the queue checked between chunks.
  * Returns the count; *stop is set when stopping and the queue is empty. */
-static int writer_take(wjob_t **batch, const knobs_t *k, bool *stop) {
+static int writer_take(wjob_t **batch, knobs_t *k, bool *stop) {
     pthread_mutex_lock(&writer_mu);
     while (!writer_head && !ng_atomic_load(&stopping)) {
+        if (k->idle && k->idle_more) {
+            pthread_mutex_unlock(&writer_mu);
+            long long t = now_us();
+            k->idle_more = k->idle();
+            stat_us[3] += (unsigned long long) (now_us() - t);
+            pthread_mutex_lock(&writer_mu);
+            continue;
+        }
         if (!k->timer_ms) { pthread_cond_wait(&writer_cv, &writer_mu); continue; }
         long long wait = k->next_timer - now_ms();
         if (wait <= 0) break;
@@ -217,6 +229,8 @@ static void *writer_thread(void *arg) {
     if (k.batch_max > WRITER_BATCH) k.batch_max = WRITER_BATCH;
     k.timer_ms = relay_core_timer_interval();
     k.next_timer = k.timer_ms ? now_ms() : 0;
+    k.idle = st->idle_work;
+    k.idle_more = true;                 /* rows left unindexed by the last run */
     for (;;) {
         bool stop;
         int n = writer_take(batch, &k, &stop);
@@ -227,6 +241,7 @@ static void *writer_thread(void *arg) {
         }
         if (n == 0) continue;
         writer_commit(st, batch, results, n);
+        k.idle_more = true;
         long long t2 = now_us();
         stat_batches++; stat_events += (unsigned long long) n;
         writer_finish(batch, results, n, fan);
@@ -234,8 +249,8 @@ static void *writer_thread(void *arg) {
     }
     ngb_outbox_thread_done();
     if (getenv("NG_WRITER_STATS")) {
-        fprintf(stderr, "writer: dispatch %.2fs commit %.2fs post %.2fs\n",
-                (double) stat_us[0] / 1e6, (double) stat_us[1] / 1e6, (double) stat_us[2] / 1e6);
+        fprintf(stderr, "writer: dispatch %.2fs commit %.2fs post %.2fs idle-work %.2fs\n",
+                (double) stat_us[0] / 1e6, (double) stat_us[1] / 1e6, (double) stat_us[2] / 1e6, (double) stat_us[3] / 1e6);
         fprintf(stderr, "writer: %llu events in %llu batches (avg %.1f)\n",
                 stat_events, stat_batches, stat_batches ? (double) stat_events / (double) stat_batches : 0.0);
     }

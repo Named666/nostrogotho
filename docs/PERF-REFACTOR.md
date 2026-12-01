@@ -394,3 +394,41 @@ the event table reused count as "event"; FTS's real share was larger.)
 | hot-path copies | perf: user-space memcpy/memmove 0.75 % of all samples (~1.3 % of busy CPU), kernel socket/WAL copies ~1 % | **no change**: nothing worth cutting |
 | writer batch policy | not re-measured in this pass (the writer takes all queued work, cap 4096; see 5c) | unchanged |
 
+
+## 8. Fifth pass (t66u): NIP-50 index fed after OK
+
+The FTS5 index was about 29% of the writer's CPU (sync and merge 18.7%, feed 10.4%), all of it before
+the batch's COMMIT and so before every OK in it. It now trails the event table:
+
+- **Queue.** The event table is the queue. `meta.fts_done` is the seq up to which every row has been fed
+  to `event_fts`. Rows above the mark are waiting. The mark is written in the same transaction as the
+  rows it covers, so a crash (kill -9 included) loses nothing and feeds nothing twice. The next start
+  continues from the mark.
+- **Who feeds.** Only the single writer feeds, in two places:
+  - each batch's transaction feeds the next `NG_FTS_STEP` (64) seqs, or more if over `NG_FTS_LAG_MAX`
+    (100 000) would remain waiting;
+  - when its queue is empty, the writer feeds `NG_FTS_IDLE_CHUNK` (1 024) seqs per short transaction
+    until it catches up. A new event waits for at most one chunk.
+- **Durability unchanged.** synchronous=FULL; OK is sent only after the event row's durable commit. The
+  index is derived data, fed by later durable commits.
+- **Deletes.** The FTS delete trigger fires only for `seq <= fts_done`. A row deleted, replaced, expired
+  or vanished before it was fed has nothing to remove, and the feed never sees it, so nothing can come
+  back.
+- **Reused seqs.** tag_index = sqlite takes max + 1, and memory mode restarts past max(seq) when its
+  snapshot is unusable. A new row at or below the mark therefore pulls the mark back to just under it.
+  tests/test_fts_lag found this case through the crash test.
+- **Caches.** qcache never caches a filter with `search` (no change generation covers the index).
+- **Visibility semantics.**
+  - REQ, COUNT, ids, authors and tags see an event as soon as it is OK'd, as before.
+  - NIP-50 `search` sees it once the index catches up. Under normal load that happens in the same commit
+    (a batch of ≤ 64 events leaves no backlog, so there is no lag).
+  - Under a burst or saturation, search lags by at most `NG_FTS_LAG_MAX` events.
+  - The measured lag is below.
+- **Tests.** tests/test_fts_lag.c runs in both tag modes with tiny knobs:
+  - the lag bound;
+  - an exact index at every mark;
+  - pending delete, replace, expire and vanish;
+  - idle catch-up;
+  - seq reuse and rollback;
+  - kill -9 during catch-up, then restart, with every event indexed exactly once;
+  - no backlog with the default knobs.

@@ -26,7 +26,7 @@ extern NG_THREAD_LOCAL sqlite3 *ngdb_conn;
 
 /* Per-connection prepared statements for the hot write path, reused across
  * events (reset instead of prepare/finalize per insert). */
-enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_TAG_OVERFLOW, PS_ADDR_DEL_SEL,
+enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INSERT, PS_TAG_INSERT_CHUNK, PS_VANISH_CHECK, PS_FTS_FEED, PS_FTS_HI, PS_FTS_DONE_GET, PS_FTS_DONE_SET, PS_TAG_OVERFLOW, PS_ADDR_DEL_SEL,
        PS_RELAY_ENSURE, PS_SRC_OBSERVE, PS_CURSOR_GET, PS_CURSOR_PUT, PS_RELAY_STATUS,
        PS_PJ_OUTBOX_SEL, PS_PJ_EVENT, PS_PJ_FOLLOW_CLEAR, PS_PJ_FOLLOW_ADD, PS_PJ_AR_CLEAR, PS_PJ_AR_ADD, PS_PJ_REF_ADD,
        PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR,
@@ -43,7 +43,7 @@ enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INS
  * (measured: live p50 3 -> 6.5 ms on the realistic bench). Tested by EXPLAIN
  * in test_storage_query. */
 #define NGDB_FTS_FEED_SQL "INSERT INTO event_fts (rowid, content) SELECT seq, content FROM event" \
-                          " WHERE seq >= ? AND content != '' AND " NG_SEARCH_KIND_SQL("+kind")
+                          " WHERE seq > ?1 AND seq <= ?2 AND content != '' AND " NG_SEARCH_KIND_SQL("+kind")
 #define NGDB_EXPIRY_FILL_SQL \
     "INSERT OR REPLACE INTO event_expiry (seq, at)" \
     " SELECT e.seq, MIN(CAST(json_extract(j.value, '$[1]') AS INTEGER)) FROM event e," \
@@ -130,7 +130,11 @@ bool ngdb_search_enabled(void);
 /* tag_index_max_per_event: indexed tag rows per event; an event with more
  * gets a tag_overflow row and its extra tags are found by the JSON fallback. */
 int ngdb_tag_cap(void);
-bool ngdb_fts_flush(void);
+/* NIP-50 index after OK (storage_write.c): rows waiting (seq units); feed
+ * the next step of them in the open transaction (more when over lag_max
+ * waiting); forget the cached mark after a rollback. */
+bool ngdb_fts_backlog(sqlite3_int64 *backlog);
+bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max);
 void ngdb_fts_reset(void);
 /* tag_index = memory (storage_sqlite.c): the database runs memidx; the
  * next event seq; a just-inserted seq (rollback bookkeeping); apply the

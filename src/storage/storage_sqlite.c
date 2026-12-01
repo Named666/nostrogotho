@@ -47,6 +47,9 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_EXPIRY_DUE] = "SELECT lower(hex(e.id)), lower(hex(e.pubkey)) FROM event_expiry x JOIN event e ON e.seq = x.seq"
                       " WHERE x.at <= ? ORDER BY x.at LIMIT ?",
     [PS_FTS_FEED] = NGDB_FTS_FEED_SQL,
+    [PS_FTS_HI] = "SELECT coalesce(max(seq), 0) FROM event",
+    [PS_FTS_DONE_GET] = "SELECT coalesce((SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'fts_done'), 0)",
+    [PS_FTS_DONE_SET] = "INSERT OR REPLACE INTO meta (k, v) VALUES ('fts_done', ?1)",
     /* Acquisition metadata (storage_acquire.c). */
     [PS_RELAY_ENSURE] = "INSERT INTO relay_source (canonical_url, first_seen_at, last_seen_at) VALUES (?1, ?2, ?2)"
                         " ON CONFLICT(canonical_url) DO UPDATE SET last_seen_at = max(last_seen_at, excluded.last_seen_at)"
@@ -356,16 +359,19 @@ static bool mem_conn_setup(sqlite3 *db) {
  * the event table, keyed by seq). Encrypted / AUTH kinds and empty
  * content are not indexed. Inserts are fed in bulk, once per batch
  * (PS_FTS_FEED, storage_write.c), not by a per-row trigger: a per-row
- * FTS5 insert cost ~15-20 us/event on the writer. The delete trigger
- * stays; every DELETE on event first flushes the pending rows, so it
- * never issues an FTS5 'delete' for a row the index lacks. */
+ * FTS5 insert cost ~15-20 us/event on the writer. Rows are fed after their
+ * OK, up to meta 'fts_done' (storage_write.c); the delete trigger removes
+ * only rows at or below that mark, so it never issues an FTS5 'delete' for
+ * a row the index lacks. */
 static const char search_sql[] =
     "CREATE VIRTUAL TABLE IF NOT EXISTS event_fts USING fts5("
     "    content, content='event', content_rowid='seq',"
     "    tokenize='unicode61 remove_diacritics 2');"
     "DROP TRIGGER IF EXISTS event_fts_insert;"
-    "CREATE TRIGGER IF NOT EXISTS event_fts_delete AFTER DELETE ON event"
-    "  WHEN old.content != '' AND " NG_SEARCH_KIND_SQL("old.kind") " BEGIN"
+    "DROP TRIGGER IF EXISTS event_fts_delete;"     /* (re)created: older ones lack the fts_done test */
+    "CREATE TRIGGER event_fts_delete AFTER DELETE ON event"
+    "  WHEN old.content != '' AND " NG_SEARCH_KIND_SQL("old.kind")
+    "  AND old.seq <= (SELECT CAST(v AS INTEGER) FROM meta WHERE k = 'fts_done') BEGIN"
     "  INSERT INTO event_fts (event_fts, rowid, content) VALUES ('delete', old.seq, old.content);"
     "END;";
 
@@ -805,6 +811,13 @@ static bool storage_init_sqlite3(const char *dsn) {
         const char *abort_at = getenv("NG_TEST_MIGRATE_ABORT");     /* tests: die before the COMMIT */
         if (abort_at && strcmp(abort_at, "fts") == 0) { fprintf(stderr, "storage: NG_TEST_MIGRATE_ABORT\n"); abort(); }
     }
+    /* fts_done (storage_write.c): an index just built (or from before the
+     * mark) holds every stored row; with search off the mark goes. */
+    char done_have[32];
+    if (!meta_get("fts_done", done_have, sizeof done_have)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    if (db_search && (!had_fts || fts_stale || !done_have[0]) &&
+        !exec_or_close("INSERT OR REPLACE INTO meta (k, v) VALUES ('fts_done', (SELECT coalesce(max(seq), 0) FROM event));")) return false;
+    if (!db_search && !exec_or_close("DELETE FROM meta WHERE k = 'fts_done';")) return false;
     if (!exec_or_close("COMMIT;")) return false;
     if (db_tag_memory && !mem_index_init()) {
         if (ngdb_conn) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; }
@@ -974,16 +987,29 @@ static bool storage_begin_sqlite3(void) {
     mt_reset();
     return storage_exec_sqlite3("BEGIN IMMEDIATE");
 }
-/* The batch's pending search rows go in with the batch: a failed feed
- * fails the commit (the writer rolls back and answers error:). Memory
+/* Search rows of earlier batches go in with this one, a small step of
+ * them (NG_FTS_STEP seqs), or more when over NG_FTS_LAG_MAX are waiting;
+ * the rest is fed while the writer is idle (storage_idle_sqlite3). A failed
+ * feed fails the commit (the writer rolls back and answers error:). Memory
  * mode: the batch's deletes reach the index once committed; then a slice
  * of the dead-posting sweep and the memory cap, off the commit path. */
 static NG_THREAD_LOCAL bool commit_full;
 bool storage_commit_full(void) { return commit_full; }
 
+static long long env_ll(const char *name, long long dflt) {
+    const char *v = getenv(name);
+    return v && *v ? atoll(v) : dflt;
+}
+static long long fts_knob(int which) {   /* 0 step per batch, 1 lag max, 2 idle chunk */
+    static long long k[3] = { -1, -1, -1 };
+    if (k[which] < 0) k[which] = env_ll(which == 0 ? "NG_FTS_STEP" : which == 1 ? "NG_FTS_LAG_MAX" : "NG_FTS_IDLE_CHUNK",
+                                        which == 0 ? 64 : which == 1 ? 100000 : 1024);
+    return k[which];
+}
+
 static bool storage_commit_sqlite3(void) {
     commit_full = false;
-    if (!ngdb_fts_flush() || !storage_exec_sqlite3("COMMIT")) {
+    if (!ngdb_fts_step(fts_knob(0), fts_knob(1)) || !storage_exec_sqlite3("COMMIT")) {
         commit_full = ngdb_conn && (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
         return false;
     }
@@ -993,6 +1019,19 @@ static bool storage_commit_sqlite3(void) {
         memidx_enforce_cap();
     }
     return true;
+}
+/* Writer, between batches: feed one chunk of waiting search rows in its
+ * own transaction. true while rows are still waiting. */
+static bool storage_idle_sqlite3(void) {
+    sqlite3_int64 backlog;
+    if (!ngdb_conn || !ngdb_fts_backlog(&backlog) || backlog <= 0) return false;
+    if (!storage_exec_sqlite3("BEGIN IMMEDIATE")) return false;
+    if (!ngdb_fts_step(fts_knob(2), 0x7fffffffffffffffLL) || !storage_exec_sqlite3("COMMIT")) {
+        if (!sqlite3_get_autocommit(ngdb_conn)) storage_exec_sqlite3("ROLLBACK");
+        ngdb_fts_reset();
+        return false;
+    }
+    return backlog > fts_knob(2);
 }
 static bool storage_rollback_sqlite3(void) {
     ngdb_fts_reset();
@@ -1035,6 +1074,7 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->begin_batch = storage_begin_sqlite3;
     ctx->commit_batch = storage_commit_sqlite3;
     ctx->rollback_batch = storage_rollback_sqlite3;
+    ctx->idle_work = storage_idle_sqlite3;
     ctx->checkpoint = storage_checkpoint_sqlite3;
     ctx->relay_source_ensure = ngdb_relay_source_ensure;
     ctx->source_observe = ngdb_source_observe;

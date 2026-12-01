@@ -331,6 +331,9 @@ typedef struct storage_context {
     bool (*begin_batch)(void);
     bool (*commit_batch)(void);
     bool (*rollback_batch)(void);   /* after a failed commit */
+    /* optional, writer thread, outside a batch while no work is queued:
+     * deferred upkeep (the NIP-50 feed). true while more is waiting. */
+    bool (*idle_work)(void);
     /* Checkpointer thread: PASSIVE WAL checkpoint on this thread's own
      * connection (never blocks the writer). false on error. */
     bool (*checkpoint)(void);

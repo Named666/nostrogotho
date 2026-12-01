@@ -112,8 +112,9 @@ char *qcache_key(const filter_t *f, size_t n, char mode, int hll_offset, size_t 
     kb_num(&k, 'o', hll_offset);
     for (size_t i = 0; i < n && !k.bad; i++) {
         const filter_t *x = &f[i];
-        char rv[8];
-        if (x->search && ng_search_ext(x->search, "rank", rv, sizeof rv)) { k.bad = true; break; }
+        /* NIP-50: the index is fed after OK (no change generation marks it),
+         * so search results are never cached */
+        if (x->search) { k.bad = true; break; }
         kb_put(&k, "{", 1);
         kb_strs(&k, 'i', x->ids, x->ids_count);
         kb_strs(&k, 'a', x->authors, x->authors_count);
