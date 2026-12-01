@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """On-demand fetch of local misses (Phase D, acquire_fetch_misses): a REQ for
 event ids, or for kinds 0 / 3 / 10002 of authors, that this relay does not
-have asks the open upstreams once (bounded, deduplicated); the reply's EOSE
+have asks eligible upstreams once (bounded, deduplicated); the reply's EOSE
 then carries no NIP-67 "finish" (no false completeness), the fetched events
 take the normal ingestion path and arrive on the still-open subscription,
 and a later REQ finds them stored (EOSE "finish"). Not for big id lists
@@ -114,4 +114,60 @@ evs, eose = ws.req("a", {"ids": [other["id"]]})
 got = live(ws, "a", 2)
 check("acquire_fetch_misses = 0: EOSE finish, nothing fetched", eose[2:] == [["finish"]] and got == [], (eose, got))
 r.stop()
+# Inspect the actual subscriptions on three independently selected relays.
+# The unknown author in each round gives every seed a positive barrier.
+peers = [Upstream([]) for _ in range(3)]
+x, y, z = peers
+routes = Relay("acquire = 1\nacquire_firehose = 0\nacquire_hinted_relays = 0\n"
+               "projections = 0\nquery_cache_mb = 4\n" +
+               "".join(f"acquire_relay = {peer.url}\n" for peer in peers))
+check("all discovery relays connected", until(lambda: routes.logtext().count("acquire: connected to") == len(peers)))
+client = WS(routes.port)
+alice, bob, empty, offline, malformed, long_list = [Key() for _ in range(6)]
+
+def publish_list(key, tags, stamp):
+    event = key.ev("", 10002, tags, stamp)
+    reply = client.publish(event)
+    assert reply and reply[2], reply
+    return event
+
+def round_trip(label, keys, expected, *extra_filters, kinds=(0,)):
+    marker = Key().pk
+    starts = [len(peer.reqs()) for peer in peers]
+    client.req("route", {"kinds": list(kinds), "authors": [k.pk for k in keys] + [marker]}, *extra_filters)
+    def captured():
+        return [[f for m in peer.reqs()[start:] if m[1] == "ngf" for f in m[2:]]
+                for peer, start in zip(peers, starts)]
+    filters = until(captured, 5, ok=lambda batches: all(any(marker in f.get("authors", []) for f in fs) for fs in batches))
+    authors = [[pk for f in fs for pk in f.get("authors", [])] for fs in filters]
+    check(label, [sorted(a) for a in authors] ==
+          [sorted([k.pk for k in allowed] + [marker]) for allowed in expected], authors)
+    return filters
+
+publish_list(alice, [["r", x.url + "/", "write"], ["r", y.url, "read"]], now - 50)
+publish_list(bob, [["r", x.url, "future"], ["r", y.url]], now - 50)
+publish_list(empty, [], now - 50)
+publish_list(offline, [["r", "wss://offline.example", "write"], ["r", z.url, "read"]], now - 50)
+publish_list(malformed, [["r", z.url, "invalid"], ["r", x.url, "read"]], now - 50)
+publish_list(long_list, [["r", f"wss://relay{i}.example"] for i in range(35)] +
+             [["r", z.url, "read"], ["r", z.url, "write"]], now - 50)
+qualified = "12" * 32
+filters = round_trip("mixed signed lists, empty outboxes and a long list", [alice, bob, empty, offline, malformed, long_list], [[alice], [bob], [long_list]],
+                     {"ids": [qualified], "authors": [alice.pk]})
+check("an author-qualified id is never widened to a bare id", all("ids" not in f for fs in filters for f in fs), filters)
+round_trip("unchanged signed revision stays deduplicated", [alice], [[], [], []])
+publish_list(alice, [["r", y.url]], now - 40)
+round_trip("replacement reroutes inside the negative-cache window", [alice], [[], [alice], []], kinds=(0, 10002))
+publish_list(alice, [], now - 30)
+round_trip("withdrawing the last outbox takes effect immediately", [alice], [[], [], []])
+
+# The lowest id wins an equal-time replacement in NIP-01 mode.
+ties = [(alice.ev("", 10002, [["r", peer.url, "write"]], now - 20), i) for i, peer in enumerate(peers[:2])]
+(winner, dest), (loser, _) = sorted(ties, key=lambda pair: pair[0]["id"])
+assert client.publish(loser)[2]
+assert client.publish(winner)[2]
+expected = [[], [], []]; expected[dest].append(alice)
+round_trip("equal-time winner supplies the routes", [alice], expected)
+client.close(); routes.stop()
+for peer in peers: peer.stop()
 sys.exit(summary())

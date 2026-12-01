@@ -104,6 +104,9 @@ static const char *const ps_sql[PS_COUNT] = {
     [PS_Q_PROBE] = "SELECT created_at, seq FROM event WHERE pubkey = ?1 AND kind = ?2 AND created_at >= ?3"
                    " AND created_at <= ?4 ORDER BY created_at DESC LIMIT ?5",
     [PS_Q_ROW] = "SELECT " NGDB_EVENT_COLUMNS " FROM event WHERE seq = ?",
+    [PS_AUTHOR_OUTBOX] = "SELECT e.id, CASE WHEN ?2 THEN e.tags END, x.at <= unixepoch() FROM event e"
+                         " LEFT JOIN event_expiry x ON x.seq = e.seq WHERE e.pubkey = ?1 AND e.kind = 10002"
+                         " ORDER BY e.created_at DESC, e.id ASC LIMIT 1",
     [PS_Q_ID] = "SELECT id FROM event WHERE seq = ?",
 };
 static NG_THREAD_LOCAL sqlite3_stmt *ps[PS_COUNT];
@@ -1044,6 +1047,7 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->project_step = ngdb_project_step;
     ctx->interest = ngdb_interest;
     ctx->hinted = ngdb_hinted;
+    ctx->author_outbox = ngdb_author_outbox;
 }
 
 /* ---- backup / check (offline tools, main.c --backup / --check-db) ---- */

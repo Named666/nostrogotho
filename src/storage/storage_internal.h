@@ -31,7 +31,7 @@ enum { PS_INSERT, PS_TOMB_CHECK, PS_TOMB_ADD, PS_REPL_SEL, PS_DEL_ID, PS_TAG_INS
        PS_PJ_OUTBOX_SEL, PS_PJ_EVENT, PS_PJ_FOLLOW_CLEAR, PS_PJ_FOLLOW_ADD, PS_PJ_AR_CLEAR, PS_PJ_AR_ADD, PS_PJ_REF_ADD,
        PS_PJ_DEL_FOLLOW, PS_PJ_DEL_AR, PS_PJ_DEL_REF, PS_PJ_TRIM, PS_PJ_CKPT_GET, PS_PJ_CKPT_PUT, PS_PJ_OBS_AR,
        PS_PJ_OUTBOX_MAX, PS_PJ_PENDING3, PS_PJ_FOLLOWERS_N, PS_PJ_FOLLOWERS, PS_EXPIRY_PUT, PS_EXPIRY_DUE,
-       PS_Q_PROBE, PS_Q_ROW, PS_Q_ID, PS_COUNT };
+       PS_Q_PROBE, PS_Q_ROW, PS_Q_ID, PS_AUTHOR_OUTBOX, PS_COUNT };
 /* NIP-40 expiry index: (seq, earliest valid expiration) of every stored
  * event that has one. Filled by the insert path (event_expiration, C) and,
  * for a database from before the index, once by this statement (the same
@@ -84,6 +84,7 @@ extern bool ngdb_proj_on;
 #define PJ_MAX_FOLLOWS 20000            /* p tags taken from one kind-3 (follow_edge) */
 #define PJ_FRESH_MAX   4096             /* outbox rows a projection read checks for pending changes (else: the generic path) */
 int ngdb_project_step(int max, int64_t *applied_seq);
+ng_status_t ngdb_author_outbox(const char *pubkey, char winner[65], const char *const *urls, int count, uint64_t *matches);
 ng_status_t ngdb_observed_author(const uint8_t eid[32], int64_t relay_id, int64_t now);
 ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
                           char **lists, int *counts);
