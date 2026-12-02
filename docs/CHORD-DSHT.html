@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nostrogotho Chord-DSHT Design Specification</title>
+<style>
+:root {color-scheme: light dark; --paper:#f8f7f2; --ink:#182721; --muted:#435b53; --line:#b8c9bf; --panel:#eaf1eb; --link:#0d6254}
+@media (prefers-color-scheme:dark) { :root {--paper:#141e1a; --ink:#eef5ed; --muted:#b9cec3; --line:#456057; --panel:#1d3028; --link:#8adfc8} }
+* {box-sizing:border-box}
+body {margin:0; background:var(--paper); color:var(--ink); font:1rem/1.65 system-ui,sans-serif}
+main {max-width:74rem; margin:auto; padding:clamp(1rem,4vw,4rem)}
+h1,h2,h3 {line-height:1.15; text-wrap:balance}
+h1 {font:600 clamp(2.4rem,7vw,5rem)/1 Georgia,serif; letter-spacing:-.045em; max-width:15ch; margin:.2em 0}
+h2 {font-size:clamp(1.5rem,3vw,2.2rem); margin-top:2.5rem; border-top:1px solid var(--line); padding-top:1.2rem}
+p,li,dd {max-width:85ch}
+a {color:var(--link); text-underline-offset:.2em}
+a:focus-visible,summary:focus-visible,button:focus-visible,select:focus-visible {outline:3px solid var(--link); outline-offset:3px}
+.lede {font-size:1.25rem; max-width:66ch}
+.status,figcaption,small {color:var(--muted)}
+nav {display:flex; flex-wrap:wrap; gap:.5rem 1rem; border-block:1px solid var(--line); padding:.75rem 0}
+table {border-collapse:collapse; width:100%; margin:1rem 0}
+th,td {padding:.7rem; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; overflow-wrap:anywhere}
+th,pre,.lab,.flow div {background:var(--panel)}
+pre {padding:1rem; overflow:auto}
+code {font-family:ui-monospace,monospace; font-size:.9em}
+p code, td code {overflow-wrap:anywhere}
+details {border:1px solid var(--line); padding:.7rem 1rem; margin:1rem 0}
+summary,button {cursor:pointer; font-weight:650}
+button,select {font:inherit; background:var(--paper); color:var(--ink); border:1px solid var(--line); padding:.4rem; border-radius:.25rem; max-width:100%}
+figure {margin:1rem 0}
+.flow {display:flex; gap:.65rem; align-items:center}
+.flow div {flex:1; padding:.7rem; border:1px solid var(--line)}
+small {display:block}
+figcaption {margin-top:.5rem}
+.lab {padding:1rem; display:grid; grid-template-columns:max-content minmax(0,1fr); gap:.5rem 1rem; align-items:center}
+output {display:block; grid-column:1 / -1; white-space:pre-wrap; margin-top:.5rem}
+.method dt {font-weight:700}
+.method dd {margin:0 0 .75rem}
+@media (max-width:38rem) {.flow {flex-direction:column; align-items:stretch} .flow span {text-align:center; transform:rotate(90deg)} .lab {grid-template-columns:1fr} th,td {padding:.4rem; font-size:.91rem}}
+@media print { :root {color-scheme:light; --paper:white; --ink:black; --muted:#333; --line:#aaa; --panel:#eee; --link:#12483f} main {padding:0} nav,button {display:none} tr {break-inside:avoid} }
+</style>
+</head>
+<body>
+<main>
+<header>
+<h1>Nostrogotho Chord-DSHT</h1>
+<p>Design specification · Pilot profile</p>
+<nav aria-label="Contents">
+<a href="#start">Local contract</a>
+<a href="#walkthrough">Routing walkthrough</a>
+<a href="#pilot">Release gates</a>
+<a href="#identity">Identity</a>
+<a href="#dependencies">Integration</a>
+<a href="#1-what-the-branch-already-does">1. What the branch already does</a>
+<a href="#2-respecting-relay-choices">2. Respecting relay choices</a>
+<a href="#3-keys-preferred-peers-and-replicas">3. Keys, preferred peers and replicas</a>
+<a href="#4-peer-discovery-and-wire-profile">4. Peer discovery and wire profile</a>
+<a href="#5-client-queries-and-acceptance">5. Client queries and acceptance</a>
+<a href="#6-what-can-enter-public-replication">6. What can enter public replication</a>
+<a href="#7-snapshot-transfer-repair-and-churn">7. Snapshot transfer, repair and churn</a>
+<a href="#8-patch-sequence-and-acceptance-gates">8. Patch sequence and acceptance gates</a>
+</nav>
+</header>
+<p class="lede">A standard Nostr client should find an eligible public note when its author’s relay is offline. A relay operator should be able to join, keep serving during a partition, and leave without transferring exclusive ownership or breaking ordinary writes.</p>
+<p class="status"><strong>Status</strong> · Proposed federation profile for <code>Chord-DSHT</code>. The local mechanisms below are implemented at the cited revisions. The routing and federation gates describe work to validate before deployment.</p>
+<h2 id="start">Start with a complete relay</h2>
+<p>Use one SQLite-backed relay and two independent clients. Hold the commit for a new signed kind-1 event and verify no positive <code>OK</code> arrives. Release it, wait for <code>OK</code>, kill the process, reopen the same database, then ask for the ID with the second client. Expect one event before <code>EOSE</code>. Resubmit it and check that a fresh query still returns one copy. This checks process restart durability. Power-loss durability has a separate storage contract.</p>
+<details><summary>Run the local feedback loop</summary>
+<pre><code>cc -o nob nob.c &amp;&amp; ./nob
+python3 tests/test_durability.py
+tools/run_ctests.sh test_ring</code></pre>
+<p>Use the local durability suite for relay assertions and the ring vectors for placement. Keep the first change focused on fixing destination selection. The browser examples on this page test illustrative rules with fixed inputs. Run the relay suites to verify the server.</p></details>
+<dl class="method">
+<dt>Nakamoto · complete participant</dt><dd>Prove publish, acknowledge and retrieve end to end before asking a peer to help. Introduce conflicting membership views only after the local contract holds.</dd>
+<dt>Davis · shorten the edit loop</dt><dd>Open this page directly and run its placement vectors without a build, network, or relay key. Keep each relay failure attributable to one fixture and one patch.</dd>
+<dt>Torvalds · use independent callers</dt><dd>Test with standard clients and a plain external relay. Replay both a targeted author miss under an outbox outage and a many-author feed with overlapping copies. The second workload can expose overhead the first hides.</dd>
+</dl>
+<h2 id="walkthrough">Follow a note through the relay</h2>
+<figure>
+<div class="flow" aria-label="Client request, local SQLite lookup, then bounded remote acquisition">
+<div><strong>Client</strong><small>Standard NIP-01 REQ</small></div><span aria-hidden="true">→</span>
+<div><strong>Gateway</strong><small>Local snapshot + live subscription</small></div><span aria-hidden="true">→</span>
+<div><strong>Remote acquisition</strong><small>Signed preferences, then permitted public copies</small></div>
+</div>
+<figcaption>Remote acquisition starts on an eligible miss or refresh. Every returned event passes the original filter and access checks.</figcaption>
+</figure>
+<div class="lab">
+<label for="operation">Operation</label>
+<select id="operation"><option value="author">Fetch Alice’s posts</option><option value="mentions">Fetch mentions of Bob</option><option value="delivery">Deliver Alice’s note tagging Bob (opt-in)</option></select>
+<label for="offline">Unavailable relay</label>
+<select id="offline"><option value="none">None</option><option value="A">A · Alice’s outbox</option><option value="B">B · Bob’s inbox</option></select>
+<output id="route" aria-live="polite">Query A for Alice’s posts.</output>
+<noscript><p>A is Alice’s signed write relay. B is Bob’s signed read relay. C volunteers public copies of Alice’s notes. See the routing table for all operations.</p></noscript>
+</div>
+<h2 id="pilot">Release gates</h2>
+<p>Run the same fixed client traces at equal retention and visibility with local-only, preference-only, and preference-plus-provider configurations. Record successful lookups by scenario, p95 time to first event, p95 publish acknowledgement latency, requests and bytes per lookup, and partial results. Collect only aggregate telemetry. Freeze budgets before the pilot. The figures below are proposed pilot criteria, with no benchmark result implied.</p>
+<table><thead><tr><th>Gate</th><th>Observable result</th></tr></thead><tbody>
+<tr><td>Local relay</td><td>Zero early positive acknowledgements for newly stored events. Every acknowledged fixture is retrieved once after restart.</td></tr>
+<tr><td>Preference resolver</td><td>Zero dials to the unrelated fixture relay. Known-empty, replacement, tie, withdrawal and unreachable outcomes remain distinguishable. A failed named delivery stays failed or pending even if a peer serves a public copy.</td></tr>
+<tr><td>Read-only federation pilot</td><td>Three peers and one ordinary relay. Recover every authorized fixture already stored by an eligible reachable provider during an outbox outage. Zero unauthorized payloads or IDs in peer reads or provider exports. Standard healthy-path p95 latency rises by at most 10% vs the preference-only run, with a proposed remote budget of three concurrent acquisition dials per job and a two-second deadline.</td></tr>
+<tr><td>Optional repair and wider queries</td><td>Advance only if the pilot measures misses caused by unavailable copies or insufficient query coverage. Compare repair bytes, convergence time and visibility after restart. Defer network snapshots, global indexes and locality routing until the corresponding measurement justifies them.</td></tr>
+</tbody></table>
+<details><summary>Run the placement vectors</summary>
+<p>These checks exercise the proposed lookup math for a sorted peer view. The interoperability fixture below covers wire encoding separately.</p>
+<button id="vectors" type="button">Run vectors</button>
+<output id="vector-results" aria-live="polite"></output>
+</details>
+<h2 id="identity">Relay identity and enablement</h2>
+<p><strong>Pilot requirement.</strong> A storage participant supplies its own dedicated relay <code>nsec</code>. Each node signs locally and sends only its derived x-only public key and signatures. Standard relay operation remains available with federation disabled. Validate the configured private key and any configured public-key binding before enabling a storage role. Explicitly admit the matching public key for the pilot database. Key rotation replaces the admitted identity and token. Refresh records while keeping previously committed data under its original retention policy.</p>
+<p><strong>Current branch.</strong> The relay identity loader at <code>b7968d9</code> reads a 64-hex secret from <code>relay_secret_key_file</code> and checks <code>relay_self</code> if configured. Accepting an <code>nsec</code> directly is part of the proposed operator input contract. Reuse the existing identity path with explicit NIP-19 decoding at the configuration boundary. Keep the secret in a restricted local file or signer, and keep it out of flags, logs, peer records and browser inputs. <a href="https://github.com/Named666/nostrogotho/blob/b7968d94528a299889a6a23351733be9d72347c9/src/core/main.c#L105-L131">Current identity loader</a></p>
+<h2 id="dependencies">Integration boundaries</h2>
+<table><thead><tr><th>Component</th><th>First milestone dependency</th></tr></thead><tbody>
+<tr><td>Nostrogotho</td><td>Owns admission, SQLite writes, visibility, destination resolution, and the optional peer extension.</td></tr>
+<tr><td>Client applications, including ZION</td><td>Use ordinary Nostr frames. An independent client validates the relay contract. A later client can expose partial coverage when the protocol provides it.</td></tr>
+<tr><td>CrossWeb and BaseDOM</td><td>Can consume the standard client path or present status in downstream apps. The relay pilot and this reference page run independently of both projects.</td></tr>
+</tbody></table>
+
+<p>The following sections use MUST, SHOULD and MAY for the proposed profile. “NIP-666” is the project’s working name for the peer extension. The branch evidence table cites the prior source review at <code>0a9300e</code>.</p>
+<h2 id="1-what-the-branch-already-does">1. What the branch already does</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Area</th>
+<th>Observed at the reviewed commit</th>
+<th>Design consequence</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Ring and shard math</td>
+<td><code>ring_successor</code> finds the first token at or clockwise after a point. <code>vshard_owner</code> calls it with the <strong>last key of an entire prefix shard</strong>. The implementation sorts supplied tokens in process. The running relay has no peer membership or distributed lookup service. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/util/ring.c#L34-L110">Ring implementation</a></td>
+<td>Build peer discovery around these functions. Choose one placement rule for reads, retention and repair.</td>
+</tr>
+<tr class="even">
+<td>Signed preferences</td>
+<td><code>apply_nip65</code> projects read/write directions into <code>author_relay</code>. <code>ngdb_hinted</code> opens candidates from signed write evidence for configured interests. <code>ngdb_interest</code> mixes write-direction observations, kind-3 hints and signed evidence. An unrecognized marker currently falls through to “both.” The projection takes up to 32 relay entries. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_project.c#L175-L198">Projection</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_project.c#L340-L434">Routing query</a></td>
+<td>Separate the signed winner from other evidence. Preserve known-empty and truncated lists. Ignore malformed directions.</td>
+</tr>
+<tr class="odd">
+<td>Upstream acquisition</td>
+<td><code>acquire.c</code> has pooled WS/WSS sessions, bounded fetches, retry/backoff and provenance. <code>take_fetch</code> sends an ID/profile miss batch to every eligible open session. Outbound <code>AUTH</code> challenges are ignored. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/acquire.c#L226-L260">Miss dispatch</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/acquire.c#L870-L896">Inbound replies</a></td>
+<td>Add destination and access context to fetch work before attaching the overlay. Give admitted peer sessions their own authentication scope.</td>
+</tr>
+<tr class="even">
+<td>Local storage and delivery</td>
+<td>The SQLite writer commits batches before normal successful stored-event responses. <code>relay_core</code> joins a local history snapshot to live delivery with a local sequence watermark. <code>storage_read.c</code> already merges author/kind streams. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/ngb_writer.c#L150-L192">Writer</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/relay_core.c#L385-L414">History/live boundary</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_read.c#L492-L595">Local reads</a></td>
+<td>Keep one event-admission path. Worker shards, SQLite row sequences and database filenames have local meaning.</td>
+</tr>
+<tr class="odd">
+<td>Snapshots</td>
+<td><code>--segment-export</code>, <code>--segment-verify</code> and <code>--segment-import</code> work on local files. Export selects <code>event</code> rows by author range. Verification checks hashes, signatures, range and counts. Import makes a verification pass before feeding the normal writer. The export SQL has no peer visibility predicate. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/segment.c#L119-L209">Exporter</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/segment.c#L217-L301">Verifier</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/segment.c#L382-L436">Importer</a></td>
+<td>Reuse the format and verifier. Gate network export on a public-sharing predicate and a separate check for suppression evidence.</td>
+</tr>
+<tr class="even">
+<td>Repair</td>
+<td>The NIP-77 responder builds a policy-checked snapshot. <code>r_start</code> in the acquiring client scans storage directly and reconciles a bounded time window with a configured upstream. It fetches missing IDs in one direction. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/nips/nip77.c#L1-L26">Responder</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/acquire.c#L270-L354">Repair client</a></td>
+<td>Reuse Negentropy for supported filters. Apply egress policy before constructing a peer digest. A healthy repair session alone cannot certify a replica.</td>
+</tr>
+</tbody>
+</table>
+<p>Section 7 of the supplied architecture and section 15 of the implementation notes call for author-key placement, overlapping replicas, conservative retirement and a local SQLite writer. The branch has progressed beyond their baseline. Its <code>storage_vfs.c</code> coalesces <strong>local</strong> WAL writes. Its <code>test_handoff.py</code> exercises the history/live boundary of a subscription. Cross-node membership, transport of verified pieces and distributed handoff still need implementation. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/docs/IMPLEMENTATION-SPEC.md#L283-L287">Implementation notes</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/docs/ARCHITECTURE-1.md#L763-L792">Branch progress checklist</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_vfs.h#L1-L29">Local VFS</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_handoff.py">Handoff test</a></p>
+<h2 id="2-respecting-relay-choices">2. Respecting relay choices</h2>
+<p>The resolver takes an <strong>operation</strong> as well as a key. It keeps the acting client’s permitted destinations, the subject’s signed preferences, and the federation’s peer map as separate inputs. A relay URL alone carries no claim of membership, authorship, or access.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Operation</th>
+<th>Destinations and behavior</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Fetch Alice’s posts, profile or follow list</td>
+<td>Serve eligible local hits. For a remote author query, schedule Alice’s signed <strong>write</strong> relays first. A public provider can supply missing results under the caller’s read policy.</td>
+</tr>
+<tr class="even">
+<td>Fetch mentions of Bob (<code>#p</code>)</td>
+<td>Query Bob’s signed <strong>read</strong> relays for the mentions. A peer storing events <em>authored by</em> Bob has no special coverage of events <em>mentioning</em> Bob.</td>
+</tr>
+<tr class="odd">
+<td>Accept an ordinary client <code>EVENT</code></td>
+<td>The client selected this relay. Apply local policy and acknowledge the local outcome even when another peer is preferred for the shard. An ordinary submission carries no instruction to publish on the client’s behalf to other public relays.</td>
+</tr>
+<tr class="even">
+<td>Publish a public event on behalf of an explicitly opted-in client</td>
+<td>For NIP-65 delivery, schedule the author’s <strong>write</strong> relays and the <strong>read</strong> relays of each valid <code>p</code>-tagged recipient. Deduplicate canonical URLs. Send the author’s current signed <code>10002</code> to the same destinations where permitted. Track acknowledgements by destination. An explicitly restricted destination set bounds the entire operation.</td>
+</tr>
+<tr class="odd">
+<td>Deliver a private message or a protected event</td>
+<td>NIP-17 gift wraps use only the recipient’s signed <code>kind 10050</code> <code>relay</code> entries. An absent or unusable list stops this delivery. For a NIP-70 <code>["-"]</code> event, the author authenticates to the destination or the relay refuses it. Exclude both paths from general forwarding, provider records and public snapshots. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/17.md">NIP-17</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/42.md">NIP-42</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/70.md">NIP-70</a></td>
+</tr>
+<tr class="even">
+<td>Search, or act for a user with relay blocks</td>
+<td>Apply the acting user’s available NIP-51 blocked-relay list (<code>10006</code>) before dialing on their behalf. Their search-relay list (<code>10007</code>) applies to search. Keep private list contents within that user’s access context. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/51.md">NIP-51</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/50.md">NIP-50</a></td>
+</tr>
+</tbody>
+</table>
+<p><strong>Preference resolution</strong></p>
+<ol type="1">
+<li>Find <code>kind 10002</code> by exact author. Start with the local canonical event, then configured metadata/discovery relays or caller-permitted known relays. Revalidate the event ID and signature. For a given author, highest <code>created_at</code> wins and lowest event ID breaks a tie. Replace the entire prior list, including removed URLs. If projections lag, read the winning stored event for routing decisions. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md">NIP-01</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/65.md">NIP-65</a></li>
+<li>Read valid <code>r</code> tags. An omitted marker means both directions. <code>read</code> and <code>write</code> select their named direction. Ignore unknown markers and unusable URLs. Merge duplicate URL directions within the winning event. Normalize scheme, host, default port and empty root path while preserving distinct relay paths. Retain the signed original and its event ID. A deletion, applicable expiry or newer empty list invalidates the cached routes it supersedes. A local cap limits concurrent work. Excess valid entries remain pending or explicitly omitted from coverage.</li>
+<li>Distinguish <strong>unknown list</strong>, <strong>known list with zero destinations for this operation</strong>, and <strong>named destinations currently unreachable</strong>. Only the first permits ordinary discovery to choose an unannounced default for public reads. For the latter two, an allowed cached public copy may answer a read. Keep the missing preference coverage visible. For outbound delivery, record each refusal, timeout or policy exclusion. A ring peer’s receipt cannot satisfy delivery to a named relay.</li>
+<li>Treat kind-3 hints, <code>e</code>/<code>p</code>/<code>a</code> relay hints, NIP-19 pointers and prior successful fetches as evidence about a possible copy. NIP-11 <code>self</code> identifies a relay key when available. NIP-66 <code>30166</code> observations and <code>10166</code> monitor announcements can inform reachability. Only the author’s signed list sets that author’s preferences. Re-check its winning ID before outbound dispatch or retry. Cancel obsolete queued work and update subscriptions on a list change. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/02.md">NIP-02</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/19.md">NIP-19</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/11.md">NIP-11</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/66.md">NIP-66</a></li>
+</ol>
+<p><strong>Example.</strong> Alice names <code>wss://a.example</code> for writes. Bob names <code>wss://b.example</code> for reads. Alice publishes a public note tagging Bob. An authorized delivery service targets A and B. A reader seeking Alice’s post looks at A. Bob’s mentions query looks at B. The ring may suggest C, and an independent D may already hold the note. If B is offline, a copy at C helps a permitted public read. Delivery to Bob’s named inbox remains pending. When Alice replaces A with E, new author-directed work targets E after the gateway learns the signed update. D may continue serving its eligible public copy.</p>
+<h2 id="3-keys-preferred-peers-and-replicas">3. Keys, preferred peers and replicas</h2>
+<p>A federation chooses a shared 32-byte <code>database_id</code> and a fixed author-shard prefix width <code>B</code>. A peer generates its own x-only secp256k1 identity. One admitted storage node contributes one token in v1. Directory-capable storage peers form the placement ring. A gateway or cache may participate without a token. An outside relay named in <code>10002</code> can be contacted without joining anything.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Value</th>
+<th>Encoding and calculation</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Node token</td>
+<td><code>SHA256(ASCII("nip666:node:v1") || database_id[32] || node_pubkey[32])</code>. Concatenate raw bytes.</td>
+</tr>
+<tr class="even">
+<td>Author and event keys</td>
+<td>Use the raw 32-byte public key for an author and the raw 32-byte ID for an event. They address different namespaces. Decode hex before routing.</td>
+</tr>
+<tr class="odd">
+<td>Tag key</td>
+<td><code>SHA256(ASCII("nip666:tag:v1") || UTF8(name) || 0x00 || UTF8(value))</code>. This branch primitive reserves a key space. Only author-shard discovery is specified for v1.</td>
+</tr>
+<tr class="even">
+<td>Shard</td>
+<td><code>0 ≤ B ≤ 24</code>. Let <code>S</code> be the top <code>B</code> bits of the author key. Its inclusive interval is <code>[S × 2^(256−B), (S+1) × 2^(256−B)−1]</code>. <code>B=0, S=0</code> covers the whole space.</td>
+</tr>
+<tr class="odd">
+<td>Preferred storage and directory peers</td>
+<td>Compare coordinates as unsigned 256-bit big-endian values. Begin at the <strong>successor of the shard’s inclusive last key</strong>, wrapping to the smallest token. Walk clockwise for <code>R</code> distinct eligible physical peers, counting the first. Each peer chooses which copies to retain.</td>
+</tr>
+</tbody>
+</table>
+<p>A point lookup uses the first token <code>≥ key</code>. A shard lookup uses the same operation on <code>last(B,S)</code>. For example, let token prefixes be <code>52 00…00</code> and <code>90 00…00</code>. An author at <code>51 00…00</code> has point successor <code>52</code>. With <code>B=4</code> the author belongs to shard <code>5</code>, which ends at <code>5f ff…ff</code> and has preferred peer <code>90</code>. <strong>Reads and background placement MUST agree on <code>90</code> for that shard.</strong> The branch already exposes both primitives. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/util/ring.c#L34-L110">Ring implementation</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_ring.c">Ring vectors</a></p>
+<p>Reject duplicate tokens. An empty ring yields no candidate. A singleton yields one distinct peer. Start a pilot with <code>B=8</code> and <code>R=3</code> as proposed settings. Prefer distinct configured failure domains within the clockwise walk and record any shortfall. Use the deterministic rule “take the first peer in each unseen domain, then fill from the skipped peers in original order.” Unknown domains share one bucket. Use configured physical host identities to avoid counting two keys on the same host twice. Domain labels come from local admission policy. A timeout triggers another attempt or a partial result. Conflicting views can legitimately produce different candidate sets. A view change alone never triggers deletion. Virtual shards are ranges in a local index. A small storage node can pack many ranges into one SQLite file. A larger implementation may spread them across files, and a gateway can host zero persistent shards.</p>
+<h2 id="4-peer-discovery-and-wire-profile">4. Peer discovery and wire profile</h2>
+<p><strong>Bootstrap.</strong> Configure the database ID, shard width, admitted public keys and at least one <code>(node key, peer WSS URL)</code> seed for a joining node. A founding node can start alone. Start with a sorted table of signed node advertisements from configured seeds. Resolve successors locally and contact them directly. Cost is <code>O(log N)</code> local comparisons per lookup and <code>O(N)</code> membership state. Measure that cost before adding Chord fingers, neighbor stabilization or Coral locality tiers. The DSHT property used now is that multiple short-lived provider records can coexist, including claims from off-ring holders. <a href="https://doi.org/10.1145/964723.383071">Chord</a> · <a href="https://www.usenix.org/conference/nsdi-04/democratizing-content-publication-coral">Coral</a></p>
+<p><strong>Two records suffice for the pilot.</strong> Use the earlier proposal’s provisional addressable <code>kind 36666</code> only on explicitly enabled peer endpoints. Its number is a pilot convention pending allocation review. Standard Nostr <code>EVENT</code>, <code>REQ</code>, <code>EOSE</code>, <code>CLOSE</code> and <code>OK</code> carry the records. The receiving service authenticates the connecting node with NIP-42, checks federation admission and verifies each original record signature, including relayed records. Verify TLS against the signed or configured endpoint. NIP-42 authenticates the dialing node to the accepting relay. A valid relay certificate and a node-signed endpoint advertisement bind the reverse direction under the pilot trust model. An operator may pin a seed out of band. Keep peer records outside public feeds, search, counts, replication inputs and author-relay projections. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md">NIP-01</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/42.md">NIP-42</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/docs/ARCHITECTURE-1.md#L405-L455">Project control-event proposal</a></p>
+<table>
+<thead>
+<tr class="header">
+<th>Record</th>
+<th>Exactly one signed <code>d</code> tag</th>
+<th>Required decoded JSON <code>content</code> for an active record</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Node</td>
+<td><code>ng1/&lt;db&gt;/node</code></td>
+<td><code>{"v":1,"type":"node","state":"active","peer":"wss://node.example/peer","relay":"wss://node.example","roles":["directory","storage"],"caps":["req"]}</code>. <code>peer</code> serves control records, <code>relay</code> serves ordinary public event queries. Known roles are <code>directory</code>, <code>storage</code>, <code>cache</code> and <code>gateway</code>. Only keys admitted for both directory and storage contribute tokens.</td>
+</tr>
+<tr class="even">
+<td>Provider</td>
+<td><code>ng1/&lt;db&gt;/author/&lt;B&gt;/&lt;S&gt;</code></td>
+<td><code>{"v":1,"type":"provider","state":"active","scope":"public-v1"}</code>. The signer claims it can serve some eligible events in that shard from the <code>relay</code> in its active node record. A signer retaining only shareable suppression evidence can also advertise that range. Active provider records require an admitted storage or cache role. An optional <code>manifest</code> and <code>evidence</code> pair enables the snapshot protocol in section 7.</td>
+</tr>
+</tbody>
+</table>
+<p><code>&lt;db&gt;</code> is 64 lowercase hex characters. <code>&lt;B&gt;</code> and <code>&lt;S&gt;</code> are decimal integers with no leading zeros other than <code>0</code>. Require the configured <code>B</code> and <code>0 ≤ S &lt; 2^B</code>. The public key in the Nostr envelope is the issuer. Multiple signers with the same <code>d</code> represent multiple candidates. Field order in the <em>decoded content</em> has no meaning. Verify the event against its original content string. Reject ambiguous duplicate fields, unknown major versions, wrong database or range and invalid signatures. Ignore unrecognized optional fields or capabilities. A withdrawal uses the same address with <code>state:"withdrawn"</code>, <code>v</code> and <code>type</code>, and <code>scope</code> for a provider. Endpoints and hashes are unnecessary on a withdrawal.</p>
+<p>Require one NIP-40 <code>expiration</code> tag carrying Unix seconds. For this pilot accept a lifetime of 1–3,600 seconds after <code>created_at</code> and at most 60 seconds of future clock skew. Use a validated, unexpired record and renew by half its lifetime. At a given <code>(kind, signer, d)</code> keep the NIP-01 winner, including a withdrawal. Retain the winning timestamp and ID at least until every superseded record could have expired (<code>winner.created_at + 3,600 + 60</code>). Removing an expired record from the live view must preserve that replay protection. A peer that missed a withdrawal may use an older signed claim until its expiry, so a lookup always verifies availability at the serving endpoint. On restart recover the watermark before processing cached advertisements. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md">NIP-01</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/40.md">NIP-40</a></p>
+<p><strong>Lookup and publication</strong></p>
+<ol type="1">
+<li>Exchange current node records with seeds using <code>REQ</code> on the node <code>d</code>, bounded batches of admitted authors, and a live subscription. Re-query on reconnect or refresh. Recompute tokens and sort eligible peers. A signed role still requires local admission and a usable endpoint. Deduplicate endpoints before dialing and page or batch admitted signers so a relay history limit cannot silently truncate the membership view.</li>
+<li>A holder with local public data or shareable suppression evidence signs its own provider record. Send it to the shard’s directory candidates. If unavailable, use a bounded clockwise overflow or configured seed and retry the normal destinations later. On joins and view changes, republish live records to the new set while old records expire. Caches can retain verified records up to the signed expiry. Lookups start at the same candidates and may consult overflow/seed caches. An empty answer means “no provider discovered in this attempt.”</li>
+<li>Ask with <code>{"kinds":[36666],"#d":["ng1/&lt;db&gt;/author/&lt;B&gt;/&lt;S&gt;"]}</code> after substituting the actual address. Merge records per signer. Resolve each against a current node advertisement for the same database, then request the original events over the advertised relay endpoint with standard filters. Progress across candidates on failure, under a shared deadline and fan-out cap. The public read planner always applies section 2.</li>
+<li>Distinguish <code>OK</code> for storing a <strong>control record</strong>, <code>OK</code> for an <strong>event</strong> at a specific relay, and a verified <strong>snapshot</strong> from a named source. Each attests only to its own operation. Stale links, refused connections and negative lookups expire. Limit request rate, records per signer, concurrent dials and retries. Validate the actual connected address as well as the advertised URL. Reuse the existing verified TLS and private-address policy for learned endpoints. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_acquire_hinted.py">Hinted-relay tests</a></li>
+</ol>
+<p><strong>Signed interoperability fixture.</strong> At test time <code>1796040000</code>, with the signer admitted and the database configured as shown, this record indexes an active provider for <code>B=8, S=90</code>. At <code>1796041800</code> it expires. The signature covers the exact <code>content</code> string below.</p>
+<div class="sourceCode" id="cb1"><pre class="sourceCode json"><code class="sourceCode json"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="fu">{</span></span>
+<span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;id&quot;</span><span class="fu">:</span> <span class="st">&quot;3e452135e1be594bfe0688a11bed1418d383e4b1ad842a25acb98ae513aecb4b&quot;</span><span class="fu">,</span></span>
+<span id="cb1-3"><a href="#cb1-3" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;pubkey&quot;</span><span class="fu">:</span> <span class="st">&quot;f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9&quot;</span><span class="fu">,</span></span>
+<span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;created_at&quot;</span><span class="fu">:</span> <span class="dv">1796040000</span><span class="fu">,</span></span>
+<span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;kind&quot;</span><span class="fu">:</span> <span class="dv">36666</span><span class="fu">,</span></span>
+<span id="cb1-6"><a href="#cb1-6" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;tags&quot;</span><span class="fu">:</span> <span class="ot">[</span></span>
+<span id="cb1-7"><a href="#cb1-7" aria-hidden="true" tabindex="-1"></a>    <span class="ot">[</span><span class="st">&quot;d&quot;</span><span class="ot">,</span> <span class="st">&quot;ng1/1111111111111111111111111111111111111111111111111111111111111111/author/8/90&quot;</span><span class="ot">],</span></span>
+<span id="cb1-8"><a href="#cb1-8" aria-hidden="true" tabindex="-1"></a>    <span class="ot">[</span><span class="st">&quot;expiration&quot;</span><span class="ot">,</span> <span class="st">&quot;1796041800&quot;</span><span class="ot">]</span></span>
+<span id="cb1-9"><a href="#cb1-9" aria-hidden="true" tabindex="-1"></a>  <span class="ot">]</span><span class="fu">,</span></span>
+<span id="cb1-10"><a href="#cb1-10" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;content&quot;</span><span class="fu">:</span> <span class="st">&quot;{</span><span class="ch">\&quot;</span><span class="st">v</span><span class="ch">\&quot;</span><span class="st">:1,</span><span class="ch">\&quot;</span><span class="st">type</span><span class="ch">\&quot;</span><span class="st">:</span><span class="ch">\&quot;</span><span class="st">provider</span><span class="ch">\&quot;</span><span class="st">,</span><span class="ch">\&quot;</span><span class="st">state</span><span class="ch">\&quot;</span><span class="st">:</span><span class="ch">\&quot;</span><span class="st">active</span><span class="ch">\&quot;</span><span class="st">,</span><span class="ch">\&quot;</span><span class="st">scope</span><span class="ch">\&quot;</span><span class="st">:</span><span class="ch">\&quot;</span><span class="st">public-v1</span><span class="ch">\&quot;</span><span class="st">}&quot;</span><span class="fu">,</span></span>
+<span id="cb1-11"><a href="#cb1-11" aria-hidden="true" tabindex="-1"></a>  <span class="dt">&quot;sig&quot;</span><span class="fu">:</span> <span class="st">&quot;c5c6294df2db020b3461774ebddb5ce1b0b5f011e3507369b30181cab94e88fc933a122ba74c55bfd417b66e9c537b489385f50a463fa106ffab849ca462aa1d&quot;</span></span>
+<span id="cb1-12"><a href="#cb1-12" aria-hidden="true" tabindex="-1"></a><span class="fu">}</span></span></code></pre></div>
+<h2 id="5-client-queries-and-acceptance">5. Client queries and acceptance</h2>
+<p>A gateway first applies the original client filter and its authorization context to local storage. Attach acquisition only to a miss or a requested refresh. Put the operation, exact filters, permitted destinations, preference-event IDs, access scope and deadline on each job. Two subscriptions can share an upstream request when those constraints match. Apply each client’s original predicates again before delivery. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage.h#L304-L365">Storage API</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_acquire.c#L20-L97">Existing acquisition metadata</a></p>
+<table>
+<thead>
+<tr class="header">
+<th>Query shape</th>
+<th>Planning rule</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Exact event ID</td>
+<td>Check local storage, caller-supplied event hints and known sources. If the author is independently known, include that author’s write relays and eligible shard providers. An ID by itself cannot identify the author shard.</td>
+</tr>
+<tr class="even">
+<td>One or many authors</td>
+<td>Resolve outboxes per author, group authors by eligible destination, and issue bounded batches. One downstream request can touch many shards. Reuse the same upstream work across compatible readers.</td>
+</tr>
+<tr class="odd">
+<td>Mentions, threads and tags</td>
+<td>Use the tagged recipient’s read relays for <code>#p</code>. For <code>#e</code> or <code>#t</code>, use local indexes and bounded relevant sources. Knowing where the root event lives gives one lead for replies.</td>
+</tr>
+<tr class="even">
+<td>Latest, ranking and search</td>
+<td>Use the local time, tag, engagement and search indexes, or a caller-permitted service with declared coverage. A ranking result identifies its policy and time window. Add a global event-ID directory or tag/time index only if traces show which lookups it would save.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>History and live events.</strong> Register live interests before scanning history. Initially use the branch’s cache-first behavior: return the local snapshot, omit NIP-67 <code>finish</code> when remote acquisition is pending, and deliver events arriving later through the open subscription. A gateway that later promises <em>merged history</em> MUST wait for each planned leg’s <code>EOSE</code>, terminal failure or deadline. Merge by <code>created_at</code> descending and event ID ascending, deduplicate overlapping copies by ID, apply per-filter limits, and take the union across filters. Fetch another page when duplicates or access checks exhaust the first page. A timestamp alone cannot page past equal-time ties reliably. Where a source cannot page a tie completely within budget, mark the attempt partial. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md">NIP-01</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/67.md">NIP-67</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_read.c#L492-L595">Local merge</a></p>
+<p>For merged history, send a bounded <code>NOTICE</code> naming the subscription and partial outcome on a failed required leg, then one <code>EOSE</code> and the buffered qualifying live events. Across providers, retain the winning replaceable/addressable event and apply authorized deletions before filling each history limit. Omit <code>finish</code> in that case. <code>limit:0</code> requests live events only. Release downstream interests on <code>CLOSE</code>, replacement of the connection-local subscription ID or disconnect. Generation-tag callbacks so a late result cannot enter a replacement subscription. Resume with overlap and ID deduplication. If a bounded live buffer overflows, close the affected subscription with a retryable reason. A local SQLite watermark applies only to its originating database.</p>
+<p><strong>Counts.</strong> A local <code>COUNT</code> reports its advertised local scope. An exact federated event count requires the union of eligible IDs over the declared sources. Scalar counts from overlapping replicas cannot be added. If a requested scope is unavailable, return NIP-45 <code>CLOSED</code> or a specifically agreed narrower result. Reserve <code>approximate:true</code> for a real estimate with a defined population. A source timeout does not turn an exact local count into that estimate. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/45.md">NIP-45</a></p>
+<p><strong>Writes.</strong> Validate event ID, signature, expiry, authentication and admission once through the existing worker/writer and NIP plugins. Any willing relay may accept. For a stored-event service promising local durability, acknowledge after the local durable commit, or after verifying an already committed copy under that promise. Preserve the author, original signature and event ID when fetching or transferring an event. Preserve the branch’s ephemeral event behavior. A local power-loss durability promise requires <code>db_sync=full</code> or a backend with an equivalent guarantee. Report <code>normal</code> at its weaker durability level. Pilot <code>R</code> is a background retention target. An ordinary external <code>OK</code>, duplicate hint, directory write, or cached provider claim cannot prove <code>R</code> durable copies. A storage-free gateway can serve reads. It MUST decline a durable write unless it can obtain an authenticated commit acknowledgement from an agreed durable backend for that event. Count distinct durable backends only for an explicitly offered replication commitment. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/ngb_writer.c#L150-L192">Writer</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_durability.py">Durability tests</a></p>
+<h2 id="6-what-can-enter-public-replication">6. What can enter public replication</h2>
+<p><code>public-v1</code> is the proposed pilot sharing scope. Enable it explicitly per participating relay. Start with public metadata, notes, follow lists, reposts, reactions, relay lists and long-form posts (kinds <code>0, 1, 3, 6, 7, 16, 10002, 30023</code>), plus authorized shareable suppression evidence described below. Additional event classes require a named profile revision. A client or gateway can still fetch other kinds normally under the destination’s Nostr rules.</p>
+<p>A payload qualifies only if the source permits anonymous delivery <strong>and</strong> public redistribution, and the receiver’s admission policy accepts it. Exclude expired, ephemeral, protected, private or group-scoped events, wrapped messages, access-dependent results, control records and relay-local moderation data. Check reposts for embedded protected content. Apply the same eligibility decision to outgoing event bytes, IDs, counts, Negentropy inputs, evidence and snapshot pieces. Treat unresolved visibility as ineligible. Learned endpoints receive public data only within the operator’s sharing policy. NIP-65 names normal relay destinations. Operator sharing policy decides whether an eligible public copy participates in this overlay. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/17.md">NIP-17</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/29.md">NIP-29</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/40.md">NIP-40</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/70.md">NIP-70</a></p>
+<p>Keep four facts independently: the signed event, which relay supplied it, the permitted peer scope, and what a particular acquisition or repair actually covered. Reuse <code>relay_source</code>, <code>event_source</code> and <code>author_relay</code>. Retain the winning preference event even when it produces no usable projection rows. Add only the peer record watermark and per-source peer repair checkpoint the first deployment needs. Scope checkpoints by database, peer, policy and shard. The writer owns durable changes. Network work runs off the writer and gateway event loops. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_acquire.c#L20-L97">Acquisition schema</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/storage/storage_project.c#L175-L198">Projection code</a></p>
+<h2 id="7-snapshot-transfer-repair-and-churn">7. Snapshot transfer, repair and churn</h2>
+<p><strong>Initial deployment.</strong> Directory lookup and ordinary <code>REQ</code> work without network segment transfer. For a known public author set, two participating peers may each initiate a normal NIP-77 reconciliation over exact NIP-01 filters, then use <code>REQ</code> to fetch missing events. Apply public visibility before emitting the first sketch. Standard NIP-77 compares selected IDs. It has no standard arbitrary author-interval selector and transfers neither event payloads nor deletion history. Never send a made-up prefix filter to an ordinary relay. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/77.md">NIP-77</a></p>
+<p><strong>Keeping copies current.</strong> In snapshot-enabled mode, flag a shard for replication in the transaction that commits an eligible change, or recover the work through a bounded durable rescan. This includes deletions and expiry. Coalesce updates per shard. Publish the changed offer to its preferred peers. Each willing peer that receives the record pulls the new offer and records its verified checkpoint. A new note therefore reaches a running replica even when nobody is reading that author. Compare payload and evidence digests before scheduling further copies. Renewals with identical data require no transfer. An unavailable peer stays in the retry queue with backoff.</p>
+<p><strong>Optional snapshot capability (<code>segment-v1</code>).</strong> Once scoped export is implemented, preserve the branch’s v1 author-segment format: one SQLite read snapshot, an inclusive prefix range, canonical row order <code>(pubkey ASC, kind ASC, created_at DESC, id ASC)</code>, and newline-delimited events in SHA-256-named pieces of at most 1 MiB. <code>id_digest</code> hashes the ordered concatenation of raw 32-byte event IDs. <code>q0</code> is the source’s snapshot <code>MAX(event.seq)</code>. Different sources with the same event set can have different <code>q0</code> values and manifest hashes. Compare event sets by the ordered ID digest within the same scope. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/segment.h#L1-L46">Segment format</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/core/segment.c#L119-L209">Exporter</a></p>
+<table>
+<thead>
+<tr class="header">
+<th>Transfer step</th>
+<th>Proposed contract</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>Offer</td>
+<td>An active node with <code>segment-v1</code> adds <code>"segment-v1"</code> to <code>caps</code>. Its signed provider record binds two lowercase SHA-256 digests, <code>manifest</code> and <code>evidence</code>, to <code>(database_id, public-v1, B, S)</code>. Produce both from the same source snapshot. The first manifest selects eligible payloads. The second uses the <strong>same segment format</strong> for eligible signed suppression evidence. Empty evidence uses a valid zero-event segment.</td>
+</tr>
+<tr class="even">
+<td>Fetch</td>
+<td>Derive the HTTPS origin from the signed <code>peer</code> WSS URL. Use <code>GET /.well-known/nostrogotho-dsht/v1/&lt;db&gt;/manifest/&lt;digest&gt;</code> and <code>GET /.well-known/nostrogotho-dsht/v1/&lt;db&gt;/piece/&lt;digest&gt;</code>. Authenticate each request with NIP-98 <code>kind 27235</code>, exact absolute URL, <code>GET</code>, signature and a 60-second time window. Serve only active, authorized manifest objects and their referenced pieces. Recheck eligibility when policy, deletion or expiry invalidates an offer. Refuse redirects. Use <code>401/403</code> for credential/access failures, <code>404/410</code> for unavailable objects and <code>429</code> for rate limits. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/98.md">NIP-98</a></td>
+</tr>
+<tr class="odd">
+<td>Verify</td>
+<td>Stage under local byte, item, manifest and concurrency caps. Verify the expected signed manifest hashes, both declared ranges and <code>q0</code>, integer fields, SHA-256 of each piece, event counts, ID digests, original IDs/signatures, canonical row order and uniqueness within each segment. Duplicate IDs across the two segments are harmless. Verify scope on every event. Reject an inconsistent or incompletely verified package. Stream hashes and bound disk use during transfer.</td>
+</tr>
+<tr class="even">
+<td>Apply</td>
+<td>Apply authorized suppression evidence first, then ingest surviving payloads through the normal writer and let local indexes rebuild. Persist the source/manifest checkpoint only after the work is durably accounted for. Crash or refusal leaves an incomplete job. Retrying a hash-addressed piece or event is idempotent. Count a peer as synchronized to this particular offer only after all eligible rows and evidence have been accounted for.</td>
+</tr>
+<tr class="odd">
+<td>Catch up</td>
+<td>Re-read the current signed offer after installation. If it changed, fetch only missing pieces from the new offer and repeat within budget. Also reconcile known public authors with overlapping windows to pick up late publications. Snapshot refresh covers newly encountered authors. A future range/delta stream needs explicit negotiation and a durable source-scoped change cursor covering inserts <strong>and</strong> removals. <code>q0</code>, a timestamp and the social-projection outbox are each insufficient as that cursor.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Suppression survives repair.</strong> A payload absent from a remote snapshot might be deleted, withheld, evicted or simply unknown. Only evidence with the required authority changes local suppression. Persist verified kind-5 requests for known public targets, including ID tombstones and authorized address cutoffs. Apply NIP-01 winner ordering to replaceable and addressable events, including <code>d</code> when applicable. For suppressions that rely on a winner, retain its permitted signed evidence and local high-water mark even after payload eviction. Re-evaluate NIP-40 expiry at delivery. Share a public signed <code>kind 62</code> across peers only when it names <code>ALL_RELAYS</code>. Apply a relay-specific request at its named service. Preserve private deletion evidence within its original access scope, including recipient-authorized gift-wrap deletion. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md">NIP-01</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/09.md">NIP-09</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/40.md">NIP-40</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/62.md">NIP-62</a></p>
+<p>An evidence segment contains the original authorized, shareable kind-5 requests, globally addressed kind-62 requests and any public signed replacement winners needed for this shard. When a deletion arrives before its target, retain its signer-scoped local tombstone. Establish that the target and request may be shared before including either in a public package. Keep sufficient evidence to validate signer, target/address, kind and time bounds. Keep private targets and identifiers out of public evidence. If required evidence has been pruned or cannot be shared under the profile, downgrade coverage, omit the snapshot offer for that scope and keep serving permitted point reads. Receiving a signed list of IDs from a storage node gives it no power to delete another author’s posts. The branch’s offline reconstruction test covers one ordinary deletion and a replacement. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/nips/nip09.c#L88-L175">Deletion implementation</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_segment.py">Segment tests</a></p>
+<p><strong>Join, partition, leave.</strong> A joining node announces its endpoint, computes its preferred shards, contacts their prior holders and any other advertised providers, and pulls in the background. The old and new peers can both ingest throughout. A warming node may advertise partial public availability as soon as it has eligible data. A verified snapshot describes only its source and cut in time. During a partition, each side keeps serving and applying local policy. After reconnection, exchange advertisements and repair compatible scopes in both directions. A draining node withdraws its provider records. A crash lets them expire. Keep previously acknowledged durable data according to the original retention commitment. Disk-pressure eviction starts with expendable caches. Retiring durable copies requires explicit retention policy and verified surviving coverage under the promised durability model.</p>
+<h2 id="8-patch-sequence-and-acceptance-gates">8. Patch sequence and acceptance gates</h2>
+<table>
+<thead>
+<tr class="header">
+<th>Order</th>
+<th>Smallest change</th>
+<th>Demonstration required to advance</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>1. Correct routing before adding peers</td>
+<td>Add an operation-aware resolver over the existing preference store and acquisition queues. Fix unknown-marker promotion, detect empty/truncated winners and narrow <code>take_fetch</code> dispatch.</td>
+<td>Alice’s write-only relay, Bob’s read-only relay and an unrelated live upstream record different requests. A replacement, removal, equal-time tie or blocked URL changes only the eligible destinations. A cached copy never satisfies a named delivery receipt.</td>
+</tr>
+<tr class="even">
+<td>2. Discover providers and serve ordinary reads</td>
+<td>Add default-off peer configuration, signed node/provider records, admission, scoped lookup and NIP-42 on peer sessions. Reuse <code>ring.c</code> and the Nostr client path.</td>
+<td>Three configured peers plus a plain external Nostr relay. A gateway reads a public note via the author’s external outbox and retrieves a permitted copy when that source is offline. Two signers can advertise the same shard. Test wrap, empty/singleton rings, replayed withdrawals, expiry, wrong database, timeouts and conflicting views.</td>
+</tr>
+<tr class="odd">
+<td>3. Transfer and repair scoped snapshots</td>
+<td>Add a public export predicate, evidence retention/export, authenticated piece retrieval, durable progress and retry. Keep the local backup CLI usable.</td>
+<td>Reject tampered pieces and wrong scopes. A crash between pieces or after ingestion resumes safely. A concurrent new publication appears in catch-up. Deleted, superseded, expired or restricted content stays out of public reads, counts, sketches and exports after restart. Both peers accept the same public event during a partition and converge by ID after repair.</td>
+</tr>
+<tr class="even">
+<td>4. Expand queries where measured</td>
+<td>Add bounded multi-source history only for the workload that needs it. Track duplicate rates, history/live buffer size, provider availability, repair bytes, query fan-out, partial outcomes and p95 latency.</td>
+<td>Compare the same client trace against local-only and NIP-65-only baselines at equal retention and visibility. Include a many-author feed, tied timestamps, overlapping replicas, <code>CLOSE</code>/replacement, stalled peers and ID-deduplicated counts. Show which new lookups succeed and their latency/byte cost.</td>
+</tr>
+</tbody>
+</table>
+<p><strong>Historical baseline at 0a9300e.</strong> On Linux, this review built the pinned revision with <code>cc -o nob nob.c &amp;&amp; ./nob</code> and ran <code>tools/run_ctests.sh test_ring</code> and the Python suites listed below. All nine focused suites passed. These results cover the branch mechanisms in section 1. Cross-node gates in the table above remain implementation acceptance criteria.</p>
+<table>
+<thead>
+<tr class="header">
+<th>Focused suite</th>
+<th style="text-align: right;">Passed checks</th>
+<th>Focused suite</th>
+<th style="text-align: right;">Passed checks</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>test_ring.c</code></td>
+<td style="text-align: right;">29</td>
+<td><code>test_segment.py</code></td>
+<td style="text-align: right;">16</td>
+</tr>
+<tr class="even">
+<td><code>test_acquire_hinted.py</code></td>
+<td style="text-align: right;">16</td>
+<td><code>test_acquire_repair.py</code></td>
+<td style="text-align: right;">10</td>
+</tr>
+<tr class="odd">
+<td><code>test_projections.py</code></td>
+<td style="text-align: right;">20</td>
+<td><code>test_nip77.py</code></td>
+<td style="text-align: right;">35</td>
+</tr>
+<tr class="even">
+<td><code>test_handoff.py</code></td>
+<td style="text-align: right;">5</td>
+<td><code>test_durability.py</code></td>
+<td style="text-align: right;">6</td>
+</tr>
+<tr class="odd">
+<td><code>test_consistency.py</code></td>
+<td style="text-align: right;">16</td>
+<td><strong>Total</strong></td>
+<td style="text-align: right;"><strong>153</strong></td>
+</tr>
+</tbody>
+</table>
+<p>Two independent key-derivation vectors are available immediately. With 32 bytes of <code>0x11</code> for the database and 32 bytes of <code>0x22</code> as the hash-input node key, the token is <code>ab6759c16fc9168d4c9b8e703ddd5a1aa81522c3336241d4b0bf976f162ecb7d</code>. The tag key for <code>("t","nostr")</code> is <code>a689fdf408287d9e1d61f356b3717ec9f95efd5b65188bff810e39465b649240</code>. The signed provider fixture in section 4 covers the wire encoding separately. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_ring.c">Branch vectors</a></p>
+<p><strong>Open decisions before a wider deployment.</strong> Set retention duration, replica failure domains and acceptable degraded coverage with the operators who will provide the copies. Measure the rate of public misses unresolved by NIP-65 before introducing any global event-ID index. Measure membership traffic before adding fingers or locality tiers. Recheck the control kind allocation and publish cross-implementation fixtures before advertising a public extension. The first pilot succeeds when a standard client finds a public event across cooperating stores, the author’s named destinations keep their meaning, and a peer can leave without forcing other relays to stop accepting writes.</p>
+
+</main>
+<script>
+"use strict";
+const operation = document.querySelector("#operation");
+const offline = document.querySelector("#offline");
+const route = document.querySelector("#route");
+
+function showRoute() {
+  const failed = offline.value;
+  const messages = {
+    author: failed === "A"
+      ? "A is offline. C can supply an eligible cached note if public reads are allowed. Outbox coverage is incomplete."
+      : "Query A for Alice’s posts.",
+    mentions: failed === "B"
+      ? "B is offline. The inbox query is incomplete. C’s author-shard copy does not establish coverage of Bob’s mentions."
+      : "Query B for Bob’s mentions.",
+    delivery: failed === "none"
+      ? "Attempt delivery to A and B. Track each relay’s acknowledgement independently."
+      : `Attempt delivery to A and B. ${failed} is offline, so its delivery stays pending. A copy at C cannot satisfy that receipt.`
+  };
+  route.textContent = messages[operation.value];
+}
+operation.addEventListener("change", showRoute);
+offline.addEventListener("change", showRoute);
+showRoute();
+
+function successor(tokens, key) {
+  return tokens.find(token => token >= key) ?? tokens[0] ?? null;
+}
+
+function shardEnd(author, bits) {
+  const suffix = BigInt(256 - bits);
+  const start = (author >> suffix) << suffix;
+  return start + (1n << suffix) - 1n;
+}
+
+document.querySelector("#vectors").addEventListener("click", () => {
+  const tokens = [0x52n << 248n, 0x90n << 248n];
+  const author = 0x51n << 248n;
+  const end = shardEnd(author, 4);
+  const cases = [
+    ["Point successor is 52", successor(tokens, author) === tokens[0]],
+    ["Shard successor is 90", successor(tokens, end) === tokens[1]],
+    ["Exact token is included", successor(tokens, tokens[1]) === tokens[1]],
+    ["Ring wraps above the last token", successor(tokens, shardEnd(author, 0)) === tokens[0]],
+    ["Singleton returns one candidate", successor([tokens[1]], author) === tokens[1]],
+    ["Empty view returns no candidate", successor([], end) === null]
+  ];
+  document.querySelector("#vector-results").textContent = cases
+    .map(([label, passed]) => `${passed ? "PASS" : "FAIL"} · ${label}`)
+    .join("\n");
+});
+</script>
+</body>
+</html>
