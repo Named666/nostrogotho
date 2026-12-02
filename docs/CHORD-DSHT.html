@@ -68,6 +68,9 @@ output {display:block; grid-column:1 / -1; white-space:pre-wrap; margin-top:.5re
 <p>Use one SQLite-backed relay and two independent clients. Hold the commit for a new signed kind-1 event and verify no positive <code>OK</code> arrives. Release it, wait for <code>OK</code>, kill the process, reopen the same database, then ask for the ID with the second client. Expect one event before <code>EOSE</code>. Resubmit it and check that a fresh query still returns one copy. This checks process restart durability. Power-loss durability has a separate storage contract.</p>
 <details><summary>Run the local feedback loop</summary>
 <pre><code>cc -o nob nob.c &amp;&amp; ./nob
+python3 -m venv .venv
+. .venv/bin/activate
+python3 -m pip install coincurve websocket-client
 python3 tests/test_durability.py
 tools/run_ctests.sh test_ring</code></pre>
 <p>Use the local durability suite for relay assertions and the ring vectors for placement. Keep the first change focused on fixing destination selection. The browser examples on this page test illustrative rules with fixed inputs. Run the relay suites to verify the server.</p></details>
