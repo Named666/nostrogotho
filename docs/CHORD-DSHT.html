@@ -50,6 +50,7 @@ output {display:block; grid-column:1 / -1; white-space:pre-wrap; margin-top:.5re
 <a href="#start">Local contract</a>
 <a href="#walkthrough">Routing walkthrough</a>
 <a href="#pilot">Release gates</a>
+<a href="#latency-rings">Latency rings</a>
 <a href="#identity">Identity</a>
 <a href="#dependencies">Integration</a>
 <a href="#1-what-the-branch-already-does">1. What the branch already does</a>
@@ -102,13 +103,26 @@ tools/run_ctests.sh test_ring</code></pre>
 <tr><td>Local relay</td><td>Zero early positive acknowledgements for newly stored events. Every acknowledged fixture is retrieved once after restart.</td></tr>
 <tr><td>Preference resolver</td><td>Zero dials to the unrelated fixture relay. Known-empty, replacement, tie, withdrawal and unreachable outcomes remain distinguishable. A failed named delivery stays failed or pending even if a peer serves a public copy.</td></tr>
 <tr><td>Read-only federation pilot</td><td>Three peers and one ordinary relay. Recover every authorized fixture already stored by an eligible reachable provider during an outbox outage. Zero unauthorized payloads or IDs in peer reads or provider exports. Standard healthy-path p95 latency rises by at most 10% vs the preference-only run, with a proposed remote budget of three concurrent acquisition dials per job and a two-second deadline.</td></tr>
-<tr><td>Optional repair and wider queries</td><td>Advance only if the pilot measures misses caused by unavailable copies or insufficient query coverage. Compare repair bytes, convergence time and visibility after restart. Defer network snapshots, global indexes and locality routing until the corresponding measurement justifies them.</td></tr>
+<tr><td>Optional repair and wider queries</td><td>Advance only if the pilot measures misses caused by unavailable copies or insufficient query coverage. Compare repair bytes, convergence time and visibility after restart. Defer network snapshots and global indexes until their own measurements justify them.</td></tr>
 </tbody></table>
 <details><summary>Run the placement vectors</summary>
-<p>These checks exercise the proposed lookup math for a sorted peer view. The interoperability fixture below covers wire encoding separately.</p>
+<p>These checks exercise the proposed lookup math for a sorted peer view. The vectors also cover exact latency thresholds. The interoperability fixture below covers wire encoding separately.</p>
 <button id="vectors" type="button">Run vectors</button>
 <output id="vector-results" aria-live="polite"></output>
 </details>
+<h2 id="latency-rings">Latency rings and lookup widening</h2>
+<p>Use Coral’s locality-first discovery and overlapping, expiring provider records, Chord’s clockwise successor rule within each ring, and EpiChord’s bounded parallel lookups with routing state refreshed from verified replies. These are Nostrogotho’s proposed thresholds. <a href="https://www.usenix.org/conference/nsdi-04/democratizing-content-publication-coral">Coral</a> · <a href="https://dspace.mit.edu/entities/publication/bf9624fd-2fd3-4775-beaa-f7ad6a3c00e0">EpiChord</a></p>
+<table><thead><tr><th>Lookup scope</th><th>Eligibility from this gateway</th></tr></thead><tbody>
+<tr><td>&lt;36 ms ring</td><td>Fresh measured RTT strictly below 36 ms.</td></tr>
+<tr><td>&lt;72 ms ring</td><td>Fresh measured RTT strictly below 72 ms.</td></tr>
+<tr><td>&lt;216 ms ring</td><td>Fresh measured RTT strictly below 216 ms.</td></tr>
+<tr><td>Global fallback</td><td>All admitted directory peers, including peers at or above 216 ms and peers with unknown or stale RTT.</td></tr>
+</tbody></table>
+<p><strong>Pilot membership.</strong> Derive nested, gateway-local ring views from one authenticated membership table. Keep the same node token in every view. Compute the successor of the same inclusive shard-end key in each view and walk clockwise for further candidates. A peer measured at 36 ms first qualifies at &lt;72 ms. A peer at 216 ms first qualifies globally. The gateway dials candidates directly. Shared Coral-style clusters and multi-hop routing require a separate membership contract.</p>
+<p><strong>Measurement.</strong> Use a monotonic clock and a correlated ping/pong on the authenticated peer session. Start with a short rolling median and age out idle samples. Measure on established sessions first, cap probes, and back off failed endpoints. Tune freshness and smoothing against measured tier changes under churn.</p>
+<p><strong>Publication and lookup.</strong> Publish signed records to the global shard directory candidates. Nearby directory peers can answer from locally held or cached signed records, subject to expiry and replacement rules. Start at the lowest tier and widen on an empty view, miss, unusable provider or hedge timer. Track tried directory peers by identity and scope across tiers. Deduplicate provider fetches by endpoint and access context. Reserve room for global fallback under a single deadline, concurrency cap and attempt cap. A directory hit supplies a lead. Verify the original event at the provider before counting the lookup as recovered. Preserve signed NIP-65 preference priority and caller destination limits.</p>
+<p><strong>Placement and load.</strong> Keep global successor placement and failure-domain accounting for retention. RTT changes steer lookups. They never trigger migration or deletion. Nearby caches can volunteer overlapping copies. Use expiring records, per-signer caps, coalescing and backoff before adding Coral-style load-aware placement. Track provider latency separately from directory RTT.</p>
+<p><strong>Acceptance gate.</strong> Compare warm and cold traces against the global-only ring with identical budgets. Cover empty views, exact thresholds, stale RTT, duplicate candidates, a slow provider, and a partition. Track p95 time to first eligible event, hit rate by tier, fallback rate, lookup messages, probe traffic, and incomplete results. Advance when warm p95 improves, eligible fixture recovery holds, and cold p95 stays within the agreed regression budget.</p>
 <h2 id="identity">Relay identity and enablement</h2>
 <p><strong>Pilot requirement.</strong> A storage participant supplies its own dedicated relay <code>nsec</code>. Each node signs locally and sends only its derived x-only public key and signatures. Standard relay operation remains available with federation disabled. Validate the configured private key and any configured public-key binding before enabling a storage role. Explicitly admit the matching public key for the pilot database. Key rotation replaces the admitted identity and token. Refresh records while keeping previously committed data under its original retention policy.</p>
 <p><strong>Current branch.</strong> The relay identity loader at <code>b7968d9</code> reads a 64-hex secret from <code>relay_secret_key_file</code> and checks <code>relay_self</code> if configured. Accepting an <code>nsec</code> directly is part of the proposed operator input contract. Reuse the existing identity path with explicit NIP-19 decoding at the configuration boundary. Keep the secret in a restricted local file or signer, and keep it out of flags, logs, peer records and browser inputs. <a href="https://github.com/Named666/nostrogotho/blob/b7968d94528a299889a6a23351733be9d72347c9/src/core/main.c#L105-L131">Current identity loader</a></p>
@@ -242,7 +256,7 @@ tools/run_ctests.sh test_ring</code></pre>
 <p>A point lookup uses the first token <code>≥ key</code>. A shard lookup uses the same operation on <code>last(B,S)</code>. For example, let token prefixes be <code>52 00…00</code> and <code>90 00…00</code>. An author at <code>51 00…00</code> has point successor <code>52</code>. With <code>B=4</code> the author belongs to shard <code>5</code>, which ends at <code>5f ff…ff</code> and has preferred peer <code>90</code>. <strong>Reads and background placement MUST agree on <code>90</code> for that shard.</strong> The branch already exposes both primitives. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/src/util/ring.c#L34-L110">Ring implementation</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_ring.c">Ring vectors</a></p>
 <p>Reject duplicate tokens. An empty ring yields no candidate. A singleton yields one distinct peer. Start a pilot with <code>B=8</code> and <code>R=3</code> as proposed settings. Prefer distinct configured failure domains within the clockwise walk and record any shortfall. Use the deterministic rule “take the first peer in each unseen domain, then fill from the skipped peers in original order.” Unknown domains share one bucket. Use configured physical host identities to avoid counting two keys on the same host twice. Domain labels come from local admission policy. A timeout triggers another attempt or a partial result. Conflicting views can legitimately produce different candidate sets. A view change alone never triggers deletion. Virtual shards are ranges in a local index. A small storage node can pack many ranges into one SQLite file. A larger implementation may spread them across files, and a gateway can host zero persistent shards.</p>
 <h2 id="4-peer-discovery-and-wire-profile">4. Peer discovery and wire profile</h2>
-<p><strong>Bootstrap.</strong> Configure the database ID, shard width, admitted public keys and at least one <code>(node key, peer WSS URL)</code> seed for a joining node. A founding node can start alone. Start with a sorted table of signed node advertisements from configured seeds. Resolve successors locally and contact them directly. Cost is <code>O(log N)</code> local comparisons per lookup and <code>O(N)</code> membership state. Measure that cost before adding Chord fingers, neighbor stabilization or Coral locality tiers. The DSHT property used now is that multiple short-lived provider records can coexist, including claims from off-ring holders. <a href="https://doi.org/10.1145/964723.383071">Chord</a> · <a href="https://www.usenix.org/conference/nsdi-04/democratizing-content-publication-coral">Coral</a></p>
+<p><strong>Bootstrap.</strong> Configure the database ID, shard width, admitted public keys and at least one <code>(node key, peer WSS URL)</code> seed for a joining node. A founding node can start alone. Start with a sorted table of signed node advertisements from configured seeds. Resolve successors locally and contact them directly. Cost is <code>O(log N)</code> local comparisons per lookup and <code>O(N)</code> membership state. Derive the pilot latency rings from that same table. Measure lookup costs before adding shared clusters or multi-hop routing. The DSHT property used now is that multiple short-lived provider records can coexist, including claims from off-ring holders. <a href="https://doi.org/10.1145/964723.383071">Chord</a> · <a href="https://www.usenix.org/conference/nsdi-04/democratizing-content-publication-coral">Coral</a></p>
 <p><strong>Two records suffice for the pilot.</strong> Use the earlier proposal’s provisional addressable <code>kind 36666</code> only on explicitly enabled peer endpoints. Its number is a pilot convention pending allocation review. Standard Nostr <code>EVENT</code>, <code>REQ</code>, <code>EOSE</code>, <code>CLOSE</code> and <code>OK</code> carry the records. The receiving service authenticates the connecting node with NIP-42, checks federation admission and verifies each original record signature, including relayed records. Verify TLS against the signed or configured endpoint. NIP-42 authenticates the dialing node to the accepting relay. A valid relay certificate and a node-signed endpoint advertisement bind the reverse direction under the pilot trust model. An operator may pin a seed out of band. Keep peer records outside public feeds, search, counts, replication inputs and author-relay projections. <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/01.md">NIP-01</a> · <a href="https://github.com/nostr-protocol/nips/blob/bec0fc89e75645e77a06d145598246efca844457/42.md">NIP-42</a> · <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/docs/ARCHITECTURE-1.md#L405-L455">Project control-event proposal</a></p>
 <table>
 <thead>
@@ -436,7 +450,7 @@ tools/run_ctests.sh test_ring</code></pre>
 </tbody>
 </table>
 <p>Two independent key-derivation vectors are available immediately. With 32 bytes of <code>0x11</code> for the database and 32 bytes of <code>0x22</code> as the hash-input node key, the token is <code>ab6759c16fc9168d4c9b8e703ddd5a1aa81522c3336241d4b0bf976f162ecb7d</code>. The tag key for <code>("t","nostr")</code> is <code>a689fdf408287d9e1d61f356b3717ec9f95efd5b65188bff810e39465b649240</code>. The signed provider fixture in section 4 covers the wire encoding separately. <a href="https://github.com/Named666/nostrogotho/blob/0a9300edb725e7b4b0ccaa6a9e23a230931e09b7/tests/test_ring.c">Branch vectors</a></p>
-<p><strong>Open decisions before a wider deployment.</strong> Set retention duration, replica failure domains and acceptable degraded coverage with the operators who will provide the copies. Measure the rate of public misses unresolved by NIP-65 before introducing any global event-ID index. Measure membership traffic before adding fingers or locality tiers. Recheck the control kind allocation and publish cross-implementation fixtures before advertising a public extension. The first pilot succeeds when a standard client finds a public event across cooperating stores, the author’s named destinations keep their meaning, and a peer can leave without forcing other relays to stop accepting writes.</p>
+<p><strong>Open decisions before a wider deployment.</strong> Set retention duration, replica failure domains and acceptable degraded coverage with the operators who will provide the copies. Measure the rate of public misses unresolved by NIP-65 before introducing any global event-ID index. Measure membership and probe traffic before adding shared clusters, fingers or multi-hop routing. Recheck the control kind allocation and publish cross-implementation fixtures before advertising a public extension. The first pilot succeeds when a standard client finds a public event across cooperating stores, the author’s named destinations keep their meaning, and a peer can leave without forcing other relays to stop accepting writes.</p>
 
 </main>
 <script>
@@ -474,6 +488,10 @@ function shardEnd(author, bits) {
   return start + (1n << suffix) - 1n;
 }
 
+function firstLatencyTier(rtt) {
+  return [36, 72, 216].find(max => rtt !== null && rtt < max) ?? "global";
+}
+
 document.querySelector("#vectors").addEventListener("click", () => {
   const tokens = [0x52n << 248n, 0x90n << 248n];
   const author = 0x51n << 248n;
@@ -484,7 +502,12 @@ document.querySelector("#vectors").addEventListener("click", () => {
     ["Exact token is included", successor(tokens, tokens[1]) === tokens[1]],
     ["Ring wraps above the last token", successor(tokens, shardEnd(author, 0)) === tokens[0]],
     ["Singleton returns one candidate", successor([tokens[1]], author) === tokens[1]],
-    ["Empty view returns no candidate", successor([], end) === null]
+    ["Empty view returns no candidate", successor([], end) === null],
+    ["35 ms starts at <36 ms", firstLatencyTier(35) === 36],
+    ["36 ms starts at <72 ms", firstLatencyTier(36) === 72],
+    ["72 ms starts at <216 ms", firstLatencyTier(72) === 216],
+    ["216 ms starts at global fallback", firstLatencyTier(216) === "global"],
+    ["Unknown RTT starts at global fallback", firstLatencyTier(null) === "global"]
   ];
   document.querySelector("#vector-results").textContent = cases
     .map(([label, passed]) => `${passed ? "PASS" : "FAIL"} · ${label}`)
