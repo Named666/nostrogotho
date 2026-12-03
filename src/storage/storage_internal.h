@@ -134,7 +134,7 @@ int ngdb_tag_cap(void);
  * the next step of them in the open transaction (more when over lag_max
  * waiting); forget the cached mark after a rollback. */
 bool ngdb_fts_backlog(sqlite3_int64 *backlog);
-bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max);
+bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max, bool keep_up);
 void ngdb_fts_reset(void);
 /* tag_index = memory (storage_sqlite.c): the database runs memidx; the
  * next event seq; a just-inserted seq (rollback bookkeeping); apply the

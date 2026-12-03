@@ -36,6 +36,9 @@ int ngb_workers_start(int n, bool batch_verify);
 int ngb_workers_start_queries(int n);
 /* Workers running (shards 0..count-1). */
 int ngb_workers_count(void);
+/* Milliseconds since the query threads last had a stored-phase query queued
+ * or running (0 while one is; any thread). */
+long long ngb_queries_quiet_ms(void);
 /* Wake every worker, let it finish queued jobs, join it. */
 void ngb_workers_stop(void);
 

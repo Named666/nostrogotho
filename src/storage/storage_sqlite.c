@@ -987,9 +987,9 @@ static bool storage_begin_sqlite3(void) {
     mt_reset();
     return storage_exec_sqlite3("BEGIN IMMEDIATE");
 }
-/* Search rows of earlier batches go in with this one, a small step of
- * them (NG_FTS_STEP seqs), or more when over NG_FTS_LAG_MAX are waiting;
- * the rest is fed while the writer is idle (storage_idle_sqlite3). A failed
+/* Search rows go in with the batch when no more than NG_FTS_STEP seqs are
+ * waiting (steady load: no lag), and down to NG_FTS_LAG_MAX waiting when
+ * over it; the rest is fed while the writer is idle (storage_idle_sqlite3). A failed
  * feed fails the commit (the writer rolls back and answers error:). Memory
  * mode: the batch's deletes reach the index once committed; then a slice
  * of the dead-posting sweep and the memory cap, off the commit path. */
@@ -1009,7 +1009,7 @@ static long long fts_knob(int which) {   /* 0 step per batch, 1 lag max, 2 idle 
 
 static bool storage_commit_sqlite3(void) {
     commit_full = false;
-    if (!ngdb_fts_step(fts_knob(0), fts_knob(1)) || !storage_exec_sqlite3("COMMIT")) {
+    if (!ngdb_fts_step(fts_knob(0), fts_knob(1), true) || !storage_exec_sqlite3("COMMIT")) {
         commit_full = ngdb_conn && (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
         return false;
     }
@@ -1026,7 +1026,7 @@ static bool storage_idle_sqlite3(void) {
     sqlite3_int64 backlog;
     if (!ngdb_conn || !ngdb_fts_backlog(&backlog) || backlog <= 0) return false;
     if (!storage_exec_sqlite3("BEGIN IMMEDIATE")) return false;
-    if (!ngdb_fts_step(fts_knob(2), 0x7fffffffffffffffLL) || !storage_exec_sqlite3("COMMIT")) {
+    if (!ngdb_fts_step(fts_knob(2), 0x7fffffffffffffffLL, false) || !storage_exec_sqlite3("COMMIT")) {
         if (!sqlite3_get_autocommit(ngdb_conn)) storage_exec_sqlite3("ROLLBACK");
         ngdb_fts_reset();
         return false;

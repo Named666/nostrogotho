@@ -91,13 +91,18 @@ bool ngdb_fts_backlog(sqlite3_int64 *backlog) {
 }
 
 /* In the open transaction: feed the next `step` seqs, more when that would
- * leave over lag_max waiting (the bound on how far search may lag). */
-bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max) {
+ * leave over lag_max waiting (the bound on how far search may lag). With
+ * keep_up (a batch's commit) it feeds nothing unless the whole backlog fits
+ * in step: a batch keeps search current, it does not drain a burst (the
+ * idle feed does, out of the way of queries). */
+bool ngdb_fts_step(sqlite3_int64 step, sqlite3_int64 lag_max, bool keep_up) {
     sqlite3_int64 backlog;
     if (!ngdb_fts_backlog(&backlog)) return false;
     if (backlog <= 0) return true;
     if (step > backlog) step = backlog;
+    else if (keep_up && backlog > step) step = 0;
     if (backlog - step > lag_max) step = backlog - lag_max;
+    if (step <= 0) return true;
     sqlite3_int64 upto = fts_done + step;
     if (!fts_step_sql(PS_FTS_FEED, fts_done, upto, NULL) || !fts_step_sql(PS_FTS_DONE_SET, upto, 0, NULL)) return false;
     fts_done = upto;
@@ -355,7 +360,7 @@ static storage_put_t insert_event(const event_t *ev) {
      * with the mark. */
     if (ngdb_search_enabled() && sqlite3_get_autocommit(ngdb_conn)) {
         bool ok = sqlite3_exec(ngdb_conn, "BEGIN IMMEDIATE", NULL, NULL, NULL) == SQLITE_OK;
-        if (ok) ok = ngdb_fts_step((sqlite3_int64) 1 << 60, 0) && sqlite3_exec(ngdb_conn, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
+        if (ok) ok = ngdb_fts_step((sqlite3_int64) 1 << 60, 0, false) && sqlite3_exec(ngdb_conn, "COMMIT", NULL, NULL, NULL) == SQLITE_OK;
         if (!ok) { if (!sqlite3_get_autocommit(ngdb_conn)) sqlite3_exec(ngdb_conn, "ROLLBACK", NULL, NULL, NULL); ngdb_fts_reset(); }
     }
     return STORAGE_PUT_INSERTED;

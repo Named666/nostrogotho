@@ -405,10 +405,18 @@ the batch's COMMIT and so before every OK in it. It now trails the event table:
   rows it covers, so a crash (kill -9 included) loses nothing and feeds nothing twice. The next start
   continues from the mark.
 - **Who feeds.** Only the single writer feeds, in two places:
-  - each batch's transaction feeds the next `NG_FTS_STEP` (64) seqs, or more if over `NG_FTS_LAG_MAX`
-    (100 000) would remain waiting;
+  - each batch's transaction feeds the whole backlog when it is at most `NG_FTS_STEP` (64) seqs
+    (steady load: no lag), and otherwise only down to `NG_FTS_LAG_MAX` (100 000) waiting. A batch
+    keeps search current; it does not drain a burst;
   - when its queue is empty, the writer feeds `NG_FTS_IDLE_CHUNK` (1 024) seqs per short transaction
-    until it catches up. A new event waits for at most one chunk.
+    until it catches up, but only once no stored query has been queued or running for
+    `NG_FTS_IDLE_QUIET` (100) ms, or one chunk a second under nonstop queries. A new event waits for at
+    most one chunk.
+  - Why the gate: the first version drained a burst's backlog 64 seqs per batch and between batches,
+    straight into the next REQ storm. realbench startup EOSE went from 241 to 407 ms p50. Yielding
+    only while queries were in flight recovered part of it (about 273 ms). Moving all draining to the
+    quiet gate brought it back to cbd39a7's level within noise (c1 245 / 264 ms p50 over interleaved
+    reps, p99 432 / 445 ms).
 - **Durability unchanged.** synchronous=FULL; OK is sent only after the event row's durable commit. The
   index is derived data, fed by later durable commits.
 - **Deletes.** The FTS delete trigger fires only for `seq <= fts_done`. A row deleted, replaced, expired
@@ -432,3 +440,6 @@ the batch's COMMIT and so before every OK in it. It now trails the event table:
   - seq reuse and rollback;
   - kill -9 during catch-up, then restart, with every event indexed exactly once;
   - no backlog with the default knobs.
+- **Cost.** The burst publish gain is work moved, not removed: the catch-up runs later, when the relay is
+  quiet. Sustained publish (the writer never idle) is unchanged, because past the lag bound the batches
+  feed it.

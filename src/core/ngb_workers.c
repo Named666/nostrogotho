@@ -281,6 +281,15 @@ static struct {
 } qpool = { PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER, {{NULL, 0, 0}, {NULL, 0, 0}}, {0}, 0, 0, 0, 0,
             QUERY_HEAVY_NS, false };
 static NG_THREAD_LOCAL uint64_t cur_arrival;   /* worker: arrival of the J_MSG being run */
+static ng_atomic_int q_busy;                   /* stored-phase queries queued or running */
+static ng_atomic_ullong q_last_ns;             /* monotonic ns the last one finished */
+
+static uint64_t mono_ns(void);
+long long ngb_queries_quiet_ms(void) {
+    if (ng_atomic_load_explicit(&q_busy, NG_MO_RELAXED) > 0) return 0;
+    uint64_t last = ng_atomic_load_explicit(&q_last_ns, NG_MO_RELAXED);
+    return last ? (long long) ((mono_ns() - last) / 1000000) : 1LL << 40;
+}
 
 static void heap_push(qheap_t *q, job_t *j) {   /* qpool.mu held, room checked */
     size_t i = q->n++;
@@ -319,6 +328,7 @@ static bool query_offload(relay_conn_t *rc, relay_query_t *q) {
     relay_conn_retain(rc);
     c->q->parked = true;
     heap_push(hq, j);
+    ng_atomic_fetch_add_explicit(&q_busy, 1, NG_MO_RELAXED);
     pthread_mutex_unlock(&qpool.mu);
     pthread_cond_broadcast(&qpool.cv);         /* a light job must not wake only a heavy-only waiter, or vice versa */
     return true;
@@ -350,6 +360,8 @@ static void *query_thread(void *arg) {
         if (!j) break;                              /* stopping and drained */
         uint64_t c0 = thread_cpu_ns();
         relay_core_query_run(j->query);
+        ng_atomic_store_explicit(&q_last_ns, mono_ns(), NG_MO_RELAXED);
+        ng_atomic_fetch_sub_explicit(&q_busy, 1, NG_MO_RELAXED);
         uint64_t cost = thread_cpu_ns() - c0;
         ngb_qstate_t *qs = j->conn->q;             /* read by the worker after J_QDONE */
         qs->qvtime = j->t_ns + cost * (uint64_t) qpool.threads;

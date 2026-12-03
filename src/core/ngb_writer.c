@@ -116,7 +116,10 @@ typedef struct {
     long long next_timer;
     bool (*idle)(void);                 /* storage idle_work (the NIP-50 feed) */
     bool idle_more;                     /* it may have work: set by every batch */
+    int idle_quiet_ms;                  /* run it only after queries were quiet this long, */
+    long long idle_last_ms;             /* or a second after its last chunk */
 } knobs_t;
+#define IDLE_MAX_DEFER_MS 1000
 
 static unsigned long long stat_batches, stat_events;
 static unsigned long long stat_us[4];   /* dispatch, commit, post, idle work (writer thread) */
@@ -127,15 +130,29 @@ static unsigned long long stat_us[4];   /* dispatch, commit, post, idle work (wr
  * COMMIT cost scales with pages dirtied, not commits, and waiting starved
  * the publishers' in-flight window down to batches of 1-5 events).
  * While nothing is queued, the storage's idle work (the NIP-50 feed) runs
- * a chunk at a time, the queue checked between chunks.
+ * a chunk at a time, the queue checked between chunks, and only once no
+ * stored query has been queued or running for NG_FTS_IDLE_QUIET ms: the
+ * feed is catch-up work and must not take CPU or WAL from a REQ storm.
+ * Under nonstop queries it still feeds one chunk per IDLE_MAX_DEFER_MS
+ * (past the lag bound the batches feed it anyway).
  * Returns the count; *stop is set when stopping and the queue is empty. */
 static int writer_take(wjob_t **batch, knobs_t *k, bool *stop) {
     pthread_mutex_lock(&writer_mu);
     while (!writer_head && !ng_atomic_load(&stopping)) {
+        long long quiet, defer;
+        if (k->idle && k->idle_more && (quiet = ngb_queries_quiet_ms()) < k->idle_quiet_ms &&
+            (defer = k->idle_last_ms + IDLE_MAX_DEFER_MS - now_ms()) > 0) {
+            long long w = k->idle_quiet_ms - quiet;
+            struct timespec ts = deadline_in_us((w < defer ? w : defer) * 1000);
+            pthread_cond_timedwait(&writer_cv, &writer_mu, &ts);
+            if (k->timer_ms && now_ms() >= k->next_timer) break;
+            continue;
+        }
         if (k->idle && k->idle_more) {
             pthread_mutex_unlock(&writer_mu);
             long long t = now_us();
             k->idle_more = k->idle();
+            k->idle_last_ms = now_ms();
             stat_us[3] += (unsigned long long) (now_us() - t);
             pthread_mutex_lock(&writer_mu);
             continue;
@@ -231,6 +248,8 @@ static void *writer_thread(void *arg) {
     k.next_timer = k.timer_ms ? now_ms() : 0;
     k.idle = st->idle_work;
     k.idle_more = true;                 /* rows left unindexed by the last run */
+    k.idle_quiet_ms = env_int("NG_FTS_IDLE_QUIET", 100);
+    k.idle_last_ms = now_ms();
     for (;;) {
         bool stop;
         int n = writer_take(batch, &k, &stop);
