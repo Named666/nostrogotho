@@ -39,7 +39,7 @@ output {display:block; grid-column:1 / -1; white-space:pre-wrap; margin-top:.5re
 .method dd {margin:0 0 .75rem}
 @media (max-width:38rem) {.flow {flex-direction:column; align-items:stretch} .flow span {text-align:center; transform:rotate(90deg)} .lab {grid-template-columns:1fr} th,td {padding:.4rem; font-size:.91rem}}
 @media print { :root {color-scheme:light; --paper:white; --ink:black; --muted:#333; --line:#aaa; --panel:#eee; --link:#12483f} main {padding:0} nav,button {display:none} tr {break-inside:avoid} }
-</style>
+.visuals{display:grid;gap:1.25rem;margin:1.5rem 0}.visual-card{border:1px solid var(--line);border-radius:.7rem;background:var(--panel);padding:1rem;overflow:hidden}.visual-card h3{margin:.2rem 0}.visual-card p{margin:.35rem 0}.visual-card svg{display:block;width:100%;height:auto;max-height:31rem;margin:.8rem auto}.visual-card figcaption{font-size:.92rem}.visual-legend{display:flex;flex-wrap:wrap;gap:.5rem 1rem;color:var(--muted);font-size:.92rem}.visual-legend span{display:inline-flex;align-items:center;gap:.4rem}.swatch{width:.85rem;height:.85rem;border-radius:50%;display:inline-block}.visual-note{border-left:3px solid var(--link);padding:.2rem .8rem;color:var(--muted)}@media print{.visual-card{break-inside:avoid;background:white}}</style>
 </head>
 <body>
 <main>
@@ -65,7 +65,53 @@ output {display:block; grid-column:1 / -1; white-space:pre-wrap; margin-top:.5re
 </header>
 <p class="lede">Launch Nostrogotho as a standalone Nostr relay that existing clients and operators can use in today’s relay ecosystem. Once that pilot proves compatibility and comparable operation, bring independently keyed Nostrogotho instances online and enable Chord-DSHT routing among them. The overlay shares eligible work while the wider Nostr network continues to participate through ordinary relay interfaces.</p>
 <p class="status"><strong>Status</strong> · Proposed federation profile for <code>Chord-DSHT</code>. The local mechanisms below are implemented at the cited revisions. The routing and federation gates describe work to validate before deployment.</p>
-<h2 id="start">Start with a complete relay</h2>
+<h2 id="concept-maps">Concept maps</h2>
+<p>These diagrams use one illustrative federation. Their identifiers and placements explain the proposed rules. They are not live peer measurements or an implemented distributed service.</p>
+<div class="visuals">
+<figure class="visual-card"><h3>1 · Chord ring and shard placement</h3>
+<svg viewBox="0 0 720 460" role="img" aria-labelledby="ring-title ring-desc"><title id="ring-title">Illustrative Chord ring</title><desc id="ring-desc">Three relay identities own positions on a clockwise hash ring. An author key maps to a prefix shard, whose inclusive final key selects the successor relay identity. Replicas can overlap.</desc>
+<defs><marker id="ring-arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0 0L9 4.5L0 9Z" fill="#237c67"/></marker></defs>
+<circle cx="350" cy="226" r="150" fill="none" stroke="#839b90" stroke-width="3" stroke-dasharray="7 6"/>
+<path d="M424 96A150 150 0 0 1 480 318" fill="none" stroke="#237c67" stroke-width="5" marker-end="url(#ring-arrow)"/>
+<path d="M257 351A150 150 0 0 1 235 107" fill="none" stroke="#237c67" stroke-width="5" marker-end="url(#ring-arrow)"/>
+<circle cx="350" cy="76" r="13" fill="#5b79c7"/><text x="370" y="66" font-size="17" fill="currentColor">R1 · identity key</text>
+<circle cx="500" cy="226" r="13" fill="#cc7642"/><text x="520" y="232" font-size="17" fill="currentColor">R2 · identity key</text>
+<circle cx="350" cy="376" r="13" fill="#ad5d87"/><text x="370" y="407" font-size="17" fill="currentColor">R3 · identity key</text>
+<circle cx="238" cy="126" r="10" fill="#e0b43f"/><text x="46" y="96" font-size="16" fill="currentColor">Author key maps to shard 5</text>
+<path d="M235 126L269 91" stroke="#ae8620" stroke-width="2"/>
+<path d="M262 104A126 126 0 0 1 329 76" fill="none" stroke="#ae8620" stroke-width="8" stroke-linecap="round"/>
+<text x="44" y="291" font-size="16" fill="currentColor">Use shard’s inclusive end key</text><text x="44" y="314" font-size="16" fill="currentColor">then choose clockwise successor</text>
+<path d="M232 302L278 329" stroke="#ae8620" stroke-width="2"/>
+<text x="320" y="223" font-size="17" fill="currentColor">256-bit</text><text x="321" y="246" font-size="17" fill="currentColor">key ring</text>
+</svg><div class="visual-legend"><span><i class="swatch" style="background:#5b79c7"></i>Relay key determines token</span><span><i class="swatch" style="background:#e0b43f"></i>Author prefix shard</span></div>
+<figcaption>Illustration only. For a shard, routing and retention placement use its inclusive last key. With proposed B=4, an author beginning 51… is in shard 5, ending 5f…. Its preferred peer is the first eligible token at or after 5f…, wrapping at the end of the ring.</figcaption></figure>
+<figure class="visual-card"><h3>2 · Sloppy storage, overlap, and replication</h3>
+<svg viewBox="0 0 760 390" role="img" aria-labelledby="store-title store-desc"><title id="store-title">Illustrative shard providers with overlapping copies</title><desc id="store-desc">Author ranges are assigned preferred providers, but multiple willing peers may store the same event. Not all ring members need hold all data.</desc>
+<rect x="195" y="47" width="175" height="78" rx="10" fill="#dbe5fb" stroke="#5b79c7" stroke-width="2"/><text x="282" y="78" text-anchor="middle" font-size="18" fill="#182721">Relay R1</text><text x="282" y="104" text-anchor="middle" font-size="15" fill="#182721">identity key → token</text>
+<rect x="390" y="47" width="175" height="78" rx="10" fill="#f6e4d7" stroke="#cc7642" stroke-width="2"/><text x="477" y="78" text-anchor="middle" font-size="18" fill="#182721">Relay R2</text><text x="477" y="104" text-anchor="middle" font-size="15" fill="#182721">identity key → token</text>
+<rect x="585" y="47" width="150" height="78" rx="10" fill="#f2dfe9" stroke="#ad5d87" stroke-width="2"/><text x="660" y="78" text-anchor="middle" font-size="18" fill="#182721">Relay R3</text><text x="660" y="104" text-anchor="middle" font-size="15" fill="#182721">identity key → token</text>
+<text x="42" y="181" font-size="17" fill="currentColor">Author ranges</text><rect x="195" y="151" width="180" height="64" rx="8" fill="#dbe5fb"/><text x="285" y="178" text-anchor="middle" font-size="16" fill="#182721">Shard 5 · primary</text><text x="285" y="200" text-anchor="middle" font-size="14" fill="#182721">R1 accepts writes</text>
+<rect x="380" y="151" width="180" height="64" rx="8" fill="#f6e4d7"/><text x="470" y="178" text-anchor="middle" font-size="16" fill="#182721">Shard A · primary</text><text x="470" y="200" text-anchor="middle" font-size="14" fill="#182721">R2 accepts writes</text>
+<text x="42" y="280" font-size="17" fill="currentColor">Available copies</text><rect x="195" y="244" width="375" height="52" rx="8" fill="#dcefe7" stroke="#237c67" stroke-width="2"/><text x="382" y="276" text-anchor="middle" font-size="16" fill="#182721">Shard 5 events · R1 and willing R2</text>
+<rect x="390" y="309" width="345" height="52" rx="8" fill="#f3e8d4" stroke="#ae8620" stroke-width="2"/><text x="562" y="341" text-anchor="middle" font-size="16" fill="#182721">Shard A events · R2 and willing R3</text>
+<path d="M282 125V151M477 125V151M282 215V244M477 215V244M477 215V309M660 125V309" stroke="#647c70" stroke-width="2" stroke-dasharray="6 5"/>
+</svg>
+<div class="visual-legend"><span><i class="swatch" style="background:#237c67"></i>Overlap is allowed</span><span><i class="swatch" style="background:#ae8620"></i>Additional willing copy</span></div>
+<figcaption>“Sloppy” means provider records and replicas can overlap and be temporarily inconsistent. A key range is a placement hint, not exclusive ownership. Each relay chooses admission, capacity, retention, and whether to replicate. A copy is advertised only within its declared sharing scope.</figcaption></figure>
+<figure class="visual-card"><h3>3 · Query routing through latency rings</h3>
+<svg viewBox="0 0 800 355" role="img" aria-labelledby="route-title route-desc"><title id="route-title">Widening query across latency rings</title><desc id="route-desc">A client query checks local storage, the under-36-millisecond ring, then under-72, under-216 and finally global peers, while respecting author relay preferences.</desc>
+<defs><marker id="route-arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto"><path d="M0 0L9 4.5L0 9Z" fill="#237c67"/></marker></defs>
+<rect x="24" y="145" width="120" height="64" rx="12" fill="#dbe5fb"/><text x="84" y="173" text-anchor="middle" font-size="16" fill="#182721">Nostr client</text><text x="84" y="195" text-anchor="middle" font-size="14" fill="#182721">REQ / EVENT</text>
+<rect x="180" y="145" width="145" height="64" rx="12" fill="#dcefe7"/><text x="252" y="173" text-anchor="middle" font-size="16" fill="#182721">Gateway</text><text x="252" y="195" text-anchor="middle" font-size="14" fill="#182721">local SQLite</text>
+<rect x="362" y="36" width="195" height="54" rx="12" fill="#dcefe7"/><text x="459" y="69" text-anchor="middle" font-size="16" fill="#182721">&lt;36 ms · nearest</text>
+<rect x="362" y="112" width="195" height="54" rx="12" fill="#e4ecdf"/><text x="459" y="145" text-anchor="middle" font-size="16" fill="#182721">&lt;72 ms · widen</text>
+<rect x="362" y="188" width="195" height="54" rx="12" fill="#f3e8d4"/><text x="459" y="221" text-anchor="middle" font-size="16" fill="#182721">&lt;216 ms · widen</text>
+<rect x="362" y="264" width="195" height="54" rx="12" fill="#f2dfe9"/><text x="459" y="297" text-anchor="middle" font-size="16" fill="#182721">Global fallback</text>
+<rect x="612" y="112" width="164" height="130" rx="12" fill="#fbf4e8" stroke="#ae8620" stroke-width="2"/><text x="694" y="145" text-anchor="middle" font-size="15" fill="#182721">External Nostr</text><text x="694" y="169" text-anchor="middle" font-size="15" fill="#182721">relays remain in</text><text x="694" y="193" text-anchor="middle" font-size="15" fill="#182721">the route plan</text><text x="694" y="220" text-anchor="middle" font-size="14" fill="#182721">NIP-65 choices</text>
+<path d="M144 177H180M325 166C340 140 337 63 362 63M325 176C343 166 344 139 362 139M325 178C343 194 344 215 362 215M325 187C343 222 343 291 362 291" fill="none" stroke="#237c67" stroke-width="3" marker-end="url(#route-arrow)"/>
+<path d="M557 139H612M557 215H612" stroke="#ae8620" stroke-width="3" stroke-dasharray="6 5"/>
+</svg><figcaption>Start with local results. On a miss, look up eligible copies and widen on timeout or no usable provider within one overall deadline and attempt budget. External relays remain ordinary Nostr destinations. A remote copy may help a permitted read, but cannot satisfy a delivery receipt owed to the author’s named relay.</figcaption></figure>
+</div><h2 id="start">Start with a complete relay</h2>
 <p>Use one SQLite-backed relay and two independent clients. Hold the commit for a new signed kind-1 event and verify no positive <code>OK</code> arrives. Release it, wait for <code>OK</code>, kill the process, reopen the same database, then ask for the ID with the second client. Expect one event before <code>EOSE</code>. Resubmit it and check that a fresh query still returns one copy. This checks process restart durability. Power-loss durability has a separate storage contract.</p>
 <details><summary>Run the local feedback loop</summary>
 <pre><code>cc -o nob nob.c &amp;&amp; ./nob
