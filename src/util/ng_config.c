@@ -36,7 +36,8 @@ static void limits_defaults(ng_limits_t *l) {
 }
 
 static void info_defaults(ng_relay_info_t *info) {
-    snprintf(info->name, sizeof(info->name), "%s", "nostrogotho");
+    snprintf(info->name, sizeof(info->name), "%s", NG_DEFAULT_NAME);
+    snprintf(info->description, sizeof(info->description), "%s", NG_DEFAULT_DESCRIPTION);
     snprintf(info->software, sizeof(info->software), "%s", NG_SOFTWARE_URL);
     snprintf(info->version, sizeof(info->version), "%s", NG_VERSION);
     info->created_at_upper_limit = 900;

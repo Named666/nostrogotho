@@ -98,7 +98,9 @@ static void test_load(void) {
 
 static void test_limits_and_info(void) {
     ng_config_t c, d; ng_config_defaults(&c);
-    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 100 && !strcmp(c.info.name, "nostrogotho"));
+    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 100 && !strcmp(c.info.name, "Nostrogotho Relay") &&
+          !strcmp(c.info.description, "A Nostr DSHT Relay.") && !strcmp(c.info.version, "0.01") &&
+          !strcmp(c.info.software, "https://github.com/Named666/nostrogotho"));
     CHECK(ng_config_set(&c, "max_event_size", "256K") == NG_OK && c.limits.max_event_size == 256 << 10);
     CHECK(ng_config_set(&c, "max_filters", "65") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "max_event_tags", "0") == NG_E_RANGE);

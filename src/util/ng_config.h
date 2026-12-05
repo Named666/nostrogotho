@@ -174,7 +174,10 @@ ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays);
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
 
 #define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
-#define NG_VERSION      "0.2.0"
+#define NG_VERSION      "0.01"
+/* NIP-11 name / description defaults (relay_name / relay_description). */
+#define NG_DEFAULT_NAME        "Nostrogotho Relay"
+#define NG_DEFAULT_DESCRIPTION "A Nostr DSHT Relay."
 
 typedef struct {
     ng_db_sync_t db_sync;       /* db_sync: full (default) | normal */
