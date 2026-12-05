@@ -4,7 +4,7 @@
 # The first matching lines all apply (every line is checked).
 src/*/hex.h               ctest:test_crypto ctest:test_json_util ctest:test_relay_wire nips
 src/*/json_lite.*         ctest:test_json_util ctest:test_relay_wire ctest:test_keyset nips core nip86
-src/*/json_util.*         ctest:test_json_util nips core
+src/*/json_util.*         ctest:test_json_util nips core nip_compat nip_compat_sqlite
 src/*/nostrogotho.*       ctest:test_json_util ctest:test_storage nips
 src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr_batch ctest:test_keyset nips tricks nip86
 src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
@@ -35,14 +35,17 @@ src/*/ngb_*               nips overload durability consistency handoff tricks qu
 src/*/backend_ngws.c      metrics overload nips handoff rebind nip86
 src/*/projector.*         projections follow_list interest_share
 src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch
-src/*/main.c              config reload backup export rebind
+src/*/main.c              config reload backup export rebind nip_registry
 src/nips/nip77.c          nip77 negentropy
 src/nips/nip13.c          nip13 nips
 src/nips/nip40.c          ctest:test_nip40 nips qcache
 src/nips/nip86.*          nip86 nips
 src/nips/nip43.*          nip86 nips
-src/nips/nip11.*          nip86 nips
+src/nips/nip11.*          nip86 nips nip_registry
+src/nips/nip_registry.*   nip_registry nips
+NIPS.md                   nip_registry
 src/*/keyset.*            ctest:test_keyset nip86
+src/nips/nip01.*          nip_compat nips core
 src/nips/*                nips core
 src/*/event_tags.*        ctest:test_json_util ctest:test_nip40 nips core
 src_build/*               core
