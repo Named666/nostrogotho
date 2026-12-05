@@ -182,11 +182,64 @@ static size_t metrics_text(char *b, size_t cap) {
     return n < cap ? n : cap;
 }
 
+/* CORS for browser admin tools: NIP-86 needs POST and the Authorization
+ * header (a "*" in Allow-Headers does not cover Authorization). */
+static const char cors[] = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: Authorization, *\r\n"
+                           "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n";
+
+static const char *status_line(int st) {
+    switch (st) {
+    case 200: return "200 OK";
+    case 400: return "400 Bad Request";
+    case 401: return "401 Unauthorized";
+    case 403: return "403 Forbidden";
+    case 404: return "404 Not Found";
+    case 405: return "405 Method Not Allowed";
+    case 413: return "413 Payload Too Large";
+    case 415: return "415 Unsupported Media Type";
+    case 429: return "429 Too Many Requests";
+    default:  return "500 Internal Server Error";
+    }
+}
+
+/* nip_http_reply_fn: any thread (the writer, after the commit). */
+static void http_reply(void *h, int status, const char *extra, const char *json) {
+    char hdr[512];
+    snprintf(hdr, sizeof hdr, "%s%s", cors, extra ? extra : "");
+    ngws_http_later_respond((ngws_http_later_t *) h, status_line(status), hdr, "application/nostr+json+rpc", json, strlen(json));
+}
+
 static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
-    static const char cors[] = "Access-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\n"
-                               "Access-Control-Allow-Methods: GET, OPTIONS\r\n";
     if (req->method_len == 7 && memcmp(req->method, "OPTIONS", 7) == 0) { ngws_http_respond(s, "204 No Content", cors, NULL, "", 0); return; }
+    /* The client address, as the rate limits and bans see it (X-Forwarded-For
+     * from a trusted proxy). */
+    char tcp_peer[64], peer[64];
+    ngws_remote_address(s, tcp_peer, sizeof(tcp_peer));
+    rl_client_ip(tcp_peer, req->headers, req->headers_len, peer, sizeof(peer));
+    unsigned char ip[16];
+    int ip_len = rl_parse_peer(peer, ip);
+    /* NIP-86: same URI, Content-Type application/nostr+json+rpc (or any
+     * POST); still served to a blocked address so an admin can unblock. */
+    nip_plugin_t *api = relay_core_http_route(req->method, req->method_len, req->headers, req->headers_len);
+    if (api) {
+        ngws_http_later_t *h = ngws_http_later(s);
+        if (!h) { ngws_http_respond(s, "503 Service Unavailable", cors, NULL, "", 0); return; }
+        nip_http_request_t rq;
+        memset(&rq, 0, sizeof rq);
+        rq.method = req->method; rq.method_len = req->method_len;
+        rq.target = req->path; rq.target_len = req->path_len;
+        rq.headers = req->headers; rq.headers_len = req->headers_len;
+        rq.body = req->body; rq.body_len = req->body_len;
+        memcpy(rq.ip, ip, sizeof ip); rq.ip_len = ip_len;
+        relay_core_http_serve(api, &rq, http_reply, h);
+        return;
+    }
     if (!(req->method_len == 3 && memcmp(req->method, "GET", 3) == 0)) { ngws_http_respond(s, "405 Method Not Allowed", cors, NULL, "", 0); return; }
+    if (rl_ip_banned(ip, ip_len) || relay_core_ip_blocked(ip, ip_len)) {
+        static const char msg[] = "blocked: your IP is banned from this relay\n";
+        ngws_http_respond(s, "403 Forbidden", cors, "text/plain", msg, sizeof(msg) - 1);
+        return;
+    }
     if (opt.metrics && req->path_len >= 8 && memcmp(req->path, "/metrics", 8) == 0 &&
         (req->path_len == 8 || req->path[8] == '?' || (req->path[8] == '/' && req->path_len == 9))) {
         char body[4096];
@@ -209,6 +262,32 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
         static const char msg[] = "nostrogotho relay: connect with a Nostr client (WebSocket)\n";
         ngws_http_respond(s, "200 OK", cors, "text/plain", msg, sizeof(msg) - 1);
     }
+}
+
+/* ---- NIP-86 blockip: close the open connections of a blocked address ----
+ * One task per loop (coalesced while posted); runs on the loop thread. */
+static ngws_task_t sweep_task[NG_MAX_IO_LOOPS];
+static ng_atomic_bool sweep_posted[NG_MAX_IO_LOOPS];
+static void sweep_one(ngws_socket_t *ws, void *arg) {
+    (void) arg;
+    ng_conn_t *c = *(ng_conn_t **) ngws_user(ws);
+    if (!c || !relay_core_ip_blocked(c->base.ip, c->base.ip_len)) return;
+    static const char notice[] = "[\"NOTICE\",\"blocked: your IP is banned from this relay\"]";
+    ngws_send(ws, notice, sizeof(notice) - 1, NGWS_OP_TEXT);
+    ngws_close(ws, 1008, "blocked");
+}
+static void sweep_run(ngws_task_t *t, ngws_loop_t *l) {
+    (void) t;
+    ng_atomic_store(&sweep_posted[ngws_loop_index(l)], false);
+    ngws_loop_foreach_ws(l, sweep_one, NULL);
+}
+static void sweep_ips(void) {                     /* any thread */
+    if (!srv) return;
+    for (int i = 0; i < n_io_loops; i++)
+        if (!ng_atomic_exchange(&sweep_posted[i], true)) {
+            sweep_task[i].run = sweep_run;
+            ngws_loop_post(ngws_server_loop(srv, i), &sweep_task[i]);
+        }
 }
 
 static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
@@ -365,6 +444,8 @@ bool server_run(int port) {
 
     signal(SIGPIPE, SIG_IGN);
     relay_core_set_publisher(ngb_writer_publish);
+    relay_core_set_job_runner(ngb_writer_job);       /* NIP-86 changes: durable before the reply */
+    relay_core_set_ip_sweep(sweep_ips);
     if (acquire_fetch_enabled()) relay_core_set_fetcher(acquire_fetch);
     relay_core_set_admission(core_admit);
     relay_core_set_query_bytes_max(opt.conn_outbound_max / 2);
@@ -388,6 +469,7 @@ bool server_run(int port) {
         cfg.listen_backlog = opt.listen_backlog;
         cfg.idle_timeout = (unsigned) env_int("NG_IDLE_TIMEOUT", 120);
         cfg.handshake_timeout = 16;
+        cfg.max_http_body = 64 << 10;                /* NIP-86 requests */
         cfg.user_size = sizeof(ng_conn_t *);
         cfg.on_open = on_open; cfg.on_message = on_message; cfg.on_close = on_close; cfg.on_drain = on_drain;
         cfg.on_http = on_http;

@@ -21,12 +21,19 @@
  *
  * 8000 / 8001 / 13534 / 33534 are accepted only from the relay key.
  *
+ * NIP-86 (nip86.c) extends this: invite codes made with createclaim are
+ * accepted like invite_codes; roles (createrole / editrole / deleterole)
+ * are published as 33534 events (deleterole: the stored one is deleted and
+ * a kind 5 request for its address published); role assignments ride on
+ * the 13534 member tags (["member", pk, role...]); a members-only relay
+ * also lets in what nip86_write_allowed() allows (NIP-86 allow list,
+ * admins).
+ *
  * State: a sorted pubkey array behind a rwlock; the writer is the only
  * mutator, workers read it in accept_publish. Rebuilt at startup from
  * the relay's stored 13534.
  *
- * Not implemented: 33534 role definitions (no roles are configured),
- * kind 28935 relay-issued claims and the NIP-86 createclaim method.
+ * Not implemented: kind 28935 relay-issued claims.
  */
 #include <pthread.h>
 #include <stdio.h>
@@ -39,7 +46,10 @@
 #include "crypto.h"
 #include "ng_config.h"
 #include "relay_core.h"
+#include "dedupe.h"
 #include "platform/ng_alloc.h"
+#include "nip43.h"
+#include "nip86.h"
 
 #define NIP43_SKEW 300
 
@@ -49,6 +59,7 @@ static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
 static pk_t *members;
 static size_t n_members, cap_members;
 static time_t last_list_ts;
+static time_t last_role_ts;           /* 33534: each newer than the last, so an edit always replaces */
 static bool enabled;
 
 static int pk_cmp(const void *a, const void *b) { return strcmp((const char *) a, (const char *) b); }
@@ -93,10 +104,31 @@ static bool code_ok(const char *code) {
         if ((size_t) (t - p) == n && !memcmp(p, code, n)) return true;
         p = e;
     }
-    return false;
+    return nip86_claim_ok(code);
 }
 
 /* ---- relay-generated events (writer, lock held) -------------------------- */
+
+static void role_arg(const char *role, void *arg) { json_builder_append_string((json_builder_t *) arg, role); }
+
+static bool emit_tags(int kind, json_builder_t *b) {
+    const char *j = json_builder_finish(b);
+    event_t ev; memset(&ev, 0, sizeof ev);
+    ev.kind = kind;
+    ev.created_at = time(NULL);
+    time_t *last = kind == 13534 ? &last_list_ts : kind == 33534 ? &last_role_ts : NULL;
+    if (last) {                         /* (addressable) replaceable: strictly newer each time */
+        if (ev.created_at <= *last) ev.created_at = *last + 1;
+        *last = ev.created_at;
+    }
+    ev.tags_json = j ? string_dup(j) : NULL;
+    ev.tags_json_len = ev.tags_json ? strlen(ev.tags_json) : 0;
+    ev.content = string_dup("");
+    ev.content_len = 0;
+    json_builder_free(b);
+    if (!ev.tags_json || !ev.content) { event_release(&ev); return false; }
+    return relay_core_emit(&ev);
+}
 
 static bool emit(int kind, const char *p_tag) {
     json_builder_t b;
@@ -108,24 +140,81 @@ static bool emit(int kind, const char *p_tag) {
     } else {
         for (size_t i = 0; i < n_members; i++) {
             json_builder_start_array(&b); json_builder_append_string(&b, "member");
-            json_builder_append_string(&b, members[i]); json_builder_end_array(&b);
+            json_builder_append_string(&b, members[i]);
+            nip86_member_roles(members[i], role_arg, &b);       /* assigned roles (NIP-86) */
+            json_builder_end_array(&b);
         }
     }
-    const char *j = json_builder_finish(&b);
-    event_t ev; memset(&ev, 0, sizeof ev);
-    ev.kind = kind;
-    ev.created_at = time(NULL);
-    if (!p_tag) {                       /* replaceable: strictly newer each time */
-        if (ev.created_at <= last_list_ts) ev.created_at = last_list_ts + 1;
-        last_list_ts = ev.created_at;
+    return emit_tags(kind, &b);
+}
+
+/* ---- NIP-86 (writer thread, inside the batch transaction) ---------------- */
+
+bool nip43_active(void) { return enabled; }
+
+bool nip43_is_member(const char *pk) {
+    if (!enabled || !pk) return false;
+    pthread_rwlock_rdlock(&lock);
+    bool m = is_member(pk);
+    pthread_rwlock_unlock(&lock);
+    return m;
+}
+
+bool nip43_publish_members(void) {
+    if (!enabled) return true;
+    pthread_rwlock_wrlock(&lock);
+    bool ok = emit(13534, NULL);
+    pthread_rwlock_unlock(&lock);
+    return ok;
+}
+
+static void tag2(json_builder_t *b, const char *n, const char *v) {
+    json_builder_start_array(b); json_builder_append_string(b, n); json_builder_append_string(b, v); json_builder_end_array(b);
+}
+
+bool nip43_publish_role(const char *id, const char *label, const char *description, int color, int order) {
+    if (!enabled) return true;
+    char num[24];
+    json_builder_t b;
+    json_builder_start(&b);
+    json_builder_start_array(&b); json_builder_append_string(&b, "-"); json_builder_end_array(&b);
+    tag2(&b, "d", id);
+    if (label && *label) tag2(&b, "label", label);
+    if (description && *description) tag2(&b, "description", description);
+    snprintf(num, sizeof num, "%d", color); tag2(&b, "color", num);
+    snprintf(num, sizeof num, "%d", order); tag2(&b, "order", num);
+    return emit_tags(33534, &b);
+}
+
+typedef struct { const char *self, *d; char (*ids)[65]; size_t n, cap; } role_find_t;
+static void find_role(const event_t *ev, void *arg) {
+    role_find_t *f = (role_find_t *) arg;
+    if (strcmp(ev->pubkey, f->self)) return;
+    char *d = event_tag_value(ev, "d");
+    if (d && !strcmp(d, f->d) && f->n < f->cap) snprintf(f->ids[f->n++], 65, "%s", ev->id);
+    free(d);
+}
+
+bool nip43_delete_role(const char *id) {
+    if (!enabled) return true;
+    storage_context_t *st = relay_core_storage();
+    const char *self = crypto_relay_pubkey();
+    if (!st || !st->scan_kinds || !st->delete_by_id || !self) return false;
+    static const int kinds[] = { 33534 };
+    char ids[8][65];
+    role_find_t f = { self, id, ids, 0, 8 };
+    if (!st->scan_kinds(kinds, 1, find_role, &f)) return false;
+    for (size_t i = 0; i < f.n; i++) {
+        if (!st->delete_by_id(ids[i], NULL)) return false;
+        dedupe_forget(ids[i]);
     }
-    ev.tags_json = j ? string_dup(j) : NULL;
-    ev.tags_json_len = ev.tags_json ? strlen(ev.tags_json) : 0;
-    ev.content = string_dup("");
-    ev.content_len = 0;
-    json_builder_free(&b);
-    if (!ev.tags_json || !ev.content) { event_release(&ev); return false; }
-    return relay_core_emit(&ev);
+    char coord[64 + 128];
+    snprintf(coord, sizeof coord, "33534:%s:%s", self, id);
+    json_builder_t b;
+    json_builder_start(&b);
+    tag2(&b, "a", coord);
+    tag2(&b, "k", "33534");
+    return emit_tags(5, &b);
 }
 
 static nip01_process_result_t ok_quiet(const char *msg) {
@@ -186,6 +275,7 @@ static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, siz
     pthread_rwlock_rdlock(&lock);
     bool ok = is_member(ev->pubkey);
     pthread_rwlock_unlock(&lock);
+    if (!ok) ok = nip86_write_allowed(ev);       /* NIP-86 allow list / admins (after the unlock: lock order) */
     if (!ok) snprintf(reason, rs, "restricted: this relay is members-only; join with an invite claim (NIP-43 kind 28934)");
     return ok;
 }
@@ -208,6 +298,10 @@ static void load_list(const event_t *ev, void *arg) {
     }
 }
 
+static void load_role_ts(const event_t *ev, void *arg) {
+    if (!strcmp(ev->pubkey, (const char *) arg) && ev->created_at > last_role_ts) last_role_ts = ev->created_at;
+}
+
 static void init(storage_context_t *store, void *ctx) {
     (void) ctx;
     const char *self = crypto_relay_pubkey();
@@ -218,6 +312,8 @@ static void init(storage_context_t *store, void *ctx) {
     load_t l = { self };
     pthread_rwlock_wrlock(&lock);
     if (!store->scan_kinds(kinds, 1, load_list, &l)) fprintf(stderr, "nip43: could not load the member list\n");
+    static const int role_kinds[] = { 33534 };
+    if (!store->scan_kinds(role_kinds, 1, load_role_ts, (void *) self)) fprintf(stderr, "nip43: could not read the role events\n");
     pthread_rwlock_unlock(&lock);
 }
 

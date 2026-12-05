@@ -39,6 +39,9 @@
  *   kind on_event handlers, timer the single writer thread (storage writes)
  *   info_document                any loop thread (an HTTP request); returns
  *                                a malloc'd string the core frees
+ *   ip_blocked                   any thread
+ *   commit_check                 the writer thread
+ *   http_match, http_serve       a loop thread; the reply from any thread
  * Ownership: hook arguments are borrowed for the call; build_count and
  * info_document return malloc'd strings the core frees.
  * Configuration: hooks read the running config with ng_cfg() / ng_lim() /
@@ -58,6 +61,19 @@ typedef struct {
 } nip_plugin_kind_range_t;
 
 #define NIP_PLUGIN_KIND(k) { (k), (k) }
+
+/* An HTTP request a plugin serves (http_match / http_serve). Borrowed for
+ * the call. */
+typedef struct {
+    const char *method; size_t method_len;
+    const char *target; size_t target_len;     /* request-target: path and query */
+    const char *headers; size_t headers_len;   /* raw "Name: value" lines */
+    const char *body; size_t body_len;
+    unsigned char ip[16]; int ip_len;          /* client address (rl_parse_peer form) */
+} nip_http_request_t;
+/* reply(h, status, extra_headers, json body): exactly once per request, on
+ * the calling thread or later from any thread (e.g. the writer). */
+typedef void (*nip_http_reply_fn)(void *h, int status, const char *extra_headers, const char *json);
 
 typedef struct nip_plugin {
     const char *name;
@@ -138,6 +154,21 @@ typedef struct nip_plugin {
     /* NIP-11 relay information document (HTTP, Accept: application/nostr+json),
      * rendered from the running config; malloc'd, the caller frees. */
     char *(*info_document)(void *ctx);
+
+    /* Connection policy (any thread): true refuses the client address (a
+     * connection is closed at open; NIP-11 answers 403). */
+    bool (*ip_blocked)(const unsigned char ip[16], int ip_len, void *ctx);
+
+    /* Writer thread, just before an admitted event is stored: false (reason
+     * filled, NIP-01 prefix) refuses it after all (a ban decided while it
+     * waited in the queue). Must be O(1). */
+    bool (*commit_check)(const event_t *event, char *reason, size_t reason_size, void *ctx);
+
+    /* HTTP API on the relay URL (NIP-86). http_match (a loop thread) claims a
+     * request by method and headers; http_serve then answers it through
+     * reply, now or later from another thread. */
+    bool (*http_match)(const char *method, size_t method_len, const char *headers, size_t headers_len, void *ctx);
+    void (*http_serve)(const nip_http_request_t *request, nip_http_reply_fn reply, void *h, void *ctx);
 
     struct nip_plugin *next;
 } nip_plugin_t;

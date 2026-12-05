@@ -32,6 +32,7 @@
 #include "relay_conn.h"
 #include "storage.h"
 #include "nips/nip01.h"
+#include "nips/nip_plugin.h"
 
 #define RELAY_MAX_SHARDS 64
 
@@ -48,6 +49,11 @@ void relay_core_on_close(relay_conn_t *conn);
 /* NIP-11 document from the first plugin providing one, rendered from the
  * running config (malloc'd, the caller frees), or NULL. Any thread. */
 char *relay_core_info_document(void);
+/* Plugin policy and HTTP routing (nip_plugin.h hooks). */
+bool relay_core_ip_blocked(const unsigned char ip[16], int ip_len);
+/* The plugin that claims this HTTP request, or NULL. */
+nip_plugin_t *relay_core_http_route(const char *method, size_t method_len, const char *headers, size_t headers_len);
+void relay_core_http_serve(nip_plugin_t *plugin, const nip_http_request_t *rq, nip_http_reply_fn reply, void *h);
 
 /* Protocol counters since start (for the /metrics endpoint). */
 typedef struct {
@@ -81,6 +87,26 @@ struct relay_bcast;
  * queueing (keeps that CPU off the single writer); ownership moves. */
 typedef void (*relay_publish_fn)(relay_conn_t *conn, struct relay_bcast *bcast);
 void relay_core_set_publisher(relay_publish_fn fn);
+
+/* Durable jobs (NIP-86 management): fn(storage, arg, in_tx) runs on the
+ * writer thread inside the next batch transaction and returns success
+ * (in_tx false: no transaction could be opened; do nothing, return false).
+ * done(arg, durable) runs on the writer thread after that batch's COMMIT:
+ * durable = fn succeeded and the COMMIT reached the disk (synchronous=FULL);
+ * on false everything fn wrote was rolled back. Exactly one done call per
+ * accepted job. submit is false (no done call) when no runner is set or out
+ * of memory. Any thread. */
+struct storage_context;
+typedef bool (*relay_job_fn)(struct storage_context *st, void *arg, bool in_tx);
+typedef void (*relay_job_done_fn)(void *arg, bool durable);
+typedef bool (*relay_job_runner_fn)(relay_job_fn fn, relay_job_done_fn done, void *arg);
+void relay_core_set_job_runner(relay_job_runner_fn fn);
+bool relay_core_submit_job(relay_job_fn fn, relay_job_done_fn done, void *arg);
+/* Close every open connection whose client address is now blocked
+ * (NIP-86 blockip): the backend's sweep over its I/O loops. Any thread;
+ * no-op when unset. */
+void relay_core_set_ip_sweep(void (*fn)(void));
+void relay_core_sweep_ips(void);
 
 /* Admission control (load shedding), consulted before expensive work:
  * REQ/COUNT before the query, EVENT before signature verification. On
@@ -145,6 +171,10 @@ void relay_core_broadcast_shard(int shard, const relay_bcast_t *b);
 bool relay_core_emit(event_t *ev);
 size_t relay_core_take_emits(relay_bcast_t **out, size_t cap);
 void relay_core_drop_emits(void);
+/* A job that rolls back to a SAVEPOINT drops the emits it queued since
+ * relay_core_emit_mark() (writer thread). */
+size_t relay_core_emit_mark(void);
+void relay_core_drop_emits_from(size_t mark);
 
 /* Free all subscriptions of every shard (shutdown). */
 void relay_core_shutdown(void);

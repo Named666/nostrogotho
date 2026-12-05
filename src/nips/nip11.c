@@ -7,6 +7,7 @@
 #include "json_util.h"
 #include "ng_config.h"
 #include "crypto.h"
+#include "nip86.h"
 
 /* ============================================================================
  * NIP-11: Relay Information Document
@@ -24,8 +25,10 @@
  *   only to its AUTHed "p" recipient; the recipient may delete it),
  *   33 addressable (via NIP-01), 40 expiration, 42 auth (nip42 = 1; 17 and 43 need it too), 45 COUNT,
  *   29 groups (only with relay_secret_key_file), 43 (nip43 = 1 and a key), 50 search (unless search = 0), 62 vanish, 70 protected events
- *   (via 42). */
-static const int supported_nips[] = {1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 59, 62, 67, 70, 77};
+ *   (via 42), 86 management API (only while enabled: an admin and a URL).
+ * name / description / icon: a NIP-86 change (changerelayname, ...) wins
+ * over the config value until it is set back to "". */
+static const int supported_nips[] = {1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 59, 62, 67, 70, 77, 86};
 #define SUPPORTED_NIPS_COUNT (sizeof(supported_nips) / sizeof(supported_nips[0]))
 
 static void key_str(json_builder_t *b, const char *key, const char *value) {
@@ -62,10 +65,13 @@ char *nip11_render(void) {
     json_builder_t b;
     json_builder_start(&b);
     json_builder_start_object(&b);
-    key_str(&b, "name", info->name);
-    key_str(&b, "description", info->description);
+    char *name = nip86_info_override(NIP86_INFO_NAME), *desc = nip86_info_override(NIP86_INFO_DESCRIPTION),
+         *icon = nip86_info_override(NIP86_INFO_ICON);
+    key_str(&b, "name", name ? name : info->name);
+    key_str(&b, "description", desc ? desc : info->description);
     key_str(&b, "banner", info->banner);
-    key_str(&b, "icon", info->icon);
+    key_str(&b, "icon", icon ? icon : info->icon);
+    free(name); free(desc); free(icon);
     key_str(&b, "pubkey", info->pubkey);
     key_str(&b, "self", info->self);
     key_str(&b, "contact", info->contact);
@@ -75,7 +81,7 @@ char *nip11_render(void) {
         if ((supported_nips[i] != 50 || lim->search) && (supported_nips[i] != 29 || crypto_relay_pubkey()) &&
             (supported_nips[i] != 43 || (info->nip43 && info->nip42 && crypto_relay_pubkey())) &&
             ((supported_nips[i] != 42 && supported_nips[i] != 17 && supported_nips[i] != 59) || info->nip42) &&
-            (supported_nips[i] != 77 || lim->sync_enabled))
+            (supported_nips[i] != 77 || lim->sync_enabled) && (supported_nips[i] != 86 || nip86_enabled()))
             json_builder_append_number(&b, supported_nips[i]);
     json_builder_end_array(&b);
     key_str(&b, "software", info->software);
@@ -98,7 +104,7 @@ char *nip11_render(void) {
     json_builder_object_key_number(&b, "min_pow_difficulty", info->min_pow_difficulty);
     json_builder_object_key_bool(&b, "auth_required", false);
     json_builder_object_key_bool(&b, "payment_required", false);
-    json_builder_object_key_bool(&b, "restricted_writes", info->nip43 && info->members_only);
+    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted());
     json_builder_object_key_number(&b, "created_at_lower_limit", info->created_at_lower_limit);
     json_builder_object_key_number(&b, "created_at_upper_limit", info->created_at_upper_limit);
     json_builder_object_key_number(&b, "default_limit", lim->default_limit);

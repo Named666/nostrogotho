@@ -187,6 +187,12 @@ void relay_core_set_query_bytes_max(size_t n) { query_bytes_max = n; }
 void relay_core_set_debug(bool enabled) { debug_logging = enabled; }
 storage_context_t *relay_core_storage(void) { return storage_ctx; }
 void relay_core_set_publisher(relay_publish_fn fn) { publisher = fn; }
+static relay_job_runner_fn job_runner;
+static void (*ip_sweep)(void);
+void relay_core_set_job_runner(relay_job_runner_fn fn) { job_runner = fn; }
+bool relay_core_submit_job(relay_job_fn fn, relay_job_done_fn done, void *arg) { return job_runner && job_runner(fn, done, arg); }
+void relay_core_set_ip_sweep(void (*fn)(void)) { ip_sweep = fn; }
+void relay_core_sweep_ips(void) { if (ip_sweep) ip_sweep(); }
 void relay_core_set_admission(relay_admit_fn fn) { admission = fn; }
 
 static void log_message(relay_conn_t *connection, const char *fmt, ...) {
@@ -1115,6 +1121,11 @@ void relay_core_query_run(relay_query_t *rq) {
 void relay_core_query_done(relay_query_t *rq) { query_complete(rq); }
 
 nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t *event) {
+    /* Bans decided while this event waited in the queue (NIP-86: O(1), no
+     * lock while nothing is banned). */
+    char why[160];
+    for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        if (plugin->commit_check && !plugin->commit_check(event, why, sizeof why, plugin->ctx)) return nip_plugin_reject(why);
     if (storage_ctx && storage_ctx->put_seq) storage_ctx->put_seq(0);
     nip01_process_result_t r = nip01_dispatch_event(conn, event, storage_ctx, ng_info()->relay_url);
     r.seq = storage_ctx && storage_ctx->put_seq ? storage_ctx->put_seq(0) : 0;   /* the row this event was stored as */
@@ -1154,9 +1165,12 @@ size_t relay_core_take_emits(relay_bcast_t **out, size_t cap) {
     return n;
 }
 
-void relay_core_drop_emits(void) {
-    for (size_t i = 0; i < n_emits; i++) relay_bcast_free(emits[i]);
-    n_emits = 0;
+void relay_core_drop_emits(void) { relay_core_drop_emits_from(0); }
+
+size_t relay_core_emit_mark(void) { return n_emits; }
+void relay_core_drop_emits_from(size_t mark) {
+    for (size_t i = mark; i < n_emits; i++) relay_bcast_free(emits[i]);
+    if (mark < n_emits) n_emits = mark;
 }
 
 void relay_core_dedupe_settle(const event_t *event, const nip01_process_result_t *r) {
@@ -1308,7 +1322,7 @@ void relay_core_on_open(relay_conn_t *connection) {
         if (plugin->on_connect) plugin->on_connect(connection, plugin->ctx);
     }
     /* After on_connect so every plugin sees the usual connect/disconnect pair. */
-    if (rl_ip_banned(connection->ip, connection->ip_len)) {
+    if (rl_ip_banned(connection->ip, connection->ip_len) || relay_core_ip_blocked(connection->ip, connection->ip_len)) {
         nip_plugin_send_status(connection, "NOTICE", NULL, false, "blocked: your IP is banned from this relay");
         relay_conn_close(connection);
     }
@@ -1321,6 +1335,22 @@ void relay_core_on_close(relay_conn_t *connection) {
         if (plugin->on_disconnect) plugin->on_disconnect(connection, plugin->ctx);
     }
     connection->core_open = 0;
+}
+
+bool relay_core_ip_blocked(const unsigned char ip[16], int ip_len) {
+    for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        if (plugin->ip_blocked && plugin->ip_blocked(ip, ip_len, plugin->ctx)) return true;
+    return false;
+}
+
+nip_plugin_t *relay_core_http_route(const char *method, size_t method_len, const char *headers, size_t headers_len) {
+    for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        if (plugin->http_match && plugin->http_serve && plugin->http_match(method, method_len, headers, headers_len, plugin->ctx)) return plugin;
+    return NULL;
+}
+
+void relay_core_http_serve(nip_plugin_t *plugin, const nip_http_request_t *rq, nip_http_reply_fn reply, void *h) {
+    plugin->http_serve(rq, reply, h, plugin->ctx);
 }
 
 char *relay_core_info_document(void) {
