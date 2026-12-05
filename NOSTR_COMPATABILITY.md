@@ -152,9 +152,9 @@ nip22_created_at`, `tests/test_nip_registry.py`.
 - **Gift-wrap gating** — `nip17_can_deliver()` refuses to serve `kind 1059` and
   `kind 21059` events unless the connection is authenticated (NIP-42) as a
   pubkey `p`-tagged on the event.
-- **Enforced in both delivery paths** — used in `broadcast_event()` and
-  `query_sender()` in `server.c`, so gift-wrap metadata is only served to
-  participants.
+- **Enforced in both delivery paths** — the `can_deliver` hook runs for live
+  broadcasts and stored queries (`relay_core.c`), so gift-wrap metadata is
+  only served to participants.
 - **`kind 10050` inbox list** — stored as a replaceable event via the
   consolidated NIP-01 listener (10000–19999 range), which is all a relay needs.
 - **`auth` hint support** — unauthenticated `REQ`s targeting gift-wrap kinds
@@ -187,12 +187,15 @@ nip22_created_at`, `tests/test_nip_registry.py`.
   protocol formatting.
 - **Multiple filters are OR'd and aggregated** into a single count, per spec.
 
+- **HyperLogLog** — `hll` (256 registers, the spec's deterministic offset)
+  for single-tag COUNTs (`count_hll_offset`).
+- **Gating** — COUNT of DMs / gift wraps answers `CLOSED` with
+  `auth-required:` / `restricted:` unless the authenticated pubkey is the
+  author or the `p` recipient (NIP-17 `accept_query`).
+
 ### Planned features
 
-- [ ] Optional `approximate` probabilistic counting.
-- [ ] Optional HyperLogLog `hll` support with the deterministic `offset`.
-- [ ] `CLOSED` + `auth-required` / `restricted` gating for `COUNT` of protected
-  kinds.
+- [ ] Optional `approximate` flag (counts are exact today, so it is never set).
 
 ---
 
@@ -217,16 +220,10 @@ nip22_created_at`, `tests/test_nip_registry.py`.
   `"invalid: kind 62 requires at least one relay tag"` (spec: the tag list
   MUST include at least one `relay` value).
 
-### What is missing / partial 🟡
-
-- **NIP-59 gift-wrap cleanup** — the spec says relays SHOULD delete gift-wraps
-  that `p`-tagged the pubkey (deleting DMs received by the pubkey). Not
-  implemented: `delete_all_events_by_pubkey` only removes events **authored by**
-  the pubkey, not gift-wraps **received by** them.
-
-### Planned features
-
-- [ ] Gift-wrap (`1059` / `21059`) cleanup for `p`-tagged recipients on vanish.
+- **Gift-wrap cleanup** — kind 1059 events `p`-tagged to the vanishing
+  pubkey are deleted too (`storage_write.c` `VANISH_WRAPS` / memidx
+  `mem_delete_tagged`), and the vanish is kept in the durable `vanished`
+  table so re-broadcast copies are refused.
 
 ---
 
