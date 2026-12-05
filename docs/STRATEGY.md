@@ -80,7 +80,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
 | **Sync / backfill** | [F] 87% of strfry relays advertise NIP-77 negentropy. strfry router and stream setups are common. | NIP-77 server (off by default); acquire (pull, cursors, NIP-77 repair). Missing: push mirroring. |
 | **Migration risk** | [S] An operator will not switch unless the switch can be undone in one command. | `--export/--import` in strfry JSONL format, both directions (done) |
 | **Paid relays** | [F] only 3% require payment, but nostream relays are half paid (17/36) | NIP-43 membership; no payment flow |
-| **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary. Missing: config hot reload. |
+| **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary, config hot reload (`config_reload = 1`, tests/test_reload.py). |
 
 ## 3. The wedge
 
@@ -150,7 +150,7 @@ already unhappy. In order:
 | 2 | nostream migration guide (W3) | hard deadline 2026-12-31 | XS (1 d) | small segment |
 | 3 | strfry plugin protocol + conf translator (W2) | largest segment; plugins are their moderation | M (3–5 d) | IPC off the writer thread, timeouts, fail-open/closed choice |
 | 4 | push mirroring (strfry stream up / router) | unblocks strfry sync topologies | M | |
-| 5 | config hot reload | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
+| 5 | ~~config hot reload~~ **done** (`config_reload = 1`; tests/test_reload.py) | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
 | 6 | cost-based per-IP query budget (FAIRNESS.md future) | turns fair into fair and cheap for the operator | S–M | NAT false positives; needs evidence first |
 | 7 | idle memory per connection 605 → ~300 B | the one benchmark strfry wins | M | |
 | ✔ | NIP-86 management API | 32% advertise it; needed for the khatru/haven segment | M | **done** 2026-12-05 (branch `nip86`, local): all 32 methods, NIP-98 auth, durable before reply |

@@ -54,7 +54,7 @@ util → net → storage → core → nips
 ```
 
 A module may depend on its own layer and on the layers below it. The plugin
-interface (`nips/nip_plugin`) and NIP-01 (`nips/nip01`) count as core. Headers
+interface (`nips/nip_plugin`), NIP-01 (`nips/nip01`) and the NIP table (`nips/nip_registry`) count as core. Headers
 are included by name (`#include "storage.h"`), with one `-I` per layer in the
 build.
 
@@ -73,7 +73,7 @@ build.
 | json_lite | zero-copy JSON tokenizer (`jstr_t`, `jl_next`), string unescape | – | bytes → token views |
 | relay_body | refcounted immutable serialized event shared by deliveries and the query cache | the bodies (refcount) | – |
 | event_tags | queries over an event's raw tags JSON (has tag, tag value, relay tag): the tag-iteration primitive | – | tags JSON → answers |
-| json_util | NIP-01 message parsing (event, filters, arrays) and the JSON builder | parsed `event_t` / `filter_t` (caller frees) | text → structs, structs → text |
+| json_util | NIP-01 message parsing (event, filters incl. NIP-91 `&x`, folded into AND'ed tag conditions; arrays) and the JSON builder | parsed `event_t` / `filter_t` (caller frees) | text → structs, structs → text |
 | nostrogotho | the data model: `event_t`, `filter_t`, `tag_t` alloc/free, interned hex64 authors, NIP-50 search term helpers | hex64 intern table (global, mutex) | – |
 | crypto | SHA-256, NIP-01 id serialization, Schnorr verify (single + batch-proven triple cache), relay key, PoW bits, case-insensitive `hex_to_bytes` | per-thread pre-verified set, secp context, relay secret key | event → valid/invalid |
 | schnorr_batch | multi-scalar batch verification over vendored secp256k1 | scratch space (caller-owned) | triples → all valid? |
@@ -98,7 +98,7 @@ build.
 | relay_conn | connection object (refcount, plugin slots, send hooks) | `relay_conn_t` | – |
 | relay_wire | pre-parse wire peeks: overload reply, (id, pk, sig) of an EVENT | – | bytes → fields |
 | relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
-| nips/nip_plugin, nip01 | the plugin interface + registry, the core NIP-01 rules | plugin table (constructors) | – |
+| nips/nip_plugin, nip01, nip_registry | the plugin interface + registry, the core NIP-01 rules, the NIP table (number, title, spec URL, when NIP-11 lists it; `--nips-markdown` prints it for NIPS.md) | plugin table (constructors); NIP table (static) | – |
 | **nips** (`src/nips`, plugins) | | | |
 | nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 / 86 | one NIP each, through the plugin hooks (NIP-86 also uses `ip_blocked`, `commit_check` and `http_match` / `http_serve`: the core never names a NIP) | own per-connection slots; nip86: the management lists (keysets behind one rwlock, `mgmt` table) | hooks |
 | *backend (in `src/core`)* | | | |
