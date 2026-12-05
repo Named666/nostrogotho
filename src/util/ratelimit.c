@@ -161,6 +161,28 @@ bool rl_ip_banned(const unsigned char ip[16], int len) {
     return bsearch(e, S->ban_ip, S->ban_ip_n, 16, cmp16) != NULL;
 }
 
+bool rl_ip_text(const unsigned char ip[16], int len, char *out, size_t cap) {
+    if (!out || !cap || (len != 4 && len != 16)) return false;
+    return inet_ntop(len == 4 ? AF_INET : AF_INET6, ip, out, (socklen_t) cap) != NULL;
+}
+
+void rl_foreach_banned(void (*pk)(const char *hex64, void *arg), void (*ip)(const char *addr, void *arg), void *arg) {
+    const rl_state_t *S = state();
+    if (!S) return;
+    static const char hx[] = "0123456789abcdef";
+    for (size_t i = 0; pk && i < S->ban_pk_n; i++) {
+        char h[65];
+        for (int j = 0; j < 32; j++) { h[2*j] = hx[S->ban_pk[i][j] >> 4]; h[2*j+1] = hx[S->ban_pk[i][j] & 15]; }
+        h[64] = '\0';
+        pk(h, arg);
+    }
+    for (size_t i = 0; ip && i < S->ban_ip_n; i++) {
+        const unsigned char *e = S->ban_ip[i];
+        bool v4 = e[15] == 4 && !memcmp(e + 4, "\0\0\0\0\0\0\0\0\0\0\0", 11);
+        char a[64];
+        if (rl_ip_text(e, v4 ? 4 : 16, a, sizeof a)) ip(a, arg);
+    }
+}
 
 /* ---- trusted proxies / forwarded client address --------------------- */
 

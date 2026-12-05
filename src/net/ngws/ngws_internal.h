@@ -35,7 +35,7 @@
 #define POOL_MAX          256        /* pooled buffers kept per loop */
 #define MAX_LOOPS         64
 
-enum { ST_HTTP = 0, ST_WS, ST_CLOSING, ST_CLOSED };
+enum { ST_HTTP = 0, ST_WS, ST_CLOSING, ST_CLOSED, ST_HTTP_WAIT /* reply deferred (ngws_http_later) */ };
 
 /* Loop-owned sets of sockets (dirty, backlog owners, read-paused) are arrays; a member socket stores its position + 1 (0 = not
  * a member), so membership costs 4 bytes per socket instead of two list
@@ -53,6 +53,7 @@ typedef struct {
     unsigned char *msg;                        /* fragmented message / split control frame */
     char *obuf;                                /* backlog the kernel did not take */
     uint64_t skip;                             /* closing: payload bytes still to discard */
+    struct ngws_http_later *later;             /* ST_HTTP_WAIT: the pending reply */
     uint32_t rlen, rcap, mlen, mcap, olen, ooff, ocap;
 } nx_io_t;
 extern const nx_io_t nx_io_empty;
@@ -143,6 +144,9 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n);
 void nx_ws_feed(sockx_t *x, unsigned char *data, size_t len);
 void nx_free_inputs(sockx_t *x);
 void nx_drain_input(sockx_t *x, unsigned char *d, size_t n);
+
+/* ngws_handshake.c: a socket in ST_HTTP_WAIT closed (its reply is dropped) */
+void nx_http_later_detach(sockx_t *x);
 
 /* ngws.c: the loop's list of open WebSockets */
 void nx_read_off(sockx_t *x);

@@ -23,8 +23,11 @@ typedef struct wjob {
     relay_conn_t *conn;
     relay_bcast_t *bc;
     ngb_meta_fn meta;                   /* non-NULL: a metadata job (conn, bc NULL) */
+    ngb_job_fn job;                     /* non-NULL: a job with a completion (conn, bc NULL) */
+    ngb_job_done_fn done;
     void *arg;
 } wjob_t;
+static bool is_aux(const wjob_t *w) { return w->meta || w->job; }
 
 /* Queue: producers are the workers, the consumer is the writer. */
 static pthread_mutex_t writer_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -70,7 +73,7 @@ void ngb_writer_publish(relay_conn_t *rc, relay_bcast_t *bc) {
         nip_plugin_send_status(rc, "OK", bc->ev.id, false, full ? NGB_OVERLOAD_MSG : "error: out of memory");
         dedupe_release(bc->ev.id); relay_bcast_free(bc); ngb_unref_later(rc); return;   /* worker thread */
     }
-    w->next = NULL; w->conn = rc; w->bc = bc; w->meta = NULL; w->arg = NULL;
+    w->next = NULL; w->conn = rc; w->bc = bc; w->meta = NULL; w->job = NULL; w->done = NULL; w->arg = NULL;
     pthread_mutex_lock(&writer_mu);
     bool was_empty = writer_head == NULL;
     if (writer_tail) writer_tail->next = w; else writer_head = w;
@@ -79,11 +82,11 @@ void ngb_writer_publish(relay_conn_t *rc, relay_bcast_t *bc) {
     if (was_empty) pthread_cond_signal(&writer_cv);
 }
 
-bool ngb_writer_meta(ngb_meta_fn fn, void *arg) {
+static bool enqueue_aux(ngb_meta_fn meta, ngb_job_fn job, ngb_job_done_fn done, void *arg) {
     wjob_t *w = (wjob_t *) malloc(sizeof(*w));
     if (!w) return false;
     ng_atomic_fetch_add(&writer_depth, 1);
-    w->next = NULL; w->conn = NULL; w->bc = NULL; w->meta = fn; w->arg = arg;
+    w->next = NULL; w->conn = NULL; w->bc = NULL; w->meta = meta; w->job = job; w->done = done; w->arg = arg;
     pthread_mutex_lock(&writer_mu);
     bool was_empty = writer_head == NULL;
     if (writer_tail) writer_tail->next = w; else writer_head = w;
@@ -92,6 +95,8 @@ bool ngb_writer_meta(ngb_meta_fn fn, void *arg) {
     if (was_empty) pthread_cond_signal(&writer_cv);
     return true;
 }
+bool ngb_writer_meta(ngb_meta_fn fn, void *arg) { return enqueue_aux(fn, NULL, NULL, arg); }
+bool ngb_writer_job(ngb_job_fn fn, ngb_job_done_fn done, void *arg) { return enqueue_aux(NULL, fn, done, arg); }
 
 /* ---------------------------------------------- per-batch id set ------
  * Writer thread only. Open addressing over pointers into the batch's own
@@ -186,6 +191,11 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
             batch[i]->meta(st, batch[i]->arg, tx);
             continue;
         }
+        if (batch[i]->job) {                         /* same transaction; done() after COMMIT */
+            memset(&results[i], 0, sizeof(results[i]));
+            results[i].accepted = batch[i]->job(st, batch[i]->arg, tx);
+            continue;
+        }
         if (!batch_seen_add(batch[i]->bc->ev.id)) {
             results[i] = nip_plugin_duplicate("duplicate: already have this event");
             continue;
@@ -194,6 +204,7 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
     }
     long long t1 = now_us();
     stat_us[0] += (unsigned long long) (t1 - t0);
+    if (!tx) for (int i = 0; i < n; i++) if (batch[i]->job) results[i].accepted = false;
     if (tx && st->commit_batch && !st->commit_batch()) {
         if (st->rollback_batch) st->rollback_batch();
         relay_core_drop_emits();          /* relay-generated events rolled back too */
@@ -209,10 +220,11 @@ static void writer_commit(storage_context_t *st, wjob_t **batch, nip01_process_r
 /* Settle dedupe, answer OK, and fan out only events newly written (or
  * ephemeral). Releases every batch entry. */
 static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n, relay_bcast_t **fan) {
-    for (int i = 0; i < n; i++) if (!batch[i]->meta) relay_core_dedupe_settle(&batch[i]->bc->ev, &results[i]);
+    for (int i = 0; i < n; i++) if (!is_aux(batch[i])) relay_core_dedupe_settle(&batch[i]->bc->ev, &results[i]);
     int k = 0;
     for (int i = 0; i < n; i++) {
-        if (batch[i]->meta) { free(batch[i]); continue; }
+        if (batch[i]->job) batch[i]->done(batch[i]->arg, results[i].accepted);   /* after the COMMIT */
+        if (is_aux(batch[i])) { free(batch[i]); continue; }
         relay_conn_t *rc = batch[i]->conn;
         relay_core_send_ok(rc, &batch[i]->bc->ev, &results[i]);
         if (results[i].accepted && results[i].should_broadcast && !results[i].duplicate) {

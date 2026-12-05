@@ -36,6 +36,12 @@ jstr_t jl_str_n(const char *s, size_t n);
 /* Length of the JSON value starting at s[0] (skips nothing); 0 if invalid. */
 size_t jl_value_len(const char *s, size_t n);
 
+/* Strict RFC 8259 check of a whole document: exactly one value (any
+ * type), optional surrounding whitespace, nesting at most 64 deep. The
+ * scanner functions below are lenient; call this first on untrusted input
+ * that must be rejected when malformed. */
+bool jl_valid(const char *s, size_t n);
+
 size_t jl_next(jstr_t obj, size_t ofs, jstr_t *key, jstr_t *val);
 int jl_get(jstr_t json, const char *path, int *toklen);
 jstr_t jl_get_tok(jstr_t json, const char *path);

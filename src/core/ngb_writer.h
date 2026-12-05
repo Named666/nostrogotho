@@ -50,6 +50,13 @@ struct storage_context;
 typedef void (*ngb_meta_fn)(struct storage_context *st, void *arg, bool in_tx);
 bool ngb_writer_meta(ngb_meta_fn fn, void *arg);
 
+/* Durable job with a completion (relay_job_runner_fn, see relay_core.h):
+ * fn runs in the next batch transaction, done(arg, durable) after its
+ * COMMIT. Never refused for queue depth; false only on allocation failure. */
+typedef bool (*ngb_job_fn)(struct storage_context *st, void *arg, bool in_tx);
+typedef void (*ngb_job_done_fn)(void *arg, bool durable);
+bool ngb_writer_job(ngb_job_fn fn, ngb_job_done_fn done, void *arg);
+
 /* EVENTs queued for the writer (any thread, relaxed). */
 int ngb_writer_depth(void);
 /* Publishes refused because the queue was full. */

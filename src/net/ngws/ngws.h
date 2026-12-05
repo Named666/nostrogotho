@@ -45,6 +45,7 @@ typedef struct {
     const char *method; size_t method_len;
     const char *path;   size_t path_len;
     const char *headers; size_t headers_len;   /* raw header block */
+    const char *body;   size_t body_len;       /* Content-Length bytes (max_http_body), else NULL / 0 */
 } ngws_http_req_t;
 
 typedef struct {
@@ -53,8 +54,8 @@ typedef struct {
     void (*on_message)(ngws_socket_t *ws, char *data, size_t len, int opcode);
     void (*on_close)(ngws_socket_t *ws, int code);
     void (*on_drain)(ngws_socket_t *ws);
-    /* Plain HTTP request (non-upgrade). Must call ngws_http_respond().
-     * NULL: reply 426 Upgrade Required. */
+    /* Plain HTTP request (non-upgrade). Must call ngws_http_respond() or
+     * ngws_http_later(). NULL: reply 426 Upgrade Required. */
     void (*on_http)(ngws_socket_t *s, const ngws_http_req_t *req);
     /* Per-loop init/teardown on the loop thread (optional). */
     void (*on_loop_start)(ngws_loop_t *loop);
@@ -77,7 +78,9 @@ typedef struct {
     unsigned idle_timeout;       /* seconds; 0 = off. A ping is sent at timeout,
                                   * the socket is closed if nothing arrives by the
                                   * next one. Must be a multiple of 4. */
-    unsigned handshake_timeout;  /* seconds (default 12) */
+    unsigned handshake_timeout;  /* seconds (default 12); also bounds a deferred HTTP reply */
+    size_t max_http_body;        /* bytes of a plain-HTTP request body (Content-Length only;
+                                  * chunked is refused 411). 0 = no body accepted (413). */
     size_t user_size;            /* bytes of per-socket user data */
     void *user;                  /* opaque, owned by the caller */
     int skip_utf8_check;        /* 1: don't validate TEXT payloads as UTF-8 (RFC 6455 8.1 requires it) */
@@ -118,6 +121,15 @@ int  ngws_remote_address(ngws_socket_t *ws, char *buf, size_t cap);
 /* Plain-HTTP reply; socket is closed after the body is flushed. */
 void ngws_http_respond(ngws_socket_t *s, const char *status, const char *extra_headers,
                        const char *content_type, const void *body, size_t len);
+/* Deferred plain-HTTP reply: call inside on_http instead of
+ * ngws_http_respond(). The socket stays open (bounded by handshake_timeout)
+ * until ngws_http_later_respond(), which must be called exactly once, from
+ * any thread; it copies the reply and sends it on the socket's loop, or
+ * drops it if the socket closed meanwhile. NULL on allocation failure. */
+typedef struct ngws_http_later ngws_http_later_t;
+ngws_http_later_t *ngws_http_later(ngws_socket_t *s);
+void ngws_http_later_respond(ngws_http_later_t *h, const char *status, const char *extra_headers,
+                             const char *content_type, const void *body, size_t len);
 /* Flow control: stop parsing this socket's input and stop reading it from
  * the kernel (callable from on_message; frames already read are kept and
  * delivered after ngws_resume). A paused socket is not idle-timed out. */
@@ -125,6 +137,8 @@ void ngws_pause(ngws_socket_t *ws);
 void ngws_resume(ngws_socket_t *ws);
 bool ngws_paused(ngws_socket_t *ws);
 /* Visit every read-paused socket on this loop; fn may resume or close it. */
+/* Every open WebSocket of the loop (loop thread); fn may close it. */
+void ngws_loop_foreach_ws(ngws_loop_t *loop, void (*fn)(ngws_socket_t *ws, void *arg), void *arg);
 void ngws_loop_foreach_paused(ngws_loop_t *loop, void (*fn)(ngws_socket_t *ws, void *arg), void *arg);
 /* Scratch memory valid until the end of the current loop iteration,
  * unaligned: frames allocated back to back this way and passed to

@@ -111,9 +111,17 @@ void ngws_loop_foreach_paused(ngws_loop_t *l, void (*fn)(ngws_socket_t *ws, void
     for (uint32_t i = l->paused.n; i-- > 0;) if (i < l->paused.n) fn((ngws_socket_t *) S(l->paused.v[i]), arg);
 }
 
+void ngws_loop_foreach_ws(ngws_loop_t *l, void (*fn)(ngws_socket_t *ws, void *arg), void *arg) {
+    if (!l->ctx) return;
+    for (struct us_socket_t *s = l->ctx->head_sockets, *nx; s; s = nx) {
+        nx = s->next;                           /* fn may close s (it leaves the list) */
+        if (!us_socket_is_closed(0, s) && X(s)->state == ST_WS) fn((ngws_socket_t *) s, arg);
+    }
+}
+
 static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length) {
     sockx_t *x = X(s);
-    if (length <= 0 || x->state == ST_CLOSED) return s;
+    if (length <= 0 || x->state == ST_CLOSED || x->state == ST_HTTP_WAIT) return s;
     if (x->state == ST_CLOSING) {
         if (x->drain) nx_drain_input(x, (unsigned char *) data, (size_t) length);
         return s;
@@ -179,6 +187,7 @@ static struct us_socket_t *on_close(struct us_socket_t *s, int code, void *reaso
     (void) code; (void) reason;
     sockx_t *x = X(s);
     int was = x->state;
+    if (was == ST_HTTP_WAIT) nx_http_later_detach(x);
     x->state = ST_CLOSED;
     paused_del(x);
     nx_dirty_del(x);

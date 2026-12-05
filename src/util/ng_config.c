@@ -242,7 +242,7 @@ bool ng_parse_size(const char *v, size_t lo, size_t hi, size_t *out) {
 }
 
 /* Value kinds of the key table. */
-typedef enum { K_SYNC, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND } kind_t;
+typedef enum { K_SYNC, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -302,6 +302,8 @@ static const cfg_key_t keys[] = {
     { "nip43",              K_INT,     0, 1,                           F(info.nip43) },
     { "members_only",       K_INT,     0, 1,                           F(info.members_only) },
     { "invite_codes",       K_STR,     0, sizeof(((ng_relay_info_t *) 0)->invite_codes), F(info.invite_codes) },
+    { "nip86_admins",       K_HEXLIST,     0, sizeof(((ng_relay_info_t *) 0)->nip86_admins), F(info.nip86_admins) },
+    { "nip86_url",          K_STR,     0, sizeof(((ng_relay_info_t *) 0)->nip86_url), F(info.nip86_url) },
     { "max_filter_items",   K_INT,     1, 20000,                       F(limits.max_filter_items) },
     { "max_req_authors",    K_INT,     1, 100000,                      F(limits.max_req_authors) },
     { "search",             K_INT,     0, 1,                           F(limits.search) },
@@ -384,6 +386,18 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         if (!ng_parse_size(value, k->lo, k->hi, &v)) return NG_E_RANGE;
         *(size_t *) (void *) field = v;
         return NG_OK;
+    case K_HEXLIST: {                           /* 64-hex keys, comma/space separated; stored lowercase */
+        size_t n = strlen(value), run = 0;
+        if (n >= k->hi) return NG_E_RANGE;
+        for (size_t i = 0; i <= n; i++) {
+            char c = value[i];
+            if (c == '\0' || c == ',' || c == ' ' || c == '\t') { if (run && run != 64) return NG_E_INVALID; run = 0; continue; }
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return NG_E_INVALID;
+            run++;
+        }
+        for (size_t i = 0; i <= n; i++) field[i] = (value[i] >= 'A' && value[i] <= 'F') ? (char) (value[i] + 32) : value[i];
+        return NG_OK;
+    }
     case K_STR: {
         size_t n = strlen(value);
         if (n >= k->hi) return NG_E_RANGE;

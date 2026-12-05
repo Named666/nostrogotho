@@ -87,6 +87,10 @@ typedef struct {
     int nip43;                  /* nip43: 1 = relay membership (NIP-43), needs relay_secret_key_file */
     int members_only;           /* members_only: 1 = only NIP-43 members may publish */
     char invite_codes[512];     /* invite_codes: claims accepted by kind 28934, comma-separated */
+    char nip86_admins[1024];    /* nip86_admins: hex pubkeys allowed to use the NIP-86 API,
+                                 * comma/space separated; "" = relay_pubkey */
+    char nip86_url[256];        /* nip86_url: the public URL NIP-98 "u" tags must name
+                                 * (https:// behind a TLS proxy); "" = relay_url */
 } ng_relay_info_t;
 
 /* Rate limits (0 = off) and ban lists; see ratelimit.h. */

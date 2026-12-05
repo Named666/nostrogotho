@@ -67,6 +67,9 @@ typedef enum {
  * 
  * Note: json_event and event are valid only for the duration of the callback
  */
+/* One NIP-86 management row change (mgmt_apply): value NULL = delete. */
+typedef struct { const char *list, *key, *value; } storage_mgmt_op_t;
+
 typedef void (*send_records_callback_t)(const char *json_event, const event_t *event);
 
 /* ============================================================================
@@ -243,6 +246,22 @@ typedef struct storage_context {
     bool (*has_id_prefix)(const char *hex8);
     bool (*scan_kinds)(const int *kinds, size_t n, void (*cb)(const event_t *ev, void *arg),
                        void *arg);
+
+    /* Relay management state (NIP-86): rows (list, key) -> value in the
+     * mgmt table.
+     * mgmt_apply: writer thread, inside the batch transaction; applies
+     *   every op or none (a SAVEPOINT); value NULL deletes the row.
+     * mgmt_scan: every row, ordered by (list, key); any thread with a
+     *   connection (startup load, reload after a failed commit).
+     * savepoint: writer thread; op 0 opens SAVEPOINT name, 1 releases it,
+     *   2 rolls back to it and releases it (a job's writes all-or-nothing).
+     * scan_reports: the targets of the newest max_reports stored NIP-56
+     *   reports (kind 1984): cb(event id hex, report type) for each ["e"]
+     *   tag naming an event stored here, newest report first. */
+    bool (*mgmt_apply)(const storage_mgmt_op_t *ops, size_t n);
+    bool (*mgmt_scan)(void (*cb)(const char *list, const char *key, const char *value, void *arg), void *arg);
+    bool (*savepoint)(const char *name, int op);
+    bool (*scan_reports)(size_t max_reports, void (*cb)(const char *id, const char *type, void *arg), void *arg);
 
     /* purge_expired - Delete NIP-40 expired events (background GC)
      * 

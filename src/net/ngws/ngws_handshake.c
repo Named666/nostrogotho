@@ -5,6 +5,7 @@
 #include "ngws_internal.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
@@ -75,6 +76,24 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n) {
     bool upgrade = req.method_len == 3 && memcmp(b, "GET", 3) == 0 &&
                    header_value(req.headers, req.headers_len, "Upgrade", &v, &vl) && contains_ci(v, vl, "websocket");
     if (!upgrade) {
+        /* A body comes only with Content-Length (bounded by max_http_body);
+         * wait until all of it is buffered. */
+        if (header_value(req.headers, req.headers_len, "Transfer-Encoding", &v, &vl)) {
+            ngws_http_respond((ngws_socket_t *) S(x), "411 Length Required", NULL, NULL, "", 0); return -1;
+        }
+        if (header_value(req.headers, req.headers_len, "Content-Length", &v, &vl)) {
+            size_t clen = 0;
+            if (vl == 0 || vl > 12) { ngws_http_respond((ngws_socket_t *) S(x), "400 Bad Request", NULL, NULL, "", 0); return -1; }
+            for (size_t i = 0; i < vl; i++) {
+                if (v[i] < '0' || v[i] > '9') { ngws_http_respond((ngws_socket_t *) S(x), "400 Bad Request", NULL, NULL, "", 0); return -1; }
+                clen = clen * 10 + (size_t) (v[i] - '0');
+            }
+            if (clen > srv->cfg.max_http_body) {
+                ngws_http_respond((ngws_socket_t *) S(x), "413 Payload Too Large", NULL, NULL, "", 0); return -1;
+            }
+            if (n < hn + clen) return 0;
+            if (clen) { req.body = endh; req.body_len = clen; }
+        }
         if (srv->cfg.on_http) srv->cfg.on_http((ngws_socket_t *) S(x), &req);
         if (x->state == ST_HTTP && !us_socket_is_closed(0, S(x)))
             ngws_http_respond((ngws_socket_t *) S(x), "426 Upgrade Required", "Upgrade: websocket\r\n", NULL, "", 0);
@@ -97,4 +116,72 @@ long nx_handle_http(sockx_t *x, const char *b, size_t n) {
     if (srv->cfg.on_open) srv->cfg.on_open((ngws_socket_t *) S(x), &req);
     if (us_socket_is_closed(0, S(x))) return -1;
     return (long) hn;
+}
+
+/* ---- deferred replies ------------------------------------------------------
+ * The pending reply and its socket point at each other while the socket
+ * waits (x->io->later, h->s); both links are only touched on the loop
+ * thread: on close (nx_http_later_detach) or when the posted reply runs. */
+struct ngws_http_later {
+    ngws_task_t task;                   /* first: the posted reply */
+    ngws_loop_t *loop;
+    struct us_socket_t *s;              /* NULL once the socket closed */
+    char *status, *extra, *ctype, *body;
+    size_t len;
+};
+
+ngws_http_later_t *ngws_http_later(ngws_socket_t *ws) {
+    struct us_socket_t *s = (struct us_socket_t *) ws;
+    sockx_t *x = X(s);
+    if (x->state != ST_HTTP || us_socket_is_closed(0, s) || !nx_io_own(x)) return NULL;
+    ngws_http_later_t *h = (ngws_http_later_t *) calloc(1, sizeof(*h));
+    if (!h) return NULL;
+    h->loop = LOOP(x);
+    h->s = s;
+    x->io->later = h;
+    x->state = ST_HTTP_WAIT;
+    return h;
+}
+
+void nx_http_later_detach(sockx_t *x) {
+    if (nx_io_private(x) && x->io->later) { x->io->later->s = NULL; x->io->later = NULL; }
+}
+
+static void later_free(ngws_http_later_t *h) {
+    free(h->status); free(h->extra); free(h->ctype); free(h->body); free(h);
+}
+
+static void later_run(ngws_task_t *t, ngws_loop_t *l) {
+    (void) l;
+    ngws_http_later_t *h = (ngws_http_later_t *) (void *) t;
+    if (h->s && !us_socket_is_closed(0, h->s) && X(h->s)->state == ST_HTTP_WAIT) {
+        sockx_t *x = X(h->s);
+        x->io->later = NULL;
+        x->state = ST_HTTP;
+        if (h->status) ngws_http_respond((ngws_socket_t *) h->s, h->status, h->extra, h->ctype, h->body ? h->body : "", h->len);
+        else ngws_http_respond((ngws_socket_t *) h->s, "500 Internal Server Error", NULL, NULL, "", 0);
+    }
+    later_free(h);
+}
+
+static char *dup_or_null(const char *s) {
+    if (!s) return NULL;
+    size_t n = strlen(s) + 1;
+    char *d = (char *) malloc(n);
+    if (d) memcpy(d, s, n);
+    return d;
+}
+
+void ngws_http_later_respond(ngws_http_later_t *h, const char *status, const char *extra,
+                             const char *ctype, const void *body, size_t len) {
+    if (!h) return;
+    h->status = dup_or_null(status); h->extra = dup_or_null(extra); h->ctype = dup_or_null(ctype);
+    h->body = len ? (char *) malloc(len) : NULL;
+    if (h->body) { memcpy(h->body, body, len); h->len = len; }
+    if (!h->status || (status && extra && !h->extra) || (ctype && !h->ctype) || (len && !h->body)) {
+        free(h->status); free(h->extra); free(h->ctype); free(h->body);   /* out of memory: a bare 500 */
+        h->status = h->extra = h->ctype = h->body = NULL; h->len = 0;
+    }
+    h->task.run = later_run;
+    ngws_loop_post(h->loop, &h->task);
 }

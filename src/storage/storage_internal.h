@@ -121,6 +121,10 @@ bool ngdb_vanish(const char *pubkey, time_t until, void (*forget)(const char *he
 bool ngdb_delete_by_id(const char *id, size_t *deleted);
 bool ngdb_delete_by_tag(char name, const char *value, void (*forget)(const char *hex_id), size_t *deleted);
 bool ngdb_has_id_prefix(const char *hex8);
+bool ngdb_mgmt_apply(const storage_mgmt_op_t *ops, size_t n);
+bool ngdb_mgmt_scan(void (*cb)(const char *list, const char *key, const char *value, void *arg), void *arg);
+bool ngdb_savepoint(const char *name, int op);
+bool ngdb_scan_reports(size_t max_reports, void (*cb)(const char *id, const char *type, void *arg), void *arg);
 bool ngdb_scan_kinds(const int *kinds, size_t n, void (*cb)(const event_t *ev, void *arg), void *arg);
 bool ngdb_purge_expired(time_t now, size_t *deleted);
 /* Free the writer thread's tag-index scratch (thread close). */

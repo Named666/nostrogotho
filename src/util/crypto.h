@@ -207,6 +207,12 @@ check_event_status_t check_event_status(const event_t *ev);
  */
 int count_leading_zero_bits(const char *hex);
 
+/* base64_decode - RFC 4648 standard alphabet; '=' padding optional, no
+ * whitespace, unused trailing bits must be zero (one encoding per input).
+ * Returns the decoded length, or -1 when the input is invalid or the
+ * result does not fit in cap bytes. */
+long base64_decode(const char *in, size_t len, uint8_t *out, size_t cap);
+
 /* Batch Schnorr pre-verification (thread-local, see crypto.c). Returns how
  * many triples were proven valid and remembered; signature_verify() on this
  * thread then accepts exactly those bytes without curve work until

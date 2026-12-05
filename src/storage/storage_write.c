@@ -839,6 +839,71 @@ bool ngdb_delete_by_tag(char name, const char *value, void (*forget)(const char 
     return run_delete(stmt, deleted);
 }
 
+/* ---- NIP-86 management rows (storage.h) ---- */
+bool ngdb_savepoint(const char *name, int op) {
+    if (!ngdb_conn || !name) return false;
+    char sql[160];
+    if (op == 0) snprintf(sql, sizeof sql, "SAVEPOINT %s", name);
+    else if (op == 1) snprintf(sql, sizeof sql, "RELEASE %s", name);
+    else snprintf(sql, sizeof sql, "ROLLBACK TO %s; RELEASE %s", name, name);
+    char *err = NULL;
+    bool ok = sqlite3_exec(ngdb_conn, sql, NULL, NULL, &err) == SQLITE_OK;
+    if (!ok) { fprintf(stderr, "SQL error: %s\n", err ? err : "?"); sqlite3_free(err); }
+    return ok;
+}
+
+bool ngdb_mgmt_apply(const storage_mgmt_op_t *ops, size_t n) {
+    if (!ngdb_conn || (n && !ops)) return false;
+    sqlite3_stmt *put = NULL, *del = NULL;
+    if (!ngdb_savepoint("mgmt_apply", 0)) return false;
+    bool ok = prepare("INSERT INTO mgmt (list, key, value) VALUES (?1, ?2, ?3) "
+                      "ON CONFLICT (list, key) DO UPDATE SET value = excluded.value", &put) &&
+              prepare("DELETE FROM mgmt WHERE list = ?1 AND key = ?2", &del);
+    for (size_t i = 0; ok && i < n; i++) {
+        if (!ops[i].list || !ops[i].key) { ok = false; break; }
+        sqlite3_stmt *s = ops[i].value ? put : del;
+        sqlite3_bind_text(s, 1, ops[i].list, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(s, 2, ops[i].key, -1, SQLITE_TRANSIENT);
+        if (ops[i].value) sqlite3_bind_text(s, 3, ops[i].value, -1, SQLITE_TRANSIENT);
+        ok = sqlite3_step(s) == SQLITE_DONE;
+        if (!ok) fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+        sqlite3_reset(s); sqlite3_clear_bindings(s);
+    }
+    sqlite3_finalize(put); sqlite3_finalize(del);
+    return ngdb_savepoint("mgmt_apply", ok ? 1 : 2) && ok;
+}
+
+bool ngdb_mgmt_scan(void (*cb)(const char *list, const char *key, const char *value, void *arg), void *arg) {
+    sqlite3_stmt *stmt;
+    if (!ngdb_conn || !cb || !prepare("SELECT list, key, value FROM mgmt ORDER BY list, key", &stmt)) return false;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW)
+        cb((const char *) sqlite3_column_text(stmt, 0), (const char *) sqlite3_column_text(stmt, 1),
+           (const char *) sqlite3_column_text(stmt, 2), arg);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
+bool ngdb_scan_reports(size_t max_reports, void (*cb)(const char *id, const char *type, void *arg), void *arg) {
+    sqlite3_stmt *stmt;
+    if (!ngdb_conn || !cb) return false;
+    if (!prepare("SELECT lower(json_extract(j.value, '$[1]')), coalesce(json_extract(j.value, '$[2]'), '') "
+                 "FROM (SELECT tags, created_at, seq FROM event WHERE kind = 1984 ORDER BY created_at DESC, seq DESC LIMIT ?1) r, "
+                 "json_each(r.tags) j "
+                 "WHERE json_extract(j.value, '$[0]') = 'e' AND length(json_extract(j.value, '$[1]')) = 64 "
+                 "AND EXISTS (SELECT 1 FROM event x WHERE x.id = unhex(json_extract(j.value, '$[1]'))) "
+                 "ORDER BY r.created_at DESC, r.seq DESC", &stmt)) return false;
+    sqlite3_bind_int64(stmt, 1, (sqlite3_int64) max_reports);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *id = (const char *) sqlite3_column_text(stmt, 0);
+        const char *ty = (const char *) sqlite3_column_text(stmt, 1);
+        if (id) cb(id, ty ? ty : "", arg);
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE;
+}
+
 bool ngdb_scan_kinds(const int *kinds, size_t n, void (*cb)(const event_t *ev, void *arg), void *arg) {
     if (!ngdb_conn || !kinds || !n || n > 64 || !cb) return false;
     char sql[1024];

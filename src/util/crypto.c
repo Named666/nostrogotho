@@ -829,3 +829,26 @@ int count_leading_zero_bits(const char *hex) {
     
     return count;
 }
+
+long base64_decode(const char *in, size_t len, uint8_t *out, size_t cap) {
+    if (!in || (len && !out)) return -1;
+    if (len % 4 == 0 && len >= 1 && in[len - 1] == '=') len--;
+    if (len % 4 == 3 && len >= 1 && in[len - 1] == '=') len--;      /* "xx==" */
+    if (len % 4 == 1) return -1;
+    size_t n = len / 4 * 3 + (len % 4 ? len % 4 - 1 : 0);
+    if (n > cap) return -1;
+    uint32_t acc = 0; int bits = 0; size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        char c = in[i]; int v;
+        if (c >= 'A' && c <= 'Z') v = c - 'A';
+        else if (c >= 'a' && c <= 'z') v = c - 'a' + 26;
+        else if (c >= '0' && c <= '9') v = c - '0' + 52;
+        else if (c == '+') v = 62;
+        else if (c == '/') v = 63;
+        else return -1;
+        acc = (acc << 6) | (uint32_t) v; bits += 6;
+        if (bits >= 8) { bits -= 8; out[o++] = (uint8_t) (acc >> bits); acc &= (1u << bits) - 1; }
+    }
+    if (acc != 0) return -1;            /* non-canonical trailing bits */
+    return (long) o;
+}

@@ -71,5 +71,10 @@ bool rl_pubkey_banned(const char *hex64);
  * the rate-limit key is out[0..4) / out[0..8) (/64). */
 int rl_parse_peer(const char *peer, unsigned char out[16]);
 bool rl_ip_banned(const unsigned char ip[16], int len);
+/* The canonical text of a parsed address (inet_ntop); false if len is 0. */
+bool rl_ip_text(const unsigned char ip[16], int len, char *out, size_t cap);
+/* Every configured ban (banned_pubkeys, banned_ips, ban_file): pk(hex64)
+ * and ip(canonical address) for each, in sorted order; either may be NULL. */
+void rl_foreach_banned(void (*pk)(const char *hex64, void *arg), void (*ip)(const char *addr, void *arg), void *arg);
 
 #endif /* RATELIMIT_H_ */

@@ -756,6 +756,12 @@ static bool storage_init_sqlite3(const char *dsn) {
         ") WITHOUT ROWID;"
         /* NIP-62 vanished pubkeys: events by `pubkey` with created_at <=
          * `until` (other than kind 62 requests) are refused on ingest. */
+        /* NIP-86 relay management state (bans, allows, blocked IPs, claims,
+         * roles, NIP-11 overrides): written by the one writer, in its batch
+         * transaction, before the admin's reply. */
+        "CREATE TABLE IF NOT EXISTS mgmt ("
+        "    list TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL DEFAULT '', PRIMARY KEY (list, key)"
+        ") WITHOUT ROWID;"
         "CREATE TABLE IF NOT EXISTS vanished ("
         "    pubkey BLOB PRIMARY KEY CHECK (length(pubkey) = 32), until INTEGER NOT NULL"
         ") WITHOUT ROWID;"
@@ -1060,6 +1066,10 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->delete_by_id = ngdb_delete_by_id;
     ctx->delete_by_tag = ngdb_delete_by_tag;
     ctx->scan_kinds = ngdb_scan_kinds;
+    ctx->mgmt_apply = ngdb_mgmt_apply;
+    ctx->mgmt_scan = ngdb_mgmt_scan;
+    ctx->savepoint = ngdb_savepoint;
+    ctx->scan_reports = ngdb_scan_reports;
     ctx->has_id_prefix = ngdb_has_id_prefix;
     ctx->send_records = ngdb_send_records;
     ctx->count_hll = ngdb_count_hll;

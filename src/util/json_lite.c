@@ -284,3 +284,89 @@ bool jl_tok_eq(jstr_t tok, const char *s) {
     if (b != stackbuf) free(b);
     return eq;
 }
+
+/* ---- strict validation (jl_valid) ---- */
+static size_t v_ws(const char *s, size_t n, size_t i) {
+    while (i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
+    return i;
+}
+static bool v_hex(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }
+/* Each returns the index after the value, or 0 on error (a value never ends at 0). */
+static size_t v_value(const char *s, size_t n, size_t i, int depth);
+static size_t v_string(const char *s, size_t n, size_t i) {
+    if (i >= n || s[i] != '"') return 0;
+    for (i++; i < n; i++) {
+        unsigned char c = (unsigned char) s[i];
+        if (c == '"') return i + 1;
+        if (c < 0x20) return 0;
+        if (c == '\\') {
+            if (++i >= n) return 0;
+            c = (unsigned char) s[i];
+            if (c == 'u') {
+                if (i + 4 >= n || !v_hex(s[i+1]) || !v_hex(s[i+2]) || !v_hex(s[i+3]) || !v_hex(s[i+4])) return 0;
+                i += 4;
+            } else if (!strchr("\"\\/bfnrt", c)) return 0;
+        }
+    }
+    return 0;
+}
+static size_t v_number(const char *s, size_t n, size_t i) {
+    if (i < n && s[i] == '-') i++;
+    if (i >= n) return 0;
+    if (s[i] == '0') i++;
+    else if (s[i] >= '1' && s[i] <= '9') while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    else return 0;
+    if (i < n && s[i] == '.') {
+        if (++i >= n || s[i] < '0' || s[i] > '9') return 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    if (i < n && (s[i] == 'e' || s[i] == 'E')) {
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        if (i >= n || s[i] < '0' || s[i] > '9') return 0;
+        while (i < n && s[i] >= '0' && s[i] <= '9') i++;
+    }
+    return i;
+}
+static size_t v_lit(const char *s, size_t n, size_t i, const char *w) {
+    size_t l = strlen(w);
+    return i + l <= n && memcmp(s + i, w, l) == 0 ? i + l : 0;
+}
+static size_t v_container(const char *s, size_t n, size_t i, int depth) {
+    bool obj = s[i] == '{';
+    char close = obj ? '}' : ']';
+    if (depth >= 64) return 0;
+    i = v_ws(s, n, i + 1);
+    if (i < n && s[i] == close) return i + 1;
+    for (;;) {
+        if (obj) {
+            i = v_string(s, n, i); if (!i) return 0;
+            i = v_ws(s, n, i);
+            if (i >= n || s[i] != ':') return 0;
+            i = v_ws(s, n, i + 1);
+        }
+        i = v_value(s, n, i, depth + 1); if (!i) return 0;
+        i = v_ws(s, n, i);
+        if (i >= n) return 0;
+        if (s[i] == close) return i + 1;
+        if (s[i] != ',') return 0;
+        i = v_ws(s, n, i + 1);
+    }
+}
+static size_t v_value(const char *s, size_t n, size_t i, int depth) {
+    if (i >= n) return 0;
+    switch (s[i]) {
+    case '{': case '[': return v_container(s, n, i, depth);
+    case '"': return v_string(s, n, i);
+    case 't': return v_lit(s, n, i, "true");
+    case 'f': return v_lit(s, n, i, "false");
+    case 'n': return v_lit(s, n, i, "null");
+    default:  return v_number(s, n, i);
+    }
+}
+bool jl_valid(const char *s, size_t n) {
+    if (!s) return false;
+    size_t i = v_ws(s, n, 0);
+    i = v_value(s, n, i, 0);
+    return i && v_ws(s, n, i) == n;
+}
