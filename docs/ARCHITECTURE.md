@@ -80,6 +80,7 @@ build.
 | ng_config | config parse, validation, published immutable snapshot, limits | atomic snapshot pointer (never freed) | file → `ng_cfg()` / `ng_lim()` |
 | dedupe | in-flight event-id claim set (one EVENT id processed at a time) | global hash set + mutex | id → claimed? |
 | ratelimit | per-IP / per-pubkey token buckets, published state | `rl_state_t` (published), bucket tables | key → allow? |
+| keyset | hash set of 32-byte keys with string values (linear probing, backward-shift delete) | caller-owned table | key → value |
 | ring | binary event segment format (records, CRC) | – | events ↔ segment bytes |
 | negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
 | **net** (`src/net`) | | | |
@@ -99,12 +100,12 @@ build.
 | relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
 | nips/nip_plugin, nip01 | the plugin interface + registry, the core NIP-01 rules | plugin table (constructors) | – |
 | **nips** (`src/nips`, plugins) | | | |
-| nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 | one NIP each, through the plugin hooks | own per-connection slots | hooks |
+| nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 / 86 | one NIP each, through the plugin hooks (NIP-86 also uses `ip_blocked`, `commit_check` and `http_match` / `http_serve`: the core never names a NIP) | own per-connection slots; nip86: the management lists (keysets behind one rwlock, `mgmt` table) | hooks |
 | *backend (in `src/core`)* | | | |
 | backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |
 | ngb_conn | the backend connection struct (relay_conn + socket + pending) | – | – |
 | ngb_workers | shard worker threads, job queues, batch signature pre-verify | N worker threads | jobs → relay_core |
-| ngb_writer | the single SQLite writer: batches, FULL-sync commit, OK after commit, broadcast sets, checkpoint thread | writer + checkpoint threads | events → OK + broadcast |
+| ngb_writer | the single SQLite writer: batches, FULL-sync commit, OK after commit, broadcast sets, jobs run inside the batch with a completion after COMMIT (`ngb_writer_job`, NIP-86), checkpoint thread | writer + checkpoint threads | events → OK + broadcast |
 | ngb_outbox | per-loop outbound queues worker → I/O loop | per-loop queues | replies → sockets |
 | *services (in `src/core`)* | | | |
 | projector | follow/interest projections from the outbox table | projector thread, its connection | outbox rows → projection rows |
@@ -193,6 +194,11 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | **NIP-40 skip**: no backslash and no `"expiration"` substring → no expiration | event_tags.c | an escaped tag name (has a backslash, so it is walked) | test_nip40: escaped name, escape elsewhere, near-miss names |
 | **Writer batch policy** (`NG_BATCH_MAX` 4096, one transaction per wakeup) | ngb_writer.c | OK before commit (must never happen); batch with a duplicate | test_durability, test_nips; bench WAL frames/event |
 | **Interned hex64 authors** | nostrogotho.c | release / intern race across threads | TSan tier |
+| **keyset**: 32-byte keys, FNV-1a, linear probing at load ≤ 1/2, backward-shift delete (no tombstones) | util/keyset.c | a delete that breaks another key's probe chain (long runs from colliding keys); growth during a probe; short keys zero-padded to the same 32 bytes | test_keyset: 20000 random put/del/get against a brute-force model over 600 low-entropy keys (long probe runs), clear; ASan tier. Short keys are zero-padded: an IP key carries the address length in byte 16 (so `0.0.0.0` and `::` differ) and kinds have their own set |
+| **NIP-86 admission checks** take no lock while a list is empty (per-list counts in atomics) | nips/nip86.c | a ban committed while an event it covers is already queued (the worker read the count before the commit) | the writer re-checks banned ids and authors before storing (`nip86_commit_check`); test_nip86 (ban, then publish); TSan tier |
+| **Deferred HTTP reply** (`ngws_http_later`): the socket parks in `ST_HTTP_WAIT`, the reply is posted to its loop from the writer | net/ngws/ngws_handshake.c | the client closes before the reply (use after free); pipelined bytes arriving while parked; replying twice | `on_close` detaches the handle, so the late reply is freed unsent; input in WAIT is ignored; one reply per handle by API. test_nip86: 20 FIN and 20 RST hang-ups before the reply, then the relay still serves and the FIN-closed jobs committed (ASan/TSan tiers) |
+| **Writer jobs with a SAVEPOINT** (`ngb_writer_job`): NIP-86 changes run inside the batch transaction; memory is changed before COMMIT | core/ngb_writer.c, nips/nip86.c | the job fails halfway (rows written, memory not); the batch COMMIT fails after the job's memory change | a failed job rolls back to its savepoint, drops the events it emitted (`relay_core_drop_emits_from`) and reloads memory from the DB; a failed COMMIT reloads memory and answers 500. The reply is sent only from `done(durable)`. test_nip86: SIGKILL right after the replies, every list intact after the restart |
+| **NIP-98 replay cache**: 4096 ids, each until `created_at + 61 s`, only for admin-authenticated requests | nips/nip86.c | more than 4096 admin requests in two minutes (the cache would have to evict a live id) | a full cache refuses with 429 instead of evicting; test_nip86 (replay → 401) |
 
 ## 6. Change log of this map
 

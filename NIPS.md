@@ -5,11 +5,11 @@ Specs come from the official repo, https://github.com/nostr-protocol/nips (index
 [README.md](https://github.com/nostr-protocol/nips/blob/master/README.md)). The links
 below point to `https://github.com/nostr-protocol/nips/blob/master/NN.md`.
 
-Scope decision (owner, 2026-11-10 13:08 CST): implement everything below **except NIP-86 (management API) and NIP-77 (negentropy)**, which are intentionally out of scope.
+Scope decision (owner, 2026-11-10 13:08 CST): implement everything below **except NIP-86 (management API) and NIP-77 (negentropy)**, which are intentionally out of scope. (Reversed 2026-12-05 for NIP-86: implemented in full on branch `nip86`, see "NIP-86" below.)
 
 ## Final status (2026-11-10, branch `usockets`, local only, not pushed)
 
-Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. (Later: NIP-77 was implemented as an opt-in, `sync_enabled = 1`, off by default.) The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
+Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. (Later: NIP-77 was implemented as an opt-in, `sync_enabled = 1`, off by default. NIP-86 was implemented on 2026-12-05.) The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
 
 | Item | Status | Commit(s) | Notes / remaining |
 |---|---|---|---|
@@ -18,7 +18,7 @@ Everything in this audit is done except NIP-86 and NIP-77, which the owner put o
 | A3/B7 tag count, sizes | **done** | 2d5e673 | configurable (`max_event_tags`, `max_content_length`, ...) |
 | A4 OK for invalid events | **done** | 9257dad | NIP-01 prefixes |
 | A5/A6 CLOSED, home-feed REQs | **done** | 734b4c4 | |
-| A7 NIP-11 | **done** | d340020, a682d05 | supported_nips = 1, 9, 11, 13, 16, 17, 29\*, 33, 40, 42, 43\*, 45, 50\*, 62, 67, 70 (\* when enabled) |
+| A7 NIP-11 | **done** | d340020, a682d05 | supported_nips = 1, 9, 11, 13, 16, 17, 29\*, 33, 40, 42, 43\*, 45, 50\*, 59, 62, 67, 70, 77\*, 86\* (\* when enabled) |
 | A8 NIP-09 | **done** | 76c3042 | recipient deletes gift wraps |
 | A9 NIP-42 | **done** | d340020 | works without SERVICE_URL |
 | A10-A12 | **done** | (baseline) | id tie-break covered in A1 ordering |
@@ -29,17 +29,17 @@ Everything in this audit is done except NIP-86 and NIP-77, which the owner put o
 | B5 NIP-62 | **done** | c046669 | durable `vanished` table |
 | B6 NIP-40, B9 NIP-13 | **done**, declared | a682d05 | |
 | B10 rate limits / bans | **done** | f7846d6, d8d8a31 | GCRA lock-free per IP (/64 for v6) and pubkey; `rate-limited:` / `blocked:`; ban lists load at startup only. Behind a reverse proxy listed in `trusted_proxies` (default 127.0.0.1, ::1; CIDRs allowed) the client IP is the rightmost untrusted X-Forwarded-For entry (else X-Real-IP); nginx snippet in `nostrogotho.conf` |
-| B11 NIP-86 | **out of scope** | – | owner decision |
+| B11 NIP-86 | **done** | branch `nip86` | All 32 methods of 86.md @ 62d5fed (24 while NIP-43 is off); NIP-98 auth per 98.md @ ae0fd96. On when an admin (`nip86_admins`, default `relay_pubkey`) and a URL (`nip86_url`, default `relay_url`) exist. Bans, allow lists, kind lists, IP blocks, relay name/description/icon at runtime, durable before the reply. Details: NOSTR_COMPATABILITY.md "NIP-86" |
 | NIP-77 | **out of scope** | – | owner decision |
 | NIP-26 | **removed** | e822225 | unrecommended |
 | NIP-29 groups | **done (core spec)** | 6ec0dbe, cd73744, 0dc4ea3, 63bf842 | needs `relay_secret_key_file`. Moderation kinds 9000-9002, 9005, 9007-9010 (others in 9000-9020 refused `invalid:`), join/leave 9021/9022, relay-signed 39000-39003 and 39005, private/restricted/hidden/closed, `previous` references checked, late publication (`group_max_age`, default 3600 s). **Not done (optional parts of the spec):** subgroups (`parent`/`child`), LiveKit (39004 and `/.well-known/nip29/livekit`), join requests held for admin review |
-| NIP-43 | **done** | 6b8f91d | `nip43 = 1`; 28934/28936, relay-signed 13534/8000/8001, `members_only`. **Not done:** 33534 roles, 28935 claims (these need NIP-86 `createclaim`) |
+| NIP-43 | **done** | 6b8f91d, branch `nip86` | `nip43 = 1`; 28934/28936, relay-signed 13534/8000/8001, `members_only`. Roles: relay-signed 33534 and role names on the 13534 `member` tags (NIP-86 `createrole`/`editrole`/`deleterole`/`assignrole`/`unassignrole`). Claims: NIP-86 `createclaim`/`deleteclaim` codes join like `invite_codes`. 28935 (invite-request minting) is no longer defined in 43.md @ 62d5fed: claims now come from NIP-86 `createclaim` (only a stale mention of 28935 is left in the text) |
 | NIP-67 | **done** | fe947c5 | `finish` / `more` (LIMIT n+1 probe, byte budget) / `auth`. **Not done:** moving the cursor past created_at ties (a SHOULD) |
 
 Known limitations:
 - NIP-29/43 in-memory state is updated before COMMIT. If a writer COMMIT fails, the relay-generated events roll back, but the in-memory state does not until restart, when the state is replayed from the DB.
 - Tag filters on letters outside `tag_index_letters` (e.g. NIP-22 `#E`/`#K`/`#P`, `#r`, `#g`) scan the tags JSON of the events the rest of the filter selects: correct, but O(candidates) instead of an index lookup. Add heavily queried letters to the list (the index is rebuilt at the next start: seconds per million events in memory mode).
-- Ban lists are read at startup only, because changing them at runtime would need NIP-86.
+- Ban lists in `nostrogotho.conf` / `ban_file` are read at startup only. Runtime bans go through NIP-86 (`banpubkey`, `blockip`, ...), which cannot remove the config entries.
 - NIP-50 search is eventually consistent: an event is searchable only after the FTS feed catches up (at most 100 000 events behind; see docs/PERF-REFACTOR.md §8). Other REQ filters see it as soon as it is OK'd.
 
 Durability: `tools/fsync_check/` (LD_PRELOAD tracer) shows that every `OK true` is sent only after an fdatasync of the WAL that started after the event's frames were written. This holds with coalescing on and off. The `db_sync = normal` negative control is caught. Results are in `tools/fsync_check` output at 1f961ac: 2400/2400 OKs covered, 0 violations; 704 WAL pwrites / 668 syncs with coalescing, 19211 pwrites without; the NORMAL control flags all 2400.

@@ -54,6 +54,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
   - NIP-59: 10%
   - NIP-29: 7%
 - 3% of relays require payment and 4% require AUTH.
+- nostrogotho lists 86 since 2026-12-05 (branch `nip86`) whenever its API is enabled (an admin and a URL are set).
 - Versions in use:
   - strfry: 1.1.3 (92), 1.1.0 (81), 1.0.4 (71).
   - nostr-rs-relay: 0.10.0 (147), 0.9.0 (82); its latest release is 0.10.0 (see COMPETITIVE-GAPS).
@@ -75,7 +76,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
 |---|---|---|
 | **Cost** (RAM, disk, VPS size) | [F] strfry's LMDB uses 3.4x our disk per event. [S] Most relays run on small VPSes, so disk and RAM set the monthly bill. | 340 B/event; one binary; SQLite file |
 | **Spam / abuse** | [F] 108 of 263 nostr-rs-relay relays restrict writes, and the WoT relays (haven, wot-relay) are ~14% of all relays. [F] Before this task, one client sending #r-miss REQs added 290 ms to every user's live delivery on our relay. strfry has no per-IP limits without a plugin. | PoW, GCRA rate limits per IP and per pubkey, in-process plugins, and now fair query scheduling. Missing: an external write-policy plugin compatible with strfry's protocol (P1). |
-| **Moderation** | [F] 32% advertise NIP-86 (all of haven, 80% of khatru). | none (NIP-86 was skipped by owner decision) |
+| **Moderation** | [F] 32% advertise NIP-86 (all of haven, 80% of khatru). | NIP-86, all 32 methods (2026-12-05, branch `nip86`): runtime bans and allow lists for pubkeys, events, kinds and IPs, NIP-11 name/description/icon, NIP-43 claims and roles, and a NIP-56 report queue. Changes are durable before the reply |
 | **Sync / backfill** | [F] 87% of strfry relays advertise NIP-77 negentropy. strfry router and stream setups are common. | NIP-77 server (off by default); acquire (pull, cursors, NIP-77 repair). Missing: push mirroring. |
 | **Migration risk** | [S] An operator will not switch unless the switch can be undone in one command. | `--export/--import` in strfry JSONL format, both directions (done) |
 | **Paid relays** | [F] only 3% require payment, but nostream relays are half paid (17/36) | NIP-43 membership; no payment flow |
@@ -127,7 +128,7 @@ already unhappy. In order:
 - [S] Replacing khatru would mean rebuilding haven. The cheaper path is to be the best upstream for them:
   - fast NIP-77 sync targets;
   - conformance they fail (khatru 35/39) documented as interop notes.
-- Revisit if NIP-86 is ever reconsidered: all 215 haven relays advertise it.
+- NIP-86 was reconsidered and implemented (2026-12-05): all 215 haven relays advertise it, and haven/khatru admin clients can drive nostrogotho the same way.
 
 ### The benevolent part [S]
 
@@ -152,7 +153,7 @@ already unhappy. In order:
 | 5 | config hot reload | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
 | 6 | cost-based per-IP query budget (FAIRNESS.md future) | turns fair into fair and cheap for the operator | S–M | NAT false positives; needs evidence first |
 | 7 | idle memory per connection 605 → ~300 B | the one benchmark strfry wins | M | |
-| ? | NIP-86 management API | 32% advertise it; needed for the khatru/haven segment | M | **owner decision** (previously skipped) |
+| ✔ | NIP-86 management API | 32% advertise it; needed for the khatru/haven segment | M | **done** 2026-12-05 (branch `nip86`, local): all 32 methods, NIP-98 auth, durable before reply |
 | ? | permessage-deflate | mobile bandwidth | M–L | **owner decision** (no new deps) |
 
 **Cut, or deferred without a date:**

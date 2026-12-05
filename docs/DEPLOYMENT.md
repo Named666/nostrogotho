@@ -51,6 +51,45 @@ the WebSocket upgrade through. The matching nginx site (proxy timeouts,
 from an address listed in `trusted_proxies`. Large deployments: see
 SCALING.md (file descriptor and proxy-tuple limits).
 
+### NIP-86 management API behind nginx
+
+The management API (NOSTR_COMPATABILITY.md "NIP-86") is served on the same
+URL as the WebSocket and NIP-11: an HTTP `POST` with
+`Content-Type: application/nostr+json+rpc`. The `location /` block above
+already carries it. Check four things:
+
+- **Body and headers.** nginx forwards the request body and the
+  `Authorization` header by default. Do not add `proxy_request_buffering off`:
+  a chunked request body would then reach the relay chunked, and the relay
+  refuses it (411; it needs `Content-Length`). Requests are at most 64 KiB
+  (413 above that).
+- **Client address.** `X-Forwarded-For` must be set as in the snippet, and
+  nginx must be in `trusted_proxies`. `blockip`, the failed-auth limit (10 a
+  minute per address) and the per-IP limits all use that address. Without it,
+  every admin request comes from nginx, and one bad client locks the API for
+  everyone for a minute.
+- **The signed URL.** Set `nip86_url` to the URL clients see, e.g.
+  `nip86_url = https://relay.example.com/`. The relay sees plain HTTP from
+  nginx, so it checks the NIP-98 `u` tag against this setting, not against
+  the request. The `wss://` form of the same URL is accepted. The request
+  path must equal the path of `nip86_url`, so serve the relay at the root,
+  or include the prefix in `nip86_url`.
+- **Admins.** Set them with `nip86_admins` (hex pubkeys). With no admins
+  listed, `relay_pubkey` is the admin. With neither set, or with neither
+  `nip86_url` nor `relay_url`, the API is off
+  (404) and NIP-11 does not list 86.
+
+Smoke test, without credentials: the reply must be a 401 with
+`WWW-Authenticate: Nostr`, not a 404 or 405.
+
+```sh
+curl -si -X POST -H 'Content-Type: application/nostr+json+rpc' \
+  -d '{"method":"supportedmethods","params":[]}' https://relay.example.com/ | head -1
+```
+
+Management state (bans, allow lists, NIP-11 overrides, claims) lives in
+the database's `mgmt` table, so the backups below cover it.
+
 ## Health and readiness
 
 `GET /` with `Accept: application/nostr+json` returns the NIP-11 document

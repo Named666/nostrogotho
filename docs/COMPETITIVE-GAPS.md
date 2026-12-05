@@ -54,7 +54,7 @@ Legend: ✔ built in, ◐ partial / opt-in / plugin, – no.
 | NIP-62 vanish | ✔ | – | – | – | – | – | – | – | – | – |
 | NIP-70 protected | ✔ | ✔ | ✔ | – | – | ✔ | – | ✔ | – | – |
 | NIP-77 negentropy | ✔ off by default | ✔ on | ✔ | – | ✔ (pg) | ✔ ext | ✔ | ✔ | – | – |
-| NIP-86 management | – (owner: skipped) | – | ✔ | – | ✔ admin | – | ✔ | ✔ | – | – |
+| NIP-86 management | ✔ all 32 methods (branch `nip86`) | – | ✔ | – | – (custom /admin console, not NIP-86)¹ | – | ✔ | ✔ | – | – |
 | Blossom / NIP-96 media | – | – | ✔ | – | – | – | ✔ | – | – | – |
 | write-policy hook | ◐ in-process plugins (C) | ✔ external plugin (stdin/stdout) | ✔ hooks (Go) | ✔ gRPC admission | ◐ config | ◐ ext | ◐ | – | – | ◐ WoT |
 | rate limits | ✔ GCRA per IP / pubkey | – (plugin) | ✔ policies | ✔ | ✔ (Redis) | ✔ ext | ◐ | – | ✔ token bucket | ✔ |
@@ -72,6 +72,8 @@ NIP-86, import, blastr) and relay29 (NIP-29 on khatru) are covered through
 khatru's column plus their extras. Primal's caching service is an indexer with
 its own API, not a general NIP-01 relay, so it is out of scope for this table.
 relay.tools is hosted strfry plus a write-policy UI.
+
+¹ nostream's "admin" is its own `/admin` console and HTTP API (`src/controllers/admin/`), not NIP-86. Its own audit, [docs/rewrite/nip-parity.md](https://github.com/Cameri/nostream/blob/526054b/docs/rewrite/nip-parity.md) (526054b, 2026-10-17), lists NIP-86 as "absent". Corrected 2026-12-05.
 
 ## 3. Performance (local, same box, relay on CPUs 0-3, ngload on 4-7)
 
@@ -186,7 +188,7 @@ same as strfry.
 
 | gap | who has it | effort |
 |---|---|---|
-| NIP-86 management API | khatru, chorus, nostream, Citrine | M (owner: skipped) |
+| NIP-86 management API | khatru, chorus, Citrine (nostream: own admin API only¹) | M, **done** 2026-12-05 (branch `nip86`) |
 | Blossom / NIP-96 media | khatru, chorus, haven | L (separate service) |
 | NIP-05 verified writers, pay-to-relay | nostr-rs-relay, nostream, nestjs | M |
 | native Windows relay (uSockets libuv backend) | Go/Rust relays | L |

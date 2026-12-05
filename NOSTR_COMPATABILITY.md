@@ -46,6 +46,7 @@
 | [45](thirdparty/nips/45.md) | Event Counts | ✅ Complete | — | ✅ |
 | [62](thirdparty/nips/62.md) | Request to Vanish | ✅ Complete | `62` | ✅ |
 | [67](thirdparty/nips/67.md) | EOSE Completeness Hint | ❌ Removed (EOSE is exactly `["EOSE",sub]`) | — | — |
+| [86](https://github.com/nostr-protocol/nips/blob/62d5feddb1a12f4d454af3890af5253e7292f1d2/86.md) | Relay Management API | ✅ Complete (all 32 methods; claims and roles with NIP-43) | HTTP JSON-RPC (NIP-98 auth) | ✅ |
 
 
 ---
@@ -187,6 +188,169 @@
 ### Planned features
 
 - [ ] Keep all events sharing the boundary `created_at` in one response.
+
+---
+
+## NIP-86 — Relay Management API
+
+**Reference (pinned):** [86.md and 43.md @ `62d5feddb1a12f4d454af3890af5253e7292f1d2`](https://github.com/nostr-protocol/nips/blob/62d5feddb1a12f4d454af3890af5253e7292f1d2/86.md)
+(2026-09-24, "Add claim management to nip 86"), [98.md @ `ae0fd96907d0767f07fb54ca1de9f197c600cb27`](https://github.com/nostr-protocol/nips/blob/ae0fd96907d0767f07fb54ca1de9f197c600cb27/98.md)
+(2023-12-08). Both were still the latest commits touching these files on 2026-12-05.
+**Implementation:** `src/nips/nip86.c` (methods, auth, policy), `src/nips/nip43.c` (claims, roles on the wire),
+`src/core/backend_ngws.c` (routing), `src/net/ngws/ngws_handshake.c` (request body, deferred reply),
+`src/core/ngb_writer.c` (`ngb_writer_job`), `src/storage/storage_write.c` (`mgmt` table). **Test:** `tests/test_nip86.py`
+(suite `nip86`, 141 checks), `tests/test_keyset.c`.
+
+### Enabling it
+
+| key | default | meaning |
+| --- | --- | --- |
+| `nip86_admins` | `relay_pubkey` | hex pubkeys allowed to call the API (comma/space separated) |
+| `nip86_url` | `relay_url` | the public URL the NIP-98 `u` tag must name (`https://...` behind nginx) |
+
+The API is on only when there is at least one admin **and** a URL. NIP-11 then lists `86` in
+`supported_nips`. With the defaults, a relay that sets both `relay_pubkey` and `relay_url`
+turns it on with the operator key as the only admin. Both keys take effect on a config reload.
+
+### Protocol checklist
+
+| Requirement | Status |
+| --- | --- |
+| Same URI as the WebSocket, routed by `Content-Type: application/nostr+json+rpc` | ✅ A POST, or any request with that Content-Type, goes to the API (a GET with it gets 405). The path and query must equal the configured URL's, else 404 |
+| Request `{"method", "params"}` | ✅ The body must be strict JSON (RFC 8259) and an object with a string `method`, else 400. `params` may be missing or `null` (read as `[]`). Any other non-array value gives an error |
+| Response `{"result", "error"}` | ✅ Success: `{"result": X}`. Failure: `{"result": null, "error": "..."}` with HTTP 200. The reply's Content-Type is `application/nostr+json+rpc` |
+| Unknown method | ✅ 200, `error: "method not supported: <name>"` |
+| NIP-98 `Authorization: Nostr <base64>` | ✅ Standard base64 alphabet, padded or not, at most 16 KiB decoded |
+| kind 27235, valid id and signature | ✅ else 401 |
+| `created_at` within the window | ✅ ±60 s (NIP-98's suggestion), else 401 |
+| `u` = the request URL | ✅ See "Ambiguities". The configured URL and its same-security twin are accepted (`wss://` = `https://`, `ws://` = `http://`). Scheme and host compare case-insensitively and default ports are dropped. Anything else gives 401 |
+| `method` tag = POST | ✅ else 401 |
+| `payload` = sha256 hex of the body (required by NIP-86) | ✅ A missing or wrong payload gives 401 |
+| Missing or invalid auth gives 401 | ✅ Sent with `WWW-Authenticate: Nostr` |
+| Replay protection | ✅ An auth event id is accepted once within its window: a cache of 4096 ids, each kept until `created_at + 61 s`. A replay gives 401. A full cache gives 429 and never evicts a live id |
+| Failed-auth rate limit | ✅ 10 failures a minute per client address (the rate limiter's address: X-Forwarded-For per `trusted_proxies`). After that the address gets 429 `Retry-After: 60`, even for a valid request |
+| Body cap | ✅ 64 KiB (`Content-Length`). A larger body gives 413 before it is read. Chunked bodies give 411 |
+| Valid event by a non-admin | ✅ 403 |
+| Wrong HTTP method / Content-Type | ✅ 405 (`Allow: POST, OPTIONS`) / 415. CORS: `OPTIONS` gives 204 with `Access-Control-Allow-Headers: Authorization, *` |
+
+### Methods
+
+Each method below is implemented and covered by `tests/test_nip86.py`. A mutating method returns
+`true` only after its change has been committed with `synchronous=FULL`.
+
+| Method | Params | Result | Effect here |
+| --- | --- | --- | --- |
+| `supportedmethods` | `[]` | names | Exactly the methods served right now: 32, or 24 while NIP-43 is off |
+| `banpubkey` | `[pk, reason?]` | `true` | Admission refuses the author (`blocked:`), also on the writer for events already queued. Removes the pubkey from the allow list |
+| `unbanpubkey` | `[pk]` | `true` | Not added to the allow list. A ban from `nostrogotho.conf` gives an error (remove it there) |
+| `listbannedpubkeys` | `[]` | `[{pubkey, reason}]` | NIP-86 bans plus the config bans (reason `nostrogotho.conf`) |
+| `allowpubkey` | `[pk, reason?]` | `true` | While the allow list is not empty, only allow-listed authors, NIP-43 members, admins and the operator may publish. Removes the pubkey from the ban list. A config-banned pubkey gives an error |
+| `unallowpubkey` | `[pk]` | `true` | Not added to the ban list |
+| `listallowedpubkeys` | `[]` | `[{pubkey, reason}]` | |
+| `createrole` | `[id, label, description, color, order]` | `true` | Publishes a relay-signed 33534 (`-`, `d`, `label`, `description`, `color`, `order`). id: 1-64 bytes. label: ≤ 256 bytes. description: ≤ 2048 bytes. color: a hue from 0 to 360 (NIP-43). order: a 32-bit integer. An existing id gives an error |
+| `editrole` | same | `true` | Replaces the 33534. An unknown id gives an error |
+| `deleterole` | `[id]` | `true` | Deletes the stored 33534, publishes a kind 5 for its address, drops the role's assignments and publishes a new 13534 |
+| `assignrole` | `[pk, role]` | `true` | The role rides on the member's 13534 tag (`["member", pk, role...]`). An unknown role gives an error |
+| `unassignrole` | `[pk, role]` | `true` | Publishes a new 13534 |
+| `listclaims` | `[]` | `[claim]` | `invite_codes` plus the codes made with `createclaim` |
+| `createclaim` | `[claim]` | `true` | A NIP-43 kind 28934 with this code now joins. 1-128 bytes, no spaces, commas or control characters |
+| `deleteclaim` | `[claim]` | `true` | The code stops admitting. A code from `invite_codes` gives an error (remove it there) |
+| `listeventsneedingmoderation` | `[]` | `[{id, reason}]` | The moderation queue: see below |
+| `allowevent` | `[id, reason?]` | `true` | The event passes the kind and pubkey allow lists. Removes it from the ban list |
+| `unallowevent` | `[id]` | `true` | |
+| `banevent` | `[id, reason?]` | `true` | Deletes the stored copy (the NIP-29 moderation delete path) and refuses it from then on. Removes it from the allow list |
+| `unbanevent` | `[id]` | `true` | The event may be published again. It is not restored |
+| `listbannedevents` / `listallowedevents` | `[]` | `[{id, reason}]` | |
+| `changerelayname` | `[name]` | `true` | Shown by NIP-11 at once (< 128 bytes). `""` restores the config value |
+| `changerelaydescription` | `[text]` | `true` | Same, < 2048 bytes (newlines allowed) |
+| `changerelayicon` | `[url]` | `true` | Same, < 512 bytes, `http(s)://` only |
+| `allowkind` | `[kind]` | `true` | While the kind allow list is not empty, other kinds are refused. Join and leave requests (28934 / 28936), admins and the operator are exempt. Removes the kind from the disallow list |
+| `disallowkind` | `[kind]` | `true` | The kind is refused (`blocked:`). Removes it from the allow list |
+| `listallowedkinds` / `listdisallowedkinds` | `[]` | `[kind]` | Ascending |
+| `blockip` | `[ip, reason?]` | `true` | One exact address (no CIDR). Connections from it are refused at open, and the open ones are closed with code 1008 right after the commit. NIP-11 answers it 403. The API still serves it, so an admin behind it can unblock |
+| `unblockip` | `[ip]` | `true` | A ban from `nostrogotho.conf` gives an error |
+| `listblockedips` | `[]` | `[{ip, reason}]` | Canonical text (`inet_ntop`; `::ffff:a.b.c.d` becomes IPv4) plus the config bans |
+
+Kinds are 0-65535, given as a JSON integer or a string of digits. Pubkeys and ids are 64 hex
+characters, case-insensitive and stored lowercase. A reason is at most 1024 bytes. Extra params
+are ignored.
+
+**Moderation queue.** The spec defines no queue, so this relay uses NIP-56 reports. The queue
+holds the `e` targets of the newest 1000 stored kind 1984 reports that name an event stored
+here. It skips events already on the ban or allow list, puts the newest report first, and
+returns at most 500 entries. `reason` is `reported: <report type>` (the third element of the
+`e` tag). Banning or allowing an event removes it from the queue.
+
+### Write policy: precedence
+
+1. **Blocked IP** (`banned_ips` / `ban_file` / `blockip`): the WebSocket is refused, and closed by the sweep.
+2. **Banned pubkey** (`banned_pubkeys` / `ban_file` / `banpubkey`): `blocked:`.
+3. **Banned event id** (`banevent`): `blocked:`.
+4. **Disallowed kind** (`disallowkind`): `blocked:`.
+5. An **allowed event id**, a **NIP-86 admin** or the **operator** (`relay_pubkey`) skips 6 and 7.
+6. **Kind allow list**, when it is not empty: the kind must be on it (`blocked:`).
+7. **Write allow list**: active when the NIP-86 pubkey allow list is not empty, or when NIP-43
+   `members_only = 1`. Writers allowed: NIP-86-allowed pubkeys, NIP-43 members, admins and the
+   operator. Join and leave requests are exempt. The error is `restricted:`.
+
+Steps 2 and 3 run again on the writer just before an event is stored. This closes the race with
+an event that was admitted but still queued when the ban committed. Every check is an O(1) hash
+lookup, and none takes a lock while its list is empty.
+
+### Durability and consistency
+
+- **State.** The `mgmt` table (list, key, value) holds the state. The one writer changes it
+  inside its batch transaction, in a SAVEPOINT together with any deletion and NIP-43 events. An
+  in-memory mirror (hash sets behind one rwlock) is updated in the same step.
+- **Reply.** The reply is sent from the job's completion, after the batch COMMIT
+  (`synchronous=FULL`). If the job or the COMMIT fails, the client gets an error (500) and memory
+  is reloaded from the database. The state survives a SIGKILL right after the reply (tested).
+- **banevent** reuses `delete_by_id`, the NIP-29 moderation delete. The REQ index, the tag index
+  (memidx) and the FTS index (its delete trigger) drop the row. The response cache follows its
+  generation bump, and COUNT, HLL and negentropy read the database. The id is forgotten by the
+  dedupe set, so only the ban refuses a copy.
+- **Not recallable.** A live delivery that already happened cannot be recalled. Copies on other
+  relays are out of reach.
+
+### Ambiguities in the spec, and how they were resolved
+
+- **`u`.** NIP-86 says "the relay URL" (a `ws(s)://` URL), while NIP-98 says "exactly the
+  absolute request URL". Behind nginx the relay sees neither the scheme nor the public host.
+  Resolution: `nip86_url` (default `relay_url`) is the URL, and its same-security HTTP twin is
+  accepted. `http`/`https` are never mixed, so a signature made for TLS is not accepted in
+  plaintext.
+- **HTTP status of errors.** The spec fixes only 401. Following haven, this relay answers 403 for
+  a valid non-admin, 413 / 405 / 415 / 429 for transport problems, 400 for a body that is not a
+  request, and 200 with `error` for a method-level failure. khatru answers 200 for everything.
+- **Replays.** NIP-98 has no nonce. Two byte-identical requests in the same second produce the
+  same event, so the second is refused as a replay (401). A client that repeats a request on
+  purpose must vary a tag (for example `["nonce", ...]`) or wait a second.
+- **`createclaim`.** "Users can request a claim using the NIP 86 createclaim method" (NIP-43).
+  Here it is admin-only like every method: NIP-86 has no per-method permissions, and
+  43.md @ 62d5fed removed the 28935 invite request (only a stale mention is left). An admin
+  creates a code and hands it to the user.
+- **Roles** have no list method. The 33534 events are their public listing. A role assigned to a
+  pubkey that is not a member is stored, and shows on the member tag once the pubkey joins.
+- **`unbanevent`** lets the event be published again. It cannot restore the deleted copy.
+- **Kind lists.** `allowkind` and `disallowkind` move a kind between the two lists, as haven
+  does. The spec has no method to empty the kind allow list: once a kind is allowed, the only way
+  back to "all kinds" is to remove the `mgmt` rows (`list = 'allow_kind'`) with the relay
+  stopped.
+- **Config bans and codes** (`banned_pubkeys`, `banned_ips`, `ban_file`, `invite_codes`) are
+  listed, but a method cannot remove them. The error names the file, because a restart would
+  bring them back.
+- **Reads after a ban.** A banned pubkey may still read. `banpubkey` does not delete its stored
+  events; use `banevent` for that.
+
+### Interop
+
+These follow chorus `MANAGEMENT.md`, khatru `nip86.go` and haven `nip86.go`:
+
+- The method names and result shapes are the spec's.
+- A list result is always an array (never `null`).
+- Booleans are `true`.
+- Clients that send no `payload` tag (allowed by plain NIP-98) are refused, because NIP-86
+  requires the tag.
 
 ---
 
