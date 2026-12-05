@@ -701,6 +701,10 @@ def nip50b():
     for t in ts: t.join()
     w = WS(r.port)
     def hits(q): return len(w.req("s" + q, {"search": q, "limit": 500})[0])
+    # The FTS index is fed after OK (bounded lag): wait until this burst is
+    # searchable, then check what it holds.
+    deadline = time.time() + 30
+    while hits("okapi") < 400 and time.time() < deadline: time.sleep(0.2)
     check("replaced kind 0: old words gone, new found", hits("walrus") == 0 and hits("narwhal") == 1, (hits("walrus"), hits("narwhal")))
     check("replaced addressable: old words gone, new found", hits("manatee") == 0 and hits("dugong") == 1, (hits("manatee"), hits("dugong")))
     check("NIP-09 deleted in the same burst: not found", hits("axolotl") == 0, hits("axolotl"))
