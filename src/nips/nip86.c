@@ -8,8 +8,10 @@
  * lists exactly what this relay serves at that moment.
  *
  * HTTP (nip86_http, on an I/O loop):
- *   404 API disabled (no admin or no public URL) or another path than the
- *       configured URL's; 405 not POST; 415 wrong Content-Type; 413 body
+ *   The HTTP route is claimed only while nip86_enabled(); otherwise the
+ *       request falls through (a POST gets 405, like any other non-GET).
+ *   404 another path than the configured URL's; 405 not POST; 415 wrong
+ *       Content-Type; 413 body
  *       over 64 KiB (ngws max_http_body); 429 too many failed auths from the
  *       client address (NIP86_FAIL_MAX a minute) or the replay cache is full;
  *   401 Authorization missing or not a valid NIP-98 event for this request:
@@ -22,10 +24,16 @@
  *   200 {"result": ...} or {"result": null, "error": "..."} (unknown method,
  *       bad params, a rule refused it); 500 the storage commit failed.
  *
- * Admins: nip86_admins (hex, comma/space separated), default relay_pubkey.
- * URL: nip86_url, default relay_url; ws:// and http:// (wss:// and
- * https://) name the same endpoint, scheme and host compare
- * case-insensitively, default ports are dropped, "" path = "/".
+ * Opt-in: nip86 = 1 (default 0). Admins: nip86_admins (hex, comma/space
+ * separated), default relay_pubkey. URL: nip86_url, default relay_url;
+ * ws:// and http:// (wss:// and https://) name the same endpoint, scheme
+ * and host compare case-insensitively, default ports are dropped, "" path
+ * = "/". nip86 = 1 with no admin or no URL leaves the API off and logs
+ * the reason (the relay still starts). Durable mgmt state (bans, allow
+ * and kind lists, IP blocks, NIP-11 overrides, claims, roles) is loaded
+ * and enforced even when the API is off: turning the switch off does not
+ * lift a ban. Admission checks stay O(1) and take no lock while a list
+ * is empty.
  *
  * State: the mgmt table (storage.h), mirrored in memory in one keyset per
  * list behind one rwlock; per-list counts are published in atomics so the
@@ -223,7 +231,7 @@ static bool is_operator(const char *pk) { return ng_info()->pubkey[0] && !strcas
 
 bool nip86_enabled(void) {
     const char *a;
-    return list_hex(admins_csv(), 0, &a) && api_url()[0];
+    return ng_info()->nip86 && list_hex(admins_csv(), 0, &a) && api_url()[0];
 }
 
 /* ---- policy -------------------------------------------------------------- */
@@ -1201,13 +1209,20 @@ static void init(storage_context_t *store, void *ctx) {
     (void) ctx;
     reload(store);
     if (nip86_enabled()) fprintf(stderr, "nip86: management API enabled at %s\n", api_url());
+    else if (ng_info()->nip86) {
+        const char *a;
+        if (!list_hex(admins_csv(), 0, &a))
+            fprintf(stderr, "nip86: needs nip86_admins or relay_pubkey; API disabled\n");
+        if (!api_url()[0])
+            fprintf(stderr, "nip86: needs nip86_url or relay_url; API disabled\n");
+    }
 }
 
 static bool hook_ip_blocked(const unsigned char ip[16], int len, void *ctx) { (void) ctx; return nip86_ip_blocked(ip, len); }
 static bool hook_commit_check(const event_t *ev, char *reason, size_t rs, void *ctx) { (void) ctx; return nip86_commit_check(ev, reason, rs); }
 static bool hook_http_match(const char *method, size_t method_len, const char *headers, size_t headers_len, void *ctx) {
     (void) ctx;
-    return nip86_is_rpc(method, method_len, headers, headers_len);
+    return nip86_enabled() && nip86_is_rpc(method, method_len, headers, headers_len);
 }
 static void hook_http_serve(const nip_http_request_t *rq, nip_http_reply_fn reply, void *h, void *ctx) { (void) ctx; nip86_http(rq, reply, h); }
 

@@ -87,6 +87,10 @@ typedef struct {
     int nip43;                  /* nip43: 1 = relay membership (NIP-43), needs relay_secret_key_file */
     int members_only;           /* members_only: 1 = only NIP-43 members may publish */
     char invite_codes[512];     /* invite_codes: claims accepted by kind 28934, comma-separated */
+    int nip86;                  /* nip86: 1 = NIP-86 management API (default 0). Needs an
+                                 * admin (nip86_admins, else relay_pubkey) and a URL
+                                 * (nip86_url, else relay_url). Durable mgmt state is
+                                 * still enforced when this is 0. */
     char nip86_admins[1024];    /* nip86_admins: hex pubkeys allowed to use the NIP-86 API,
                                  * comma/space separated; "" = relay_pubkey */
     char nip86_url[256];        /* nip86_url: the public URL NIP-98 "u" tags must name

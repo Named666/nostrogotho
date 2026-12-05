@@ -199,24 +199,37 @@
 **Implementation:** `src/nips/nip86.c` (methods, auth, policy), `src/nips/nip43.c` (claims, roles on the wire),
 `src/core/backend_ngws.c` (routing), `src/net/ngws/ngws_handshake.c` (request body, deferred reply),
 `src/core/ngb_writer.c` (`ngb_writer_job`), `src/storage/storage_write.c` (`mgmt` table). **Test:** `tests/test_nip86.py`
-(suite `nip86`, 141 checks), `tests/test_keyset.c`.
+(suite `nip86`, 148 checks), `tests/test_keyset.c`.
 
 ### Enabling it
 
 | key | default | meaning |
 | --- | --- | --- |
+| `nip86` | `0` | `1` turns the HTTP API on; `0` (default) leaves it off |
 | `nip86_admins` | `relay_pubkey` | hex pubkeys allowed to call the API (comma/space separated) |
 | `nip86_url` | `relay_url` | the public URL the NIP-98 `u` tag must name (`https://...` behind nginx) |
 
-The API is on only when there is at least one admin **and** a URL. NIP-11 then lists `86` in
-`supported_nips`. With the defaults, a relay that sets both `relay_pubkey` and `relay_url`
-turns it on with the operator key as the only admin. Both keys take effect on a config reload.
+The API is on only when `nip86 = 1` **and** there is at least one admin **and** a URL.
+NIP-11 then lists `86` in `supported_nips`. Setting `relay_pubkey` and `relay_url` alone
+does not turn it on. With `nip86 = 1` and `nip86_admins` empty, the operator key is the
+only admin. With `nip86 = 1` but no admin (`nip86_admins` and `relay_pubkey` both empty)
+or no URL (`nip86_url` and `relay_url` both empty), the API stays off, NIP-11 does not
+list 86, and the log says what is missing (`nip86: needs ...; API disabled`). The relay
+still starts (the same pattern as `nip43 = 1` without a signing key). All three keys
+take effect on a config reload.
+
+Durable management state (bans, allow lists, kind lists, IP blocks, NIP-11 name /
+description / icon overrides, claims, roles) lives in the `mgmt` table and is loaded
+at start whether or not the API is on. Turning `nip86` off does not lift a ban: the
+write-policy checks still run, with the same O(1) empty-list fast path as a relay that
+never enabled the API. The HTTP route is not claimed, so a POST with
+`Content-Type: application/nostr+json+rpc` is handled like any other non-GET (405).
 
 ### Protocol checklist
 
 | Requirement | Status |
 | --- | --- |
-| Same URI as the WebSocket, routed by `Content-Type: application/nostr+json+rpc` | ✅ A POST, or any request with that Content-Type, goes to the API (a GET with it gets 405). The path and query must equal the configured URL's, else 404 |
+| Same URI as the WebSocket, routed by `Content-Type: application/nostr+json+rpc` | ✅ While the API is on, a POST or any request with that Content-Type goes to the API (a GET with it gets 405). The path and query must equal the configured URL's, else 404. While it is off, the route is not claimed (a POST gets 405) |
 | Request `{"method", "params"}` | ✅ The body must be strict JSON (RFC 8259) and an object with a string `method`, else 400. `params` may be missing or `null` (read as `[]`). Any other non-array value gives an error |
 | Response `{"result", "error"}` | ✅ Success: `{"result": X}`. Failure: `{"result": null, "error": "..."}` with HTTP 200. The reply's Content-Type is `application/nostr+json+rpc` |
 | Unknown method | ✅ 200, `error: "method not supported: <name>"` |

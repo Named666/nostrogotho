@@ -302,6 +302,7 @@ static const cfg_key_t keys[] = {
     { "nip43",              K_INT,     0, 1,                           F(info.nip43) },
     { "members_only",       K_INT,     0, 1,                           F(info.members_only) },
     { "invite_codes",       K_STR,     0, sizeof(((ng_relay_info_t *) 0)->invite_codes), F(info.invite_codes) },
+    { "nip86",              K_INT,     0, 1,                           F(info.nip86) },
     { "nip86_admins",       K_HEXLIST,     0, sizeof(((ng_relay_info_t *) 0)->nip86_admins), F(info.nip86_admins) },
     { "nip86_url",          K_STR,     0, sizeof(((ng_relay_info_t *) 0)->nip86_url), F(info.nip86_url) },
     { "max_filter_items",   K_INT,     1, 20000,                       F(limits.max_filter_items) },

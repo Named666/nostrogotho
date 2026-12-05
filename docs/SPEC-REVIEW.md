@@ -21,7 +21,7 @@ Per-item detail: docs/SPEC-MAPPING.md. Gate and bench logs:
 NIP-42 is on by default (lazy challenge, as strfry/khatru; `nip42 = 2`
 challenges on connect as nostr-rs-relay/HAVEN; `nip42 = 0` off). NIP-86 was
 skipped by decision, then implemented on 2026-12-05 (branch `nip86`, all 32 methods,
-NOSTR_COMPATABILITY.md). Phase E (NIP-666 ring 71c7be6, segments f8a8317) is
+opt-in `nip86 = 1`, NOSTR_COMPATABILITY.md). Phase E (NIP-666 ring 71c7be6, segments f8a8317) is
 kept and deferred; nothing added here conflicts with author-keyed placement,
 origin context or range-sync semantics (NIP-77 filters by author/time and
 the repair window is an author-agnostic time range).

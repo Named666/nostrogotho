@@ -74,10 +74,13 @@ already carries it. Check four things:
   the request. The `wss://` form of the same URL is accepted. The request
   path must equal the path of `nip86_url`, so serve the relay at the root,
   or include the prefix in `nip86_url`.
-- **Admins.** Set them with `nip86_admins` (hex pubkeys). With no admins
-  listed, `relay_pubkey` is the admin. With neither set, or with neither
-  `nip86_url` nor `relay_url`, the API is off
-  (404) and NIP-11 does not list 86.
+- **Opt-in.** Set `nip86 = 1`. The default is off: NIP-11 does not list 86,
+  and a management POST is not routed (405, like any other non-GET).
+- **Admins and URL.** With no `nip86_admins`, `relay_pubkey` is the admin.
+  With `nip86 = 1` but no admin and no `relay_pubkey`, or with neither
+  `nip86_url` nor `relay_url`, the API stays off, the log says why, and
+  NIP-11 does not list 86. Turning `nip86` off later does not lift durable
+  bans stored in the database.
 
 Smoke test, without credentials: the reply must be a 401 with
 `WWW-Authenticate: Nostr`, not a 404 or 405.

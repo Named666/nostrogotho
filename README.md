@@ -96,8 +96,8 @@ Architecture, threads and the shortcuts with their tests:
 
 Done since the first roadmap: NIP-50 full-text search (FTS5), rate limits and
 connection/backpressure quotas, metrics, backups, migrations, NIP-29, NIP-43,
-NIP-70, NIP-77 (opt-in), NIP-86 management API (all 32 methods; on when an
-admin and a URL are set, see NOSTR_COMPATABILITY.md). Open: the Chord/DSHT
+NIP-70, NIP-77 (opt-in), NIP-86 management API (all 32 methods; opt-in,
+`nip86 = 1`, see NOSTR_COMPATABILITY.md). Open: the Chord/DSHT
 federation phase (Phase E). See docs/ARCHITECTURE.md and
 docs/QUERY-RESEARCH.md for the measured design and future work.
 

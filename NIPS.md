@@ -9,7 +9,7 @@ Scope decision (owner, 2026-11-10 13:08 CST): implement everything below **excep
 
 ## Final status (2026-11-10, branch `usockets`, local only, not pushed)
 
-Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. (Later: NIP-77 was implemented as an opt-in, `sync_enabled = 1`, off by default. NIP-86 was implemented on 2026-12-05.) The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
+Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. (Later: NIP-77 was implemented as an opt-in, `sync_enabled = 1`, off by default. NIP-86 was implemented on 2026-12-05 as an opt-in, `nip86 = 1`, off by default.) The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
 
 | Item | Status | Commit(s) | Notes / remaining |
 |---|---|---|---|
@@ -29,7 +29,7 @@ Everything in this audit is done except NIP-86 and NIP-77, which the owner put o
 | B5 NIP-62 | **done** | c046669 | durable `vanished` table |
 | B6 NIP-40, B9 NIP-13 | **done**, declared | a682d05 | |
 | B10 rate limits / bans | **done** | f7846d6, d8d8a31 | GCRA lock-free per IP (/64 for v6) and pubkey; `rate-limited:` / `blocked:`; ban lists load at startup only. Behind a reverse proxy listed in `trusted_proxies` (default 127.0.0.1, ::1; CIDRs allowed) the client IP is the rightmost untrusted X-Forwarded-For entry (else X-Real-IP); nginx snippet in `nostrogotho.conf` |
-| B11 NIP-86 | **done** | branch `nip86` | All 32 methods of 86.md @ 62d5fed (24 while NIP-43 is off); NIP-98 auth per 98.md @ ae0fd96. On when an admin (`nip86_admins`, default `relay_pubkey`) and a URL (`nip86_url`, default `relay_url`) exist. Bans, allow lists, kind lists, IP blocks, relay name/description/icon at runtime, durable before the reply. Details: NOSTR_COMPATABILITY.md "NIP-86" |
+| B11 NIP-86 | **done** | branch `nip86` | All 32 methods of 86.md @ 62d5fed (24 while NIP-43 is off); NIP-98 auth per 98.md @ ae0fd96. Opt-in: `nip86 = 1` (default 0), plus an admin (`nip86_admins`, default `relay_pubkey`) and a URL (`nip86_url`, default `relay_url`). Durable `mgmt` bans and lists stay in force when the API is off. Details: NOSTR_COMPATABILITY.md "NIP-86" |
 | NIP-77 | **out of scope** | – | owner decision |
 | NIP-26 | **removed** | e822225 | unrecommended |
 | NIP-29 groups | **done (core spec)** | 6ec0dbe, cd73744, 0dc4ea3, 63bf842 | needs `relay_secret_key_file`. Moderation kinds 9000-9002, 9005, 9007-9010 (others in 9000-9020 refused `invalid:`), join/leave 9021/9022, relay-signed 39000-39003 and 39005, private/restricted/hidden/closed, `previous` references checked, late publication (`group_max_age`, default 3600 s). **Not done (optional parts of the spec):** subgroups (`parent`/`child`), LiveKit (39004 and `/.well-known/nip29/livekit`), join requests held for admin review |

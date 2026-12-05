@@ -54,7 +54,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
   - NIP-59: 10%
   - NIP-29: 7%
 - 3% of relays require payment and 4% require AUTH.
-- nostrogotho lists 86 since 2026-12-05 (branch `nip86`) whenever its API is enabled (an admin and a URL are set).
+- nostrogotho lists 86 since 2026-12-05 (branch `nip86`) when `nip86 = 1` and an admin and a URL are set (off by default).
 - Versions in use:
   - strfry: 1.1.3 (92), 1.1.0 (81), 1.0.4 (71).
   - nostr-rs-relay: 0.10.0 (147), 0.9.0 (82); its latest release is 0.10.0 (see COMPETITIVE-GAPS).
