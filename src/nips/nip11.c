@@ -87,16 +87,18 @@ char *nip11_render(void) {
     key_str(&b, "software", info->software);
     key_str(&b, "version", info->version);
     key_str(&b, "terms_of_service", info->terms_of_service);
+    key_str(&b, "payments_url", info->payments_url);
+    /* Removed from 11.md in nips b914aef (2026-02-14); still rendered when
+     * an operator sets them (clients MUST ignore unknown fields). */
     key_str(&b, "privacy_policy", info->privacy_policy);
     key_str(&b, "posting_policy", info->posting_policy);
-    key_str(&b, "payments_url", info->payments_url);
     key_list(&b, "relay_countries", info->relay_countries);
     key_list(&b, "language_tags", info->language_tags);
     key_list(&b, "tags", info->tags);
     json_builder_object_start_nested(&b, "limitation");
     json_builder_object_key_number(&b, "max_message_length", (long long) lim->max_message_length);
     json_builder_object_key_number(&b, "max_subscriptions", lim->max_subscriptions);
-    json_builder_object_key_number(&b, "max_filters", lim->max_filters);
+    json_builder_object_key_number(&b, "max_filters", lim->max_filters);   /* enforced; dropped from 11.md in 611b635 */
     json_builder_object_key_number(&b, "max_limit", lim->max_limit);
     json_builder_object_key_number(&b, "max_subid_length", lim->max_subid_length);
     json_builder_object_key_number(&b, "max_event_tags", lim->max_event_tags);
@@ -104,9 +106,16 @@ char *nip11_render(void) {
     json_builder_object_key_number(&b, "min_pow_difficulty", info->min_pow_difficulty);
     json_builder_object_key_bool(&b, "auth_required", false);
     json_builder_object_key_bool(&b, "payment_required", false);
-    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted());
-    json_builder_object_key_number(&b, "created_at_lower_limit", info->created_at_lower_limit);
-    json_builder_object_key_number(&b, "created_at_upper_limit", info->created_at_upper_limit);
+    /* 11.md: a condition users must meet to write, "including ...
+     * min_pow_difficulty"; ordinary anti-spam does not count. */
+    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted() ||
+                                                          info->min_pow_difficulty > 0);
+    /* Seconds before / after now an accepted created_at may lie; 0 = no
+     * limit, so the key is left out (a 0 would read as "now only"). */
+    if (info->created_at_lower_limit > 0)
+        json_builder_object_key_number(&b, "created_at_lower_limit", info->created_at_lower_limit);
+    if (info->created_at_upper_limit > 0)
+        json_builder_object_key_number(&b, "created_at_upper_limit", info->created_at_upper_limit);
     json_builder_object_key_number(&b, "default_limit", lim->default_limit);
     json_builder_end_object(&b);
     json_builder_end_object(&b);
