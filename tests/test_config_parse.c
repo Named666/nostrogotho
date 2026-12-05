@@ -48,6 +48,11 @@ static void test_keys(void) {
     CHECK(ng_config_set(&c, "db_sync", "normal") == NG_OK && c.db_sync == NG_DB_SYNC_NORMAL);
     CHECK(ng_config_set(&c, "db_sync", "full") == NG_OK && c.db_sync == NG_DB_SYNC_FULL);
     d = c; CHECK(ng_config_set(&c, "db_sync", "off") == NG_E_INVALID && !memcmp(&c, &d, sizeof c));
+    CHECK(c.info.nip86 == 1);                   /* default auto */
+    CHECK(ng_config_set(&c, "nip86", "off") == NG_OK && c.info.nip86 == 0);
+    CHECK(ng_config_set(&c, "nip86", "auto") == NG_OK && c.info.nip86 == 1);
+    d = c; CHECK(ng_config_set(&c, "nip86", "on") == NG_E_INVALID && !memcmp(&c, &d, sizeof c));
+    d = c; CHECK(ng_config_set(&c, "nip86", "1") == NG_E_INVALID && !memcmp(&c, &d, sizeof c));
     CHECK(ng_config_set(&c, "io_threads", "8") == NG_OK && c.io_threads == 8);
     CHECK(ng_config_set(&c, "io_threads", "auto") == NG_OK && c.io_threads == 0);
     CHECK(ng_config_set(&c, "io_threads", "65") == NG_E_RANGE);

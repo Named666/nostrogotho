@@ -205,25 +205,27 @@
 
 | key | default | meaning |
 | --- | --- | --- |
-| `nip86` | `0` | `1` turns the HTTP API on; `0` (default) leaves it off |
+| `nip86` | `auto` | `auto` enables the HTTP API when an admin and a URL both resolve; `off` disables it even then |
 | `nip86_admins` | `relay_pubkey` | hex pubkeys allowed to call the API (comma/space separated) |
 | `nip86_url` | `relay_url` | the public URL the NIP-98 `u` tag must name (`https://...` behind nginx) |
 
-The API is on only when `nip86 = 1` **and** there is at least one admin **and** a URL.
-NIP-11 then lists `86` in `supported_nips`. Setting `relay_pubkey` and `relay_url` alone
-does not turn it on. With `nip86 = 1` and `nip86_admins` empty, the operator key is the
-only admin. With `nip86 = 1` but no admin (`nip86_admins` and `relay_pubkey` both empty)
-or no URL (`nip86_url` and `relay_url` both empty), the API stays off, NIP-11 does not
-list 86, and the log says what is missing (`nip86: needs ...; API disabled`). The relay
-still starts (the same pattern as `nip43 = 1` without a signing key). All three keys
-take effect on a config reload.
+The default is `auto`. The API is on when `nip86` is not `off`, an admin resolves
+(`nip86_admins`, else `relay_pubkey`), and a public URL resolves (`nip86_url`, else
+`relay_url`). NIP-11 then lists `86` in `supported_nips`. A relay that sets
+`relay_pubkey` and `relay_url` (and leaves `nip86` at `auto`) therefore serves the API
+with the operator key as the only admin. If `auto` cannot resolve an admin or a URL,
+the API stays off, NIP-11 does not list 86, a management POST is not routed (405, like
+any other non-GET), and one startup line says why: `NIP-86 unavailable: no
+admin/relay_pubkey` or `NIP-86 unavailable: no relay_url` (both reasons on one line
+if both are missing). The relay still starts. `nip86 = off` disables the API even when
+an admin and a URL are set; there is no "unavailable" line in that case. All three
+keys take effect on a config reload.
 
 Durable management state (bans, allow lists, kind lists, IP blocks, NIP-11 name /
 description / icon overrides, claims, roles) lives in the `mgmt` table and is loaded
-at start whether or not the API is on. Turning `nip86` off does not lift a ban: the
-write-policy checks still run, with the same O(1) empty-list fast path as a relay that
-never enabled the API. The HTTP route is not claimed, so a POST with
-`Content-Type: application/nostr+json+rpc` is handled like any other non-GET (405).
+at start whether or not the API is on. Setting `nip86 = off` (or leaving the API
+unavailable) does not lift a ban: the write-policy checks still run, with the same
+O(1) empty-list fast path as a relay that never used the API.
 
 ### Protocol checklist
 

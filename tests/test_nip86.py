@@ -81,7 +81,7 @@ def nip11(r, ip="127.0.0.1"):
 def relay(extra=""):
     d = tempfile.mkdtemp(); kf = os.path.join(d, "relay.key")
     open(kf, "w").write(RELAY.sk.secret.hex() + "\n"); os.chmod(kf, 0o600)
-    return Relay("relay_secret_key_file = %s\nnip43 = 1\nnip42 = 1\nnip86 = 1\nnip86_url = %s\nnip86_admins = %s\n"
+    return Relay("relay_secret_key_file = %s\nnip43 = 1\nnip42 = 1\nnip86_url = %s\nnip86_admins = %s\n"
                  "relay_name = Config Name\ninvite_codes = confcode\nbanned_pubkeys = %s\nbanned_ips = 203.0.113.9\n%s"
                  % (kf, URL, ADMIN.pk, CONF_BANNED.pk, extra))
 
@@ -381,48 +381,51 @@ def main():
     r.stop()
 
     # ---- without NIP-43: no claim / role methods ----
-    r = Relay("nip86 = 1\nnip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
+    r = Relay("nip86_url = %s\nnip86_admins = %s\n" % (URL, ADMIN.pk))
     sm = result(r, "supportedmethods")
     check("NIP-43 off: supportedmethods lists the other 24", set(sm) == ALL_METHODS - NIP43_METHODS and len(sm) == 24, sm)
     st, doc, _ = rpc(r, "createclaim", ["x"])
     check("NIP-43 off: createclaim -> method not supported", st == 200 and "not supported" in doc.get("error", ""), doc)
     r.stop()
 
-    # ---- default off: no auto-enable from relay_pubkey + relay_url ----
+    # ---- auto (default): enables with pubkey+url; unavailable without them ----
     r = Relay("relay_url = wss://relay.example.com\nrelay_pubkey = %s\n" % OTHER.pk)
-    st, d = nip11(r)
-    check("default (nip86 = 0): 86 absent from NIP-11", st == 200 and 86 not in d.get("supported_nips", []), d.get("supported_nips"))
-    st, doc, head = rpc(r, "supportedmethods", key=OTHER, u="https://relay.example.com/")
-    check("default: rpc POST is not handled (405, not the management API)",
-          st == 405 and "www-authenticate: nostr" not in head.lower() and (not isinstance(doc, dict) or "error" not in (doc or {})),
-          (st, doc, head.split("\r\n", 1)[0] if head else head))
+    st, doc, _ = rpc(r, "supportedmethods", key=OTHER, u="https://relay.example.com/")
+    check("auto: relay_pubkey + relay_url enable the API, 86 in NIP-11",
+          st == 200 and isinstance(doc.get("result"), list) and 86 in nip11(r)[1]["supported_nips"], (st, doc))
+    st, doc, _ = rpc(r, "supportedmethods", key=ADMIN, u="https://relay.example.com/", ip=fresh_ip())
+    check("others are not admins", st == 403, (st, doc))
+    r.stop()
+    r = Relay("relay_url = wss://relay.example.com\n")
+    st, doc, head = rpc(r, "supportedmethods", u="wss://relay.example.com")
+    check("auto without admin: 86 absent, rpc not handled, log says unavailable",
+          st == 405 and 86 not in nip11(r)[1]["supported_nips"]
+          and "www-authenticate: nostr" not in head.lower()
+          and "NIP-86 unavailable: no admin/relay_pubkey" in r.logtext(), (st, doc, r.logtext()[-400:]))
+    r.stop()
+    r = Relay("nip86_admins = %s\n" % ADMIN.pk)
+    st, doc, _ = rpc(r, "supportedmethods")
+    check("auto without a URL: 86 absent, rpc not handled, log says unavailable",
+          st == 405 and 86 not in nip11(r)[1]["supported_nips"]
+          and "NIP-86 unavailable: no relay_url" in r.logtext(), (st, doc, r.logtext()[-400:]))
     r.stop()
 
-    # ---- nip86 = 1: default admin is relay_pubkey; missing admin or URL disables the API ----
-    r = Relay("nip86 = 1\nrelay_url = wss://relay.example.com\nrelay_pubkey = %s\n" % OTHER.pk)
-    st, doc, _ = rpc(r, "supportedmethods", key=OTHER, u="https://relay.example.com/")
-    check("nip86 = 1: relay_pubkey is the default admin", st == 200 and isinstance(doc.get("result"), list) and 86 in nip11(r)[1]["supported_nips"], (st, doc))
-    st, doc, _ = rpc(r, "supportedmethods", key=ADMIN, u="https://relay.example.com/", ip=fresh_ip())
-    check("others are not", st == 403, (st, doc))
-    r.stop()
-    r = Relay("nip86 = 1\nrelay_url = wss://relay.example.com\n")
-    st, doc, _ = rpc(r, "supportedmethods", u="wss://relay.example.com")
-    check("nip86 = 1 with no admin and no relay_pubkey: API disabled (405 fallthrough), 86 not in NIP-11, log says why",
-          st == 405 and 86 not in nip11(r)[1]["supported_nips"]
-          and "needs nip86_admins or relay_pubkey" in r.logtext() and "API disabled" in r.logtext(), (st, doc, r.logtext()[-400:]))
-    r.stop()
-    r = Relay("nip86 = 1\nnip86_admins = %s\n" % ADMIN.pk)
-    st, doc, _ = rpc(r, "supportedmethods")
-    check("nip86 = 1 with no URL: API disabled (405 fallthrough), 86 not in NIP-11, log says why",
-          st == 405 and 86 not in nip11(r)[1]["supported_nips"]
-          and "needs nip86_url or relay_url" in r.logtext() and "API disabled" in r.logtext(), (st, doc, r.logtext()[-400:]))
+    # ---- nip86 = off wins even when an admin and a URL are set ----
+    r = Relay("nip86 = off\nrelay_url = wss://relay.example.com\nrelay_pubkey = %s\n" % OTHER.pk)
+    st, d = nip11(r)
+    st2, doc, head = rpc(r, "supportedmethods", key=OTHER, u="https://relay.example.com/")
+    check("nip86 = off: 86 absent and rpc not handled even with pubkey and URL",
+          st == 200 and 86 not in d.get("supported_nips", []) and st2 == 405
+          and "www-authenticate: nostr" not in head.lower()
+          and "NIP-86 unavailable:" not in r.logtext()
+          and "management API enabled" not in r.logtext(), (st, d.get("supported_nips"), st2, r.logtext()[-400:]))
     r.stop()
 
     # ---- durable bans stay in force after the API is turned off ----
     victim = Key()
     r = relay()
     check("ban then turn the API off: ban committed", ok(r, "banpubkey", [victim.pk, "kept"])[0])
-    open(r.conf, "w").write("relay_url = wss://relay.example.com\nrelay_pubkey = %s\n" % ADMIN.pk)
+    open(r.conf, "w").write("nip86 = off\nrelay_url = wss://relay.example.com\nrelay_pubkey = %s\n" % ADMIN.pk)
     r.stop(); r.start()
     w = WS(r.port)
     m = w.publish(victim.ev("should stay blocked"))

@@ -13,8 +13,8 @@
 #include "nostrogotho.h"
 #include "nip_plugin.h"
 
-/* The HTTP API is served (nip86 = 1, an admin, and a public URL). Durable
- * management state is still loaded and enforced when this is false. */
+/* The HTTP API is served (nip86 = auto, an admin, and a public URL).
+ * Durable management state is still loaded and enforced when this is false. */
 bool nip86_enabled(void);
 
 /* ---- HTTP (the backend, through the plugin's http_match / http_serve) ---- */

@@ -24,16 +24,18 @@
  *   200 {"result": ...} or {"result": null, "error": "..."} (unknown method,
  *       bad params, a rule refused it); 500 the storage commit failed.
  *
- * Opt-in: nip86 = 1 (default 0). Admins: nip86_admins (hex, comma/space
- * separated), default relay_pubkey. URL: nip86_url, default relay_url;
- * ws:// and http:// (wss:// and https://) name the same endpoint, scheme
- * and host compare case-insensitively, default ports are dropped, "" path
- * = "/". nip86 = 1 with no admin or no URL leaves the API off and logs
- * the reason (the relay still starts). Durable mgmt state (bans, allow
- * and kind lists, IP blocks, NIP-11 overrides, claims, roles) is loaded
- * and enforced even when the API is off: turning the switch off does not
- * lift a ban. Admission checks stay O(1) and take no lock while a list
- * is empty.
+ * nip86 = auto (default) or off. auto enables the HTTP API when an admin
+ * and a public URL both resolve: admins from nip86_admins (hex,
+ * comma/space separated), else relay_pubkey; URL from nip86_url, else
+ * relay_url. ws:// and http:// (wss:// and https://) name the same
+ * endpoint, scheme and host compare case-insensitively, default ports are
+ * dropped, "" path = "/". If auto cannot resolve an admin or a URL, the
+ * API stays off and one startup line says why ("NIP-86 unavailable: ...").
+ * nip86 = off disables the API even when both resolve. Durable mgmt state
+ * (bans, allow and kind lists, IP blocks, NIP-11 overrides, claims, roles)
+ * is loaded and enforced even when the API is off or unavailable: turning
+ * the switch off does not lift a ban. Admission checks stay O(1) and take
+ * no lock while a list is empty.
  *
  * State: the mgmt table (storage.h), mirrored in memory in one keyset per
  * list behind one rwlock; per-list counts are published in atomics so the
@@ -1211,10 +1213,14 @@ static void init(storage_context_t *store, void *ctx) {
     if (nip86_enabled()) fprintf(stderr, "nip86: management API enabled at %s\n", api_url());
     else if (ng_info()->nip86) {
         const char *a;
-        if (!list_hex(admins_csv(), 0, &a))
-            fprintf(stderr, "nip86: needs nip86_admins or relay_pubkey; API disabled\n");
-        if (!api_url()[0])
-            fprintf(stderr, "nip86: needs nip86_url or relay_url; API disabled\n");
+        int have_admin = list_hex(admins_csv(), 0, &a);
+        int have_url = api_url()[0] != '\0';
+        if (!have_admin && !have_url)
+            fprintf(stderr, "NIP-86 unavailable: no admin/relay_pubkey, no relay_url\n");
+        else if (!have_admin)
+            fprintf(stderr, "NIP-86 unavailable: no admin/relay_pubkey\n");
+        else
+            fprintf(stderr, "NIP-86 unavailable: no relay_url\n");
     }
 }
 

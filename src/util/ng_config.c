@@ -42,6 +42,7 @@ static void info_defaults(ng_relay_info_t *info) {
     info->created_at_upper_limit = 900;
     info->group_max_age = 3600;
     info->nip42 = 1;
+    info->nip86 = 1;           /* auto */
 }
 
 /* The defaults until main() publishes the loaded config (and in tests). */
@@ -242,7 +243,7 @@ bool ng_parse_size(const char *v, size_t lo, size_t hi, size_t *out) {
 }
 
 /* Value kinds of the key table. */
-typedef enum { K_SYNC, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST } kind_t;
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -302,7 +303,7 @@ static const cfg_key_t keys[] = {
     { "nip43",              K_INT,     0, 1,                           F(info.nip43) },
     { "members_only",       K_INT,     0, 1,                           F(info.members_only) },
     { "invite_codes",       K_STR,     0, sizeof(((ng_relay_info_t *) 0)->invite_codes), F(info.invite_codes) },
-    { "nip86",              K_INT,     0, 1,                           F(info.nip86) },
+    { "nip86",              K_NIP86,   0, 0,                           F(info.nip86) },
     { "nip86_admins",       K_HEXLIST,     0, sizeof(((ng_relay_info_t *) 0)->nip86_admins), F(info.nip86_admins) },
     { "nip86_url",          K_STR,     0, sizeof(((ng_relay_info_t *) 0)->nip86_url), F(info.nip86_url) },
     { "max_filter_items",   K_INT,     1, 20000,                       F(limits.max_filter_items) },
@@ -373,6 +374,11 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
     case K_SYNC:
         if (strcmp(value, "full") == 0) cfg->db_sync = NG_DB_SYNC_FULL;
         else if (strcmp(value, "normal") == 0) cfg->db_sync = NG_DB_SYNC_NORMAL;
+        else return NG_E_INVALID;
+        return NG_OK;
+    case K_NIP86:
+        if (strcmp(value, "auto") == 0) cfg->info.nip86 = 1;
+        else if (strcmp(value, "off") == 0) cfg->info.nip86 = 0;
         else return NG_E_INVALID;
         return NG_OK;
     case K_THREADS:
