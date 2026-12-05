@@ -8,6 +8,7 @@
 #include "ng_config.h"
 #include "crypto.h"
 #include "nip86.h"
+#include "nip_registry.h"
 
 /* ============================================================================
  * NIP-11: Relay Information Document
@@ -19,17 +20,24 @@
  * document from drifting out of sync with the code.
  * ============================================================================ */
 
-/* NIPs implemented and wired into the request path:
- *   01 basic protocol, 09 deletion, 11 this document, 13 PoW,
- *   16 replaceable (via NIP-01), 17 / 59 gift-wrap gating (kind 1059 served
- *   only to its AUTHed "p" recipient; the recipient may delete it),
- *   33 addressable (via NIP-01), 40 expiration, 42 auth (nip42 = 1; 17 and 43 need it too), 45 COUNT,
- *   29 groups (only with relay_secret_key_file), 43 (nip43 = 1 and a key), 50 search (unless search = 0), 62 vanish, 70 protected events
- *   (via 42), 86 management API (only while enabled: an admin and a URL).
- * name / description / icon: a NIP-86 change (changerelayname, ...) wins
- * over the config value until it is set back to "". */
-static const int supported_nips[] = {1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 59, 62, 67, 70, 77, 86};
-#define SUPPORTED_NIPS_COUNT (sizeof(supported_nips) / sizeof(supported_nips[0]))
+/* supported_nips: the registry rows (nip_registry.c) whose condition holds
+ * under the running config. name / description / icon: a NIP-86 change
+ * (changerelayname, ...) wins over the config value until it is set back
+ * to "". */
+static bool nip_when_on(nip_when_t when) {
+    const ng_config_t *cfg = ng_cfg();
+    switch (when) {
+    case NIP_WHEN_ALWAYS:    return true;
+    case NIP_WHEN_AUTH:      return cfg->info.nip42 != 0;
+    case NIP_WHEN_SEARCH:    return cfg->limits.search != 0;
+    case NIP_WHEN_RELAY_KEY: return crypto_relay_pubkey() != NULL;
+    case NIP_WHEN_NIP43:     return cfg->info.nip43 && cfg->info.nip42 && crypto_relay_pubkey();
+    case NIP_WHEN_SYNC:      return cfg->limits.sync_enabled != 0;
+    case NIP_WHEN_NIP86:     return nip86_enabled();
+    case NIP_WHEN_NEVER:     return false;
+    }
+    return false;
+}
 
 static void key_str(json_builder_t *b, const char *key, const char *value) {
     if (value && *value) json_builder_object_key_string(b, key, value);
@@ -77,12 +85,10 @@ char *nip11_render(void) {
     key_str(&b, "contact", info->contact);
     json_builder_object_key(&b, "supported_nips");
     json_builder_start_array(&b);
-    for (size_t i = 0; i < SUPPORTED_NIPS_COUNT; i++)
-        if ((supported_nips[i] != 50 || lim->search) && (supported_nips[i] != 29 || crypto_relay_pubkey()) &&
-            (supported_nips[i] != 43 || (info->nip43 && info->nip42 && crypto_relay_pubkey())) &&
-            ((supported_nips[i] != 42 && supported_nips[i] != 17 && supported_nips[i] != 59) || info->nip42) &&
-            (supported_nips[i] != 77 || lim->sync_enabled) && (supported_nips[i] != 86 || nip86_enabled()))
-            json_builder_append_number(&b, supported_nips[i]);
+    size_t n_rows;
+    const nip_info_t *rows = nip_registry(&n_rows);     /* ascending: the array comes out sorted */
+    for (size_t i = 0; i < n_rows; i++)
+        if (nip_when_on(rows[i].when)) json_builder_append_number(&b, rows[i].nip);
     json_builder_end_array(&b);
     key_str(&b, "software", info->software);
     key_str(&b, "version", info->version);
