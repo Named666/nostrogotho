@@ -365,6 +365,7 @@ the one writer thread. Two changes recover most of that cost:
 
 - FTS5 is fed once per batch with one `INSERT ... SELECT` before COMMIT (and
   before any DELETE in the same batch). It no longer uses a per-row trigger.
+  (Superseded: the index is now fed after OK; see docs/PERF-REFACTOR.md §8.)
 - Only `tag_index_letters` (default e,p,a,q,t,d,h,k) are indexed, capped at
   `tag_index_max_per_event` (default 2000). Other letters, and tags past the
   cap, are answered from the tags JSON.

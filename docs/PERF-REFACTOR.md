@@ -431,7 +431,9 @@ the batch's COMMIT and so before every OK in it. It now trails the event table:
   - NIP-50 `search` sees it once the index catches up. Under normal load that happens in the same commit
     (a batch of ≤ 64 events leaves no backlog, so there is no lag).
   - Under a burst or saturation, search lags by at most `NG_FTS_LAG_MAX` events.
-  - The measured lag is below.
+  - Because the backlog drains only while queries are quiet, a sustained heavy query load can hold search
+    near that cap (one 1 024-seq chunk a second still runs). That is a real operator risk, not only a
+    theoretical one.
 - **Tests.** tests/test_fts_lag.c runs in both tag modes with tiny knobs:
   - the lag bound;
   - an exact index at every mark;
@@ -440,6 +442,53 @@ the batch's COMMIT and so before every OK in it. It now trails the event table:
   - seq reuse and rollback;
   - kill -9 during catch-up, then restart, with every event indexed exactly once;
   - no backlog with the default knobs.
-- **Cost.** The burst publish gain is work moved, not removed: the catch-up runs later, when the relay is
-  quiet. Sustained publish (the writer never idle) is unchanged, because past the lag bound the batches
-  feed it.
+  tests/test_nips.py nip50b waits up to 30 s for a pipelined burst to be searchable before checking
+  replace/delete (an immediate check failed under TSan timing).
+- **Measured results (t66u, 2026-12-05, America/Chicago).** All figures in this block are measured.
+  Writer CPU *before* this change, w8, 257k events (`/workspace/bench/pub15/w8_children.txt`, inclusive
+  shares of the writer thread): FTS 29% (`sqlite3Fts5StorageSync` 18.7%, `ngdb_fts_flush` 10.4%), WAL
+  frames 19% (`pagerWalFrames`), memidx 14.6%. That FTS share was all before COMMIT; this pass moved it
+  after OK.
+
+  Head-to-head, realistic workload w1, 3 interleaved reps, medians [min–max]
+  (`/workspace/bench/pub15/final_h2h.txt`). pub2 is de2ba3a (the relay binary matches 295128c); c1 is
+  the memidx-on-worker commit (8d73355). Each pub2 run stored 58–61k events, under the 100k cap, so the
+  publish rate still includes deferred FTS work.
+
+  | Metric | pub2 | c1 | strfry |
+  |---|---|---|---|
+  | Publish ev/s | **29,830** [29,051–32,425] | 25,333 [24,244–26,897] | 13,857 [13,644–14,081] |
+  | Publish p50 (ms) | 29.4 | 37.7 | 70.3 |
+  | Live p50 (ms) | 0.68 | 0.93 | 956 |
+  | EOSE p50 (ms) | 266 [222–277] | 227 [216–243] | 445 |
+  | EOSE p99 (ms) | 390 | 407 | 763 |
+  | Browse p50 (ms) | 0.37 | 0.38 | 864 |
+  | WAL frames/event | 3.96 | 4.96 | — |
+  | Idle B/sub | 220 | 221 | 306 |
+  | Active B/sub | 31,981 | 27,341 | 81,554 |
+  | B/stored event | 2,347 | 2,332 | 5,557 |
+
+  EOSE p50 is a bit higher on pub2 in this 3-rep set (ranges overlap at the low end). p99 is not worse.
+
+  Search lag, lagprobe on w8 (257,280 events published, 2 reps, `/workspace/bench/pub15/final_lag.txt`).
+  The probe is `max(seq) - meta.fts_done`. pub2 peaked at the 100,000 cap both reps and caught up 1.0 s
+  and 1.5 s after publish stopped (burst 24,575 and 24,860 ev/s). The same probe is not comparable on c1
+  (no `fts_done` key, so the backlog reads as the whole table).
+
+  The burst gain is work moved, not removed: the catch-up runs later, when the relay is quiet. Past the
+  lag bound, batches feed the index so the backlog does not grow further (design; this w1 run did not
+  stay at the cap, so it does not measure that floor).
+- **What was not done (in-memory id / author indexes).** A probe that dropped the two random-key
+  indexes, on top of pub2, same w8nr workload, 3 reps (`/workspace/bench/pub15/noidx.txt`):
+
+  | Variant | ev/s median [range] | dispatch µs/ev | commit µs/ev | WAL frames/ev |
+  |---|---|---|---|---|
+  | pub2 (both indexes) | 27,761 [26,059–29,457] | 12.3 | 20.2 | 4.37 |
+  | No `pubkindtimeidx` | 31,609 [30,909–31,976] (+14%, +5..+23%) | 11.0 | 17.4 | 3.41 |
+  | No `pubkindtimeidx` and no `ididx` | 37,626 [34,887–38,085] (+36%, +18..+46%) | 7.4 | 15.4 | 2.43 |
+
+  Deferred: replacing them is not a small change built from memidx parts. About 25 SQL sites use pubkey
+  and about 15 use id. memidx can fall back to a JSON scan; authors and ids queries would become table
+  scans if a RAM index broke. `ididx` is the exact UNIQUE duplicate check, while memidx keys are 8 bytes
+  and can collide. A replacement would also need a startup rebuild or snapshot, plus the memory to hold
+  it. Skipped for now.

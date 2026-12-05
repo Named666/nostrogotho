@@ -9,6 +9,7 @@ uWebSockets + uSockets, 4 threads, SO_REUSEPORT)
 built with clang (zig cc) `-O3 -march=native` — only used for benchmarking.
 Client: `build/ngload` (pure C, epoll, multithreaded, multiple source IPs).
 Scripts: `tools/bench/*.sh`; events from `tools/bench/genev.py`.
+Later publish and NIP-50 search-lag numbers (pub2 vs c1 vs strfry, 2026-12-05) are in docs/PERF-REFACTOR.md §8.
 
 ## Overload, fan-out, backlog and batch verification (Nov 10 2026, CST)
 

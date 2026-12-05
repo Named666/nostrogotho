@@ -145,6 +145,9 @@ noisy). REQ latency is +0.22 ms (~3%), inside the same noise as 3.2.
 Kind-1 publish work is unchanged; the qcache fix is a retain-before-free
 on the hit path only.
 
+A later interleaved head-to-head (pub2 vs c1 vs strfry, realistic workload,
+2026-12-05) is in docs/PERF-REFACTOR.md §8.
+
 A use-after-free of cached reply bodies (present since 6e4ac06, surfaced
 under TSan as corrupt frames / handoff over-limit / duplicates) was
 fixed in ad6e70f; tests/test_qcache_churn.py keeps a publisher and many

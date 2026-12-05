@@ -22,7 +22,7 @@ Everything in this audit is done except NIP-86 and NIP-77, which the owner put o
 | A8 NIP-09 | **done** | 76c3042 | recipient deletes gift wraps |
 | A9 NIP-42 | **done** | d340020 | works without SERVICE_URL |
 | A10-A12 | **done** | (baseline) | id tie-break covered in A1 ordering |
-| B1 NIP-50 | **done** | 2f1138c, e6c656a | FTS5 external content, fed once per writer batch (one INSERT…SELECT before COMMIT and before any DELETE in the batch) instead of a per-row trigger; `search = 0` turns it off |
+| B1 NIP-50 | **done** | 2f1138c, e6c656a, 1d4204b, 295128c | FTS5 external content, fed after OK from a durable mark (`meta.fts_done`); lag at most 100 000 events; the backlog drains only while queries are quiet. Search is eventually consistent. `search = 0` turns it off. Design and measurements: docs/PERF-REFACTOR.md §8 |
 | B2 NIP-45 | **done** | c2cd747 | gift-wrap gating, HyperLogLog |
 | B3 NIP-17/59 | **done** | 76c3042, fe947c5 | `auth-required:` CLOSED; NIP-67 `auth` hint |
 | B4 NIP-70 | **done** | a682d05 | declared; reposts embedding protected events blocked |
@@ -40,6 +40,7 @@ Known limitations:
 - NIP-29/43 in-memory state is updated before COMMIT. If a writer COMMIT fails, the relay-generated events roll back, but the in-memory state does not until restart, when the state is replayed from the DB.
 - Tag filters on letters outside `tag_index_letters` (e.g. NIP-22 `#E`/`#K`/`#P`, `#r`, `#g`) scan the tags JSON of the events the rest of the filter selects: correct, but O(candidates) instead of an index lookup. Add heavily queried letters to the list (the index is rebuilt at the next start: seconds per million events in memory mode).
 - Ban lists are read at startup only, because changing them at runtime would need NIP-86.
+- NIP-50 search is eventually consistent: an event is searchable only after the FTS feed catches up (at most 100 000 events behind; see docs/PERF-REFACTOR.md §8). Other REQ filters see it as soon as it is OK'd.
 
 Durability: `tools/fsync_check/` (LD_PRELOAD tracer) shows that every `OK true` is sent only after an fdatasync of the WAL that started after the event's frames were written. This holds with coalescing on and off. The `db_sync = normal` negative control is caught. Results are in `tools/fsync_check` output at 1f961ac: 2400/2400 OKs covered, 0 violations; 704 WAL pwrites / 668 syncs with coalescing, 19211 pwrites without; the NORMAL control flags all 2400.
 

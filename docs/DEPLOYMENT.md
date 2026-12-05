@@ -120,6 +120,10 @@ refused at startup and left unchanged. Take a `--backup` before upgrading.
 | archive / sync peer | `sync_enabled = 1` (NIP-77), optionally `acquire = 1` and `acquire_repair_secs` (repair uses the same seed) |
 | search | `search = 1` (default), `query_cache_mb` |
 
+NIP-50 search is eventually consistent (the index is fed after OK). The
+`search` comments in nostrogotho.conf and docs/PERF-REFACTOR.md §8 describe
+the lag cap and the drain-when-queries-are-quiet rule.
+
 ## Container
 
 The repository root has a two-stage `Dockerfile` (Debian bookworm-slim,

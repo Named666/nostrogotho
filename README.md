@@ -79,7 +79,7 @@ read connection per worker thread.
 
 The relay supports the client messages `EVENT`, `REQ`, `COUNT`, `CLOSE`, and
 `AUTH` (NIP-42 on by default, challenge sent when needed; `nip42 = 2` also sends it on connect, `nip42 = 0` turns it off). Filters support ids, authors, kinds, tags, since/until, limit and NIP-50
-search (SQLite FTS5); stored events are delivered newest first before EOSE.
+search (SQLite FTS5, eventually consistent: the index is fed after OK; see nostrogotho.conf `search`); stored events are delivered newest first before EOSE.
 
 ## Protocol Modules
 
