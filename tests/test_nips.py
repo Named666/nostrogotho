@@ -104,6 +104,10 @@ def limits():
     check("max_event_tags = 3 enforced", m and m[2] is False and "3 tags" in m[3], m and m[3])
     m = w.publish(k.ev("a" * 1025))
     check("max_content_length = 1K enforced", m and m[2] is False and "1024" in m[3], m and m[3])
+    m = w.publish(k.ev("\u00e9" * 1024))     # 2048 bytes, 1024 characters
+    check("max_content_length counts characters, not bytes (1024 x U+00E9 accepted)", m and m[2] is True, m)
+    m = w.publish(k.ev("\u20ac" * 1025))      # 3075 bytes, 1025 characters
+    check("1025 multi-byte characters refused", m and m[2] is False and "1024 characters" in m[3], m)
     m = w.publish(k.ev("", 1, [["t", "a" * 1500], ["t", "b" * 1500], ["t", "c" * 1500]]))
     check("max_event_size = 4K enforced", m and m[2] is False and "4096" in m[3], m and m[3])
     w.req("a", {"limit": 0}); w.req("b", {"limit": 0})

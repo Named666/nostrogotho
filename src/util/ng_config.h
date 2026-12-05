@@ -34,7 +34,7 @@ typedef enum { NG_DB_SYNC_FULL = 0, NG_DB_SYNC_NORMAL = 1 } ng_db_sync_t;
 typedef struct {
     size_t max_message_length;  /* max_message_length: bytes of one client message */
     size_t max_event_size;      /* max_event_size: bytes of the serialized event JSON */
-    size_t max_content_length;  /* max_content_length: bytes of "content" */
+    size_t max_content_length;  /* max_content_length: Unicode characters of "content" (NIP-11) */
     int max_event_tags;         /* max_event_tags: tags per event */
     int max_subscriptions;      /* max_subscriptions: open REQs per connection */
     int max_filters;            /* max_filters: filters per REQ/COUNT */
