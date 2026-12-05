@@ -3,16 +3,16 @@
 # name of tools/run_all_tests.sh. A path matching no line runs the "core" set.
 # The first matching lines all apply (every line is checked).
 src/*/hex.h               ctest:test_crypto ctest:test_json_util ctest:test_relay_wire nips
-src/*/json_lite.*         ctest:test_json_util ctest:test_relay_wire nips core
+src/*/json_lite.*         ctest:test_json_util ctest:test_relay_wire ctest:test_keyset nips core nip86
 src/*/json_util.*         ctest:test_json_util nips core
 src/*/nostrogotho.*       ctest:test_json_util ctest:test_storage nips
-src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr_batch nips tricks
+src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr_batch ctest:test_keyset nips tricks nip86
 src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
 src/*/relay_wire.*        ctest:test_relay_wire overload nips tricks
 src/*/ws_proto.*          ctest:test_ws_proto ws_conformance
-src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog
+src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86
 src/*/ng_config.*         ctest:test_config_parse config reload
-src/*/ratelimit.*         ctest:test_ratelimit config reload
+src/*/ratelimit.*         ctest:test_ratelimit config reload nip86
 src/*/ring.*              ctest:test_ring segment
 src/*/segment.*           segment export
 src/*/negentropy.*        negentropy nip77
@@ -20,7 +20,7 @@ src/*/dedupe.*            dedupe dedupe_norecent nips
 src/*/memidx.*            ctest:test_memidx ctest:test_storage_tags memidx_crash consistency
 src/*/storage_query.*     ctest:test_storage_query ctest:test_storage_tags nips_sqlite consistency
 src/*/storage_read.c      ctest:test_storage ctest:test_storage_topk followers_count nips query_merge
-src/*/storage_write.c     ctest:test_storage ctest:test_storage_tags durability nips replaceable_compat ctest:test_nip40
+src/*/storage_write.c     ctest:test_storage ctest:test_storage_tags durability nips replaceable_compat ctest:test_nip40 nip86
 src/*/storage_sqlite.c    ctest:test_storage durability wal_truncate migration backup
 src/*/storage_project.c   projections follow_list followers_count interest_share
 src/*/storage_rank.c      ctest:test_storage_topk rank
@@ -31,14 +31,18 @@ src/*/qcache.*            qcache qcache_churn tricks
 src/*/relay_core.*        nips core qcache sub_release consistency query_offload handoff
 src/*/relay_conn.*        nips sub_release overload
 src/*/relay_body.*        nips qcache sub_release overload
-src/*/ngb_*               nips overload durability consistency handoff tricks query_offload
-src/*/backend_ngws.c      metrics overload nips handoff rebind
+src/*/ngb_*               nips overload durability consistency handoff tricks query_offload nip86
+src/*/backend_ngws.c      metrics overload nips handoff rebind nip86
 src/*/projector.*         projections follow_list interest_share
 src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch
 src/*/main.c              config reload backup export rebind
 src/nips/nip77.c          nip77 negentropy
 src/nips/nip13.c          nip13 nips
 src/nips/nip40.c          ctest:test_nip40 nips qcache
+src/nips/nip86.*          nip86 nips
+src/nips/nip43.*          nip86 nips
+src/nips/nip11.*          nip86 nips
+src/*/keyset.*            ctest:test_keyset nip86
 src/nips/*                nips core
 src/*/event_tags.*        ctest:test_json_util ctest:test_nip40 nips core
 src_build/*               core
