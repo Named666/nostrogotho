@@ -350,6 +350,59 @@ static void test_escape_fast_path(void) {
            fails ? "FAIL" : "PASS", cases);
 }
 
+/* NIP-91 (PR #2252): "&t" becomes one single-value entry per value (the
+ * entries AND together); a value also listed in "#t" is dropped from it and
+ * an emptied "#t" goes away; "#t&" is the nostr-rs-relay spelling. */
+static int tag_entries(const filter_t *f, const char *want) {
+    /* want: "t=a|t=b,c" -> entries in order, values comma-joined */
+    char got[512] = "";
+    for (size_t i = 0; i < f->tags_count; i++) {
+        if (i) strcat(got, "|");
+        strcat(got, f->tags[i].elements[0]); strcat(got, "=");
+        for (size_t j = 1; j < f->tags[i].count; j++) { if (j > 1) strcat(got, ","); strcat(got, f->tags[i].elements[j]); }
+    }
+    if (strcmp(got, want) != 0) { printf("  want %s got %s\n", want, got); return 1; }
+    return 0;
+}
+
+static void test_nip91_and_filters(void) {
+    static const struct { const char *json; const char *want; } ok[] = {
+        { "{\"&t\":[\"meme\",\"cat\"]}", "t=meme|t=cat" },
+        { "{\"&t\":[\"meme\",\"cat\"],\"#t\":[\"meme\",\"cat\",\"black\",\"white\"]}", "t=black,white|t=meme|t=cat" },
+        { "{\"#t\":[\"meme\",\"cat\"],\"&t\":[\"meme\",\"cat\"]}", "t=meme|t=cat" },          /* # emptied: dropped */
+        { "{\"&t\":[\"a\",\"a\"]}", "t=a" },                                                   /* duplicate value */
+        { "{\"&t\":[\"a\"],\"#p\":[\"" "0000000000000000000000000000000000000000000000000000000000000001" "\"]}",
+          "p=0000000000000000000000000000000000000000000000000000000000000001|t=a" },
+        { "{\"#k\":[\"1\"],\"&t\":[\"a\",\"b\"],\"#t\":[\"c\"]}", "k=1|t=c|t=a|t=b" },       /* other letters untouched */
+        { "{\"#t&\":[\"a\",\"b\"]}", "t=a|t=b" },                                              /* nostr-rs-relay */
+        { "{\"&T\":[\"x\",\"y\"],\"#t\":[\"x\"]}", "t=x|T=x|T=y" },                            /* letters are case-sensitive */
+    };
+    static const char *bad[] = {
+        "{\"&t\":[]}", "{\"&t\":\"a\"}", "{\"&tt\":[\"a\"]}", "{\"&e\":[\"nothex\"]}", "{\"&1\":[\"a\"]}",
+        "{\"&t\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\",\"13\",\"14\",\"15\",\"16\","
+        "\"17\",\"18\",\"19\",\"20\",\"21\",\"22\",\"23\",\"24\",\"25\",\"26\",\"27\",\"28\",\"29\",\"30\",\"31\",\"32\",\"33\"]}",
+    };
+    int fails = 0;
+    for (size_t i = 0; i < sizeof(ok) / sizeof(ok[0]); i++) {
+        filter_t f;
+        const char *why = NULL;
+        if (!json_parse_filter_why(ok[i].json, &f, &why)) { printf("  refused %s (%s)\n", ok[i].json, why ? why : ""); fails++; continue; }
+        fails += tag_entries(&f, ok[i].want);
+        filter_release(&f);
+    }
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        filter_t f;
+        if (json_parse_filter(bad[i], &f)) { printf("  accepted %s\n", bad[i]); filter_release(&f); fails++; }
+    }
+    filter_t f;     /* exactly 32 values: accepted */
+    const char *j32 = "{\"&t\":[\"1\",\"2\",\"3\",\"4\",\"5\",\"6\",\"7\",\"8\",\"9\",\"10\",\"11\",\"12\",\"13\",\"14\",\"15\",\"16\","
+                      "\"17\",\"18\",\"19\",\"20\",\"21\",\"22\",\"23\",\"24\",\"25\",\"26\",\"27\",\"28\",\"29\",\"30\",\"31\",\"32\"]}";
+    if (!json_parse_filter(j32, &f)) { printf("  32 & values refused\n"); fails++; }
+    else { if (f.tags_count != 32) { printf("  32 & values: %zu entries\n", f.tags_count); fails++; } filter_release(&f); }
+    printf("%s: NIP-91 & filters fold into AND'ed entries (%zu ok, %zu bad cases)\n", fails ? "FAIL" : "PASS",
+           sizeof(ok) / sizeof(ok[0]), sizeof(bad) / sizeof(bad[0]));
+}
+
 int main(void) {
     printf("Running json_util security regression tests...\n");
     test_filter_many_ids();
@@ -358,6 +411,7 @@ int main(void) {
     test_serialized_size_matches();
     test_parse_string_array_hex64();
     test_filter_empty_is_match_all();
+    test_nip91_and_filters();
     test_builder_key_number_format();
     test_builder_control_escape();
     test_builder_long_key();
