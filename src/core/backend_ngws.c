@@ -504,7 +504,7 @@ bool server_run(int port) {
         cfg.on_listen = on_listen;
         cfg.n_inherit = inherit_from_env(); cfg.inherit_fds = inherited_fds;
         cfg.stop_grace_ms = (unsigned) env_int("NG_STOP_GRACE_MS", 1000);   /* clients get this long to answer Close(1001) */
-        srv = ngws_server_create(&cfg);
+        __atomic_store_n(&srv, ngws_server_create(&cfg), __ATOMIC_RELEASE);   /* the restart watcher reads it from its own thread */
         if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
@@ -543,7 +543,8 @@ void server_stop(void) {
 }
 
 bool server_stop_for_restart(void) {
-    return srv && ngws_server_stop_handover(srv);
+    ngws_server_t *s = __atomic_load_n(&srv, __ATOMIC_ACQUIRE);
+    return s && ngws_server_stop_handover(s);
 }
 
 bool server_handover_env(void) {
