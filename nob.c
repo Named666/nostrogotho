@@ -3,6 +3,10 @@
 #include "nob.h"
 #include "src_build/folders.h"
 #include <string.h>
+#include <errno.h>
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 /* ============================================================================
  * Build dispatcher.
@@ -19,12 +23,16 @@ int main(int argc, char **argv)
     /* Parse the target argument: "win" or "linux". Anything else falls back
      * to auto-detection based on the compiler's host target. */
     int want_win = -1; /* -1 = auto */
-    for (int i = 1; i < argc; i++) {
+    int upgrade = argc > 1 && strcmp(argv[1], "upgrade") == 0;
+    if (upgrade) want_win = 0;
+    for (int i = 1; i < argc && !upgrade; i++) {
         if (strcmp(argv[i], "win") == 0)        want_win = 1;
         else if (strcmp(argv[i], "linux") == 0) want_win = 0;
         else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-            nob_log(INFO, "Usage: nob [win|linux]");
+            nob_log(INFO, "Usage: nob [win|linux|upgrade [options]]");
             nob_log(INFO, "  (no argument)  auto-detect host OS");
+            nob_log(INFO, "  upgrade        build, then live-restart the running relay into the new binary");
+            nob_log(INFO, "                 without closing connections (nob upgrade --help)");
             return 0;
         }
     }
@@ -75,6 +83,39 @@ int main(int argc, char **argv)
     nob_cc_output(&cmd, output_path);
     nob_cc_inputs(&cmd, input_path);
     if (!cmd_run(&cmd)) return 1;
+
+    if (upgrade) {
+#ifdef _WIN32
+        nob_log(ERROR, "nob upgrade needs POSIX signals (the live handover is Linux-only)");
+        return 1;
+#else
+        int no_build = 0;
+        for (int i = 2; i < argc; i++) if (!strcmp(argv[i], "--no-build") || !strcmp(argv[i], "--help") || !strcmp(argv[i], "-h")) no_build = 1;
+        const char *tmp_main = BUILD_FOLDER"main.upgrade";
+        if (!no_build) {
+            unlink(tmp_main);
+            setenv("NG_MAIN_OUT", tmp_main, 1);
+            setenv("NG_MAIN_ONLY", "1", 1);
+            cmd_append(&cmd, executable_path);
+            if (!cmd_run(&cmd)) return 1;
+            unsetenv("NG_MAIN_OUT"); unsetenv("NG_MAIN_ONLY");
+        }
+        const char *up_exe = BUILD_FOLDER"nob_upgrade";
+        nob_cc(&cmd);
+        nob_cmd_append(&cmd, "-I.", "-I"SRC_BUILD_FOLDER);
+        nob_cc_output(&cmd, up_exe);
+        nob_cc_inputs(&cmd, SRC_BUILD_FOLDER"nob_upgrade.c");
+        if (!cmd_run(&cmd)) return 1;
+        /* exec it: its exit status (2 refused, 3 relay gone, 4 timed out) is ours */
+        char **av = (char **) calloc((size_t) argc + 4, sizeof *av);
+        int k = 0;
+        av[k++] = (char *) up_exe; av[k++] = (char *) "--new"; av[k++] = (char *) tmp_main;
+        for (int i = 2; i < argc; i++) if (strcmp(argv[i], "--no-build")) av[k++] = argv[i];
+        execv(up_exe, av);
+        nob_log(ERROR, "cannot run %s: %s", up_exe, strerror(errno));
+        return 1;
+#endif
+    }
 
     cmd_append(&cmd, executable_path);
     if (!cmd_run(&cmd)) return 1;

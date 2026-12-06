@@ -300,6 +300,8 @@ static void restart_begin(void) {
     if (!server_stop_for_restart()) {
         ng_atomic_store(&restart_armed, false);
         fprintf(stderr, "restart: not running or already stopping\n");
+        status_refusals++;
+        snprintf(status_refusal, sizeof status_refusal, "the relay was not running or already stopping");
         status_write("serving");
         return;
     }

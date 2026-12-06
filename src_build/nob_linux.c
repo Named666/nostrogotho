@@ -312,10 +312,16 @@ int main(void)
         if (!vendor_objects(objdir, CORE_VENDOR, COUNT(CORE_VENDOR), false, &objs)) return 1;
         if (!vendor_objects(objdir, US_VENDOR, COUNT(US_VENDOR), false, &objs)) return 1;
         if (!bearssl_lib(objdir, &objs)) return 1;
-        link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"main%s", suffix));
+        /* NG_MAIN_OUT: link the relay to this path instead (./nob upgrade builds
+         * to a temporary file and renames it over the running binary). */
+        const char *main_out = getenv("NG_MAIN_OUT");
+        if (!main_out || !*main_out) main_out = nob_temp_sprintf(BUILD_FOLDER"main%s", suffix);
+        link_start(&cmd, main_out);
         nob_da_append_many(&cmd, objs.items, objs.count);
         nob_cmd_append(&cmd, "-lpthread", "-lm", "-ldl");
-        if (!link_run(&cmd, nob_temp_sprintf(BUILD_FOLDER"main%s", suffix), &objs)) return 1;
+        if (!link_run(&cmd, main_out, &objs)) return 1;
+        const char *main_only = getenv("NG_MAIN_ONLY");
+        if (main_only && !strcmp(main_only, "1")) return 0;      /* the tools are not needed to upgrade */
     }
 
     /* tools: ngws benchmark server and the ngload load generator */
