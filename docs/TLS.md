@@ -10,7 +10,9 @@ Code: `src/net/ngws/ngws_tls.c` (server TLS), `src/net/ngws/ngws_handover.c`
 (freeze, save, restore), `relay_core_conn_save` / `relay_core_on_restore`
 (subscriptions, plugin state), `server_stop_for_restart` and
 `server_handover_env` in `src/core/backend_ngws.c`. Tests:
-tests/test_tls.py, tests/test_zdr_live.py, tests/test_zdr.py.
+tests/test_tls.py, tests/test_zdr_live.py, tests/test_zdr.py,
+tests/test_zdr_services.py (a push mirror and the NIP-05 verifier busy
+across two restarts).
 
 ## 1. Requirements, questioned
 
@@ -93,10 +95,13 @@ an incoming close_notify or alert closes the connection.
 
 ```
 SIGUSR2 -> watcher: preflight child "exe --check-config <same args>" (fail: log, keep serving)
+ plugins  plugin threads stop while clients are still served (the NIP-05 verifier
+          finishes a lookup in flight)
  freeze   every loop: stop accepting (listeners stay open), pause reading every socket;
           wait for non-portable sockets (TLS handshake, closing, NIP-86 reply pending)
           up to NG_STOP_GRACE_MS, then close them
- commit   stop segment import, acquire, projector; wait until the workers are idle
+ commit   stop segment import, acquire (mirror pushers hand their settled cursors to
+          the writer), projector; wait until the workers are idle
           (no queued job, no query in flight); stop the writer (last COMMIT, last OKs);
           stop the workers (last broadcasts into each loop's outbox)
  save     each loop: flush its outbox into the sockets' buffers, write every socket into

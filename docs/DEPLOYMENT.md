@@ -246,8 +246,9 @@ which the kernel refuses.) What happens, in order, in the one process:
    in the middle of a TLS handshake, closing, or waiting for a NIP-86 reply
    gets up to `NG_STOP_GRACE_MS` (default 1000) to finish; log
    `restart: freezing connections`.
-3. **Commit.** Plugin stop hooks run first (the NIP-05 verifier joins and
-   prints its counters). Background jobs stop: the acquire/mirror thread
+3. **Commit.** (Plugin stop hooks run before step 2, while clients are
+   still served: the NIP-05 verifier finishes a lookup in flight, up to
+   its 5 s timeout, and prints its counters.) Background jobs stop: the acquire/mirror thread
    hands each settled push cursor to the writer as a job. The queued
    queries finish, the writer commits the cursors and whatever else it has
    and sends those OKs, and the workers deliver the last events to the
@@ -311,7 +312,8 @@ the pause.
 tests/test_zdr_live.py restarts three times under ws and wss subscribers
 and publishers (every event OK'd once, every subscriber gets every event),
 with 12 MB unsent to slow readers, half frames, half TLS records and a TLS
-handshake spanning the restart.
+handshake spanning the restart. tests/test_zdr_services.py does the same
+with a push mirror forwarding every event and a NIP-05 lookup in flight.
 
 **systemd socket activation** also works, and makes even a crash restart
 hitless for new connections, because systemd, not the relay, owns the

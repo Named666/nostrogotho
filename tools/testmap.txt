@@ -10,7 +10,7 @@ src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr
 src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
 src/*/relay_wire.*        ctest:test_relay_wire overload nips tricks
 src/*/ws_proto.*          ctest:test_ws_proto ws_conformance
-src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86 zdr tls zdr_live
+src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86 zdr tls zdr_live zdr_services
 src/*/ng_config.*         ctest:test_config_parse config reload mirror
 src/*/ratelimit.*         ctest:test_ratelimit config reload nip86
 src/*/ring.*              ctest:test_ring segment
@@ -32,9 +32,9 @@ src/*/relay_core.*        nips core qcache sub_release consistency query_offload
 src/*/relay_conn.*        nips sub_release overload
 src/*/relay_body.*        nips qcache sub_release overload
 src/*/ngb_*               nips overload durability consistency handoff tricks query_offload nip86 mirror zdr_live
-src/*/backend_ngws.c      metrics overload nips handoff rebind nip86 zdr mirror zdr_live
+src/*/backend_ngws.c      metrics overload nips handoff rebind nip86 zdr mirror zdr_live zdr_services
 src/*/projector.*         projections follow_list interest_share
-src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch nip05 mirror
+src/*/acquire*            acquire acquire_bad acquire_targeted acquire_hinted acquire_tls acquire_repair fetch nip05 mirror zdr_services
 src/*/pushq.*             ctest:test_pushq mirror
 tests/fakeup.py           acquire_targeted acquire_hinted acquire_tls fetch interest_share rebind sub_release mirror
 src/*/main.c              config reload backup export rebind nip_registry zdr zdr_live
@@ -51,7 +51,7 @@ src/nips/nip_registry.*   nip_registry nips
 NIPS.md                   nip_registry
 src/*/keyset.*            ctest:test_keyset nip86
 src/nips/nip01.*          nip_compat nips core
-src/nips/*                nips core zdr_live
+src/nips/*                nips core zdr_live zdr_services
 src/*/event_tags.*        ctest:test_json_util ctest:test_nip40 nips core
 src_build/*               core
 tests/test_*.py           SELF

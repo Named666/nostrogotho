@@ -685,12 +685,20 @@ static void sleep_ms(long ms) { struct timespec ts = { ms / 1000, (ms % 1000) * 
  * finish loses at most the connections it holds, never a commit). */
 bool server_stop_for_restart(void) {
     ngws_server_t *s = __atomic_load_n(&srv, __ATOMIC_ACQUIRE);
-    if (!s || !ngws_server_freeze(s)) return false;
+    if (!s) return false;
+    /* Plugin threads first, while every connection is still served: a NIP-05
+     * lookup in flight (up to its 5 s timeout) finishes without pausing
+     * clients, and its writer job still completes. A kind 0 queued after
+     * this is answered "queued" and checked when the client publishes it
+     * again (the queue is memory only). */
+    pthread_mutex_lock(&stop_mu);
+    nip_plugins_stop();
+    pthread_mutex_unlock(&stop_mu);
+    if (!ngws_server_freeze(s)) return false;
     pthread_mutex_lock(&stop_mu);
     long grace = env_int("NG_STOP_GRACE_MS", 1000);
     fprintf(stderr, "restart: freezing connections (handshakes and HTTP get %ld ms)\n", grace);
     for (long t = 0; !ngws_server_frozen(s) && t < grace + 2000; t += 2) sleep_ms(2);
-    nip_plugins_stop();         /* the NIP-05 verifier: its last writer job still completes */
     segment_import_stop();
     acquire_stop();
     projector_stop();

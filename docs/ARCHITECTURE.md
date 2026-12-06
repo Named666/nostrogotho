@@ -225,10 +225,11 @@ ngws_handover.c; one process the whole time):
 ```
 SIGUSR2 -> handler sets a flag
 watcher: preflight child "exe --check-config <same args>"           (fail: log, keep serving)
+ plugins nip_plugins_stop (NIP-05 verifier) while clients are still served
  freeze  ngws_server_freeze: loops stop accepting (listeners kept), pause reading
          every socket; non-portable ones (TLS handshake, closing, NIP-86 reply
          pending) get NG_STOP_GRACE_MS, then are closed
- commit  nip_plugins_stop (NIP-05 verifier), segment import, acquire_stop (force-
+ commit  segment import, acquire_stop (force-
          persists each settled push cursor as a writer job), projector stop;
          ngb_workers_idle(); writer stops (last COMMIT + OKs, those cursor jobs);
          workers stop (last broadcasts into the outboxes)
