@@ -67,9 +67,13 @@ NIP-11 `supported_nips` is generated from one table in the code
 relay key, NIP-43 with `nip43 = 1`, NIP-77 with `sync_enabled = 1`, NIP-86
 while its API is active; NIP-50 drops out with `search = 0` and 17 / 42 / 59
 with `nip42 = 0`. NIP-91 AND filters (`"&t": [...]`) follow open PR #2252.
-NIPs 03, 05, 15, 22 and 28 are handled (their events are stored and
+NIPs 03, 15, 22 and 28 are handled (their events are stored and
 queryable) but not advertised, because NIP-11 says client-side NIPs should
-not be. The full table, generated from the same code, is in
+not be (15 and 22 are now the Marketplace and Comment NIPs; their old
+meanings, EOSE and `created_at` limits, are NIP-01 and NIP-11 `limitation`).
+NIP-05 is an opt-in write policy, nostr-rs-relay's `verified_users`
+(`verified_users_mode = passive | enabled`, off by default); 5 is advertised
+only in `enabled` mode, when it constrains who may publish. The full table, generated from the same code, is in
 [NIPS.md](NIPS.md#current-nip-support-generated-from-the-code); per-NIP
 details and the reasoning are in [NOSTR_COMPATABILITY.md](NOSTR_COMPATABILITY.md).
 NIP-26 delegation is not supported (deprecated).

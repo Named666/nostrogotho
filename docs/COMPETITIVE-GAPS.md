@@ -64,7 +64,7 @@ Legend: ✔ built in, ◐ partial / opt-in / plugin, – no.
 | config hot reload | ✔ `config_reload = 1` | ✔ | n/a | – | ✔ | ✔ | – | ✔ | ✔ | – |
 | upstream mirroring | ✔ acquire (pull, cursors, NIP-65 hints, NIP-77 repair) | ✔ stream / router / sync | ◐ | – | ◐ peering | – | – | – | ◐ import | – |
 | permessage-deflate | – | ✔ | ◐ (fasthttp) | ✔ | – | – | – | – | ✔ | – |
-| NIP-05 / pay-to-relay | – | – | ◐ | ✔ | ✔ | – | – | – | – | ✔ NIP-05 |
+| NIP-05 / pay-to-relay | ◐ NIP-05 verified users (opt-in, new; same keys as nostr-rs-relay), no pay-to-relay | – | ◐ | ✔ | ✔ | – | – | – | – | ✔ NIP-05 |
 | Windows | stub (WSL2) + BearSSL | – | ✔ (Go) | ✔ | ✔ | ✔ | ✔ | Android | ✔ | ✔ |
 
 n/t = not tested here. Ditto (Deno/TS, Postgres, NIP-50, NIP-77 verified live
@@ -191,7 +191,8 @@ same as strfry.
 |---|---|---|
 | NIP-86 management API | khatru, chorus, Citrine (nostream: own admin API only¹) | M, **done** 2026-12-05 (branch `nip86`) |
 | Blossom / NIP-96 media | khatru, chorus, haven | L (separate service) |
-| NIP-05 verified writers, pay-to-relay | nostr-rs-relay, nostream, nestjs | M |
+| NIP-05 verified writers | nostr-rs-relay, nostream, nestjs | M, **done** 2026-12-05 (branch `nips1`, opt-in `verified_users_mode`) |
+| pay-to-relay | nostr-rs-relay, nostream, nestjs | M |
 | native Windows relay (uSockets libuv backend) | Go/Rust relays | L |
 | `created_at` beyond 2^31 / negative | none of the tested relays accept all | XS (policy) |
 | NIP-29 subgroups, LiveKit; NIP-43 roles / claims | – | M |

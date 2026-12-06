@@ -100,6 +100,7 @@ build.
 | relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
 | nips/nip_plugin, nip01, nip_registry | the plugin interface + registry, the core NIP-01 rules, the NIP table (number, title, spec URL, when NIP-11 lists it; `--nips-markdown` prints it for NIPS.md) | plugin table (constructors); NIP table (static) | – |
 | **nips** (`src/nips`, plugins) | | | |
+| nip05 | NIP-05 verified users (opt-in write policy): admission from a hash snapshot (`accept_publish`), a verifier thread (`start` / `stop` plugin hooks) that looks names up through the host's HTTPS service (`nip_plugin_https`, backed by `core/https_service.c` over `net/https_get.c` on the BearSSL client) and records results through writer jobs | records: keyset behind a rwlock, persisted in the `mgmt` table (list `nip05`); candidate queue (256) | kind 0 nip05 → record |
 | nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 / 86 | one NIP each, through the plugin hooks (NIP-86 also uses `ip_blocked`, `commit_check` and `http_match` / `http_serve`: the core never names a NIP) | own per-connection slots; nip86: the management lists (keysets behind one rwlock, `mgmt` table) | hooks |
 | *backend (in `src/core`)* | | | |
 | backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |

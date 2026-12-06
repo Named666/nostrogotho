@@ -27,7 +27,7 @@ decision: NOSTR_COMPATABILITY.md "NIP support decisions".
 | [01](https://github.com/nostr-protocol/nips/blob/master/01.md) | Basic protocol flow description | yes |  |
 | [02](https://github.com/nostr-protocol/nips/blob/master/02.md) | Follow List | yes | kind 3 is replaceable: the newest list per author replaces the older ones |
 | [03](https://github.com/nostr-protocol/nips/blob/master/03.md) | OpenTimestamps Attestations for Events | no | kind 1040 stored and queryable by #e / #k; proofs are not verified (clients verify). Client-side, unrecommended |
-| [05](https://github.com/nostr-protocol/nips/blob/master/05.md) | Mapping Nostr keys to DNS-based internet identifiers | no | no relay-side requirement; kind 0 nip05 fields are stored as published. Client-side |
+| [05](https://github.com/nostr-protocol/nips/blob/master/05.md) | Mapping Nostr keys to DNS-based internet identifiers | when verified_users_mode = enabled (default disabled) | client-side NIP with no relay requirement, so advertised only while the opt-in verified-users policy (nostr-rs-relay's verified_users) gates writes; otherwise kind 0 nip05 fields are stored as published |
 | [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event Deletion Request | yes |  |
 | [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay Information Document | yes |  |
 | [12](https://github.com/nostr-protocol/nips/blob/master/12.md) | Generic Tag Queries | yes | moved to NIP-01: #<letter> filters on all 52 single-letter tags |

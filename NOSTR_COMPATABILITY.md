@@ -67,7 +67,7 @@ advertised"). Sources, pinned:
 |---|---|---|---|---|---|
 | 02 Follow List | relays SHOULD delete past follow lists | yes: kind 3 is replaceable (NIP-01), equal `created_at` keeps the lowest id | **yes** (new) | relay-side requirement; nostr-rs-relay and strfry list it | `test_nip_compat.py nip02` |
 | 03 OpenTimestamps | kind 1040, `e` + `k` tags; unrecommended | yes: stored, queryable by `#e` / `#k`; proofs are not verified | no | no relay requirement in 03.md; verifying needs Bitcoin block headers (not a relay job); nostr-rs-relay does not support it (README unchecked) | `nip03` |
-| 05 DNS identifiers | `/.well-known/nostr.json` mapping | kind 0 stored as published | no | 05.md defines no relay behavior. nostr-rs-relay's "NIP-05" is `verified_users`, a write policy (only authors whose nip05 verifies may publish) and it does not advertise 5. That is a write-policy feature; the owner deferred policy plugins (t74u item 2), so it is not built now (see Open items) | – |
+| 05 DNS identifiers | `/.well-known/nostr.json` mapping; "final optional"; local part `a-z0-9-_.`; defines no relay behavior | yes, as an opt-in write policy: nostr-rs-relay's `verified_users` (see "NIP-05 verified users" below). Off by default: kind 0 stored as published | **only while `verified_users_mode = enabled`** | 05.md has no relay requirement, so nostr-rs-relay, strfry and khatru do not list 5 (nostr-rs-relay claims it in its README only). The owner asked for 05, so the policy is built; it is the one case where 05 changes what the relay accepts, which is the test for advertising (a client learns "this relay only takes verified authors"). `passive` and `disabled` do not advertise it (no write constraint) | `test_nip05.c`, `test_nip05.py`, `test_nip_registry.py` |
 | 12 Generic Tag Queries | "Moved to NIP-01" | yes: `#<letter>` on all 52 letters (default `tag_index_letters = *`) | **yes** (new) | same meaning as NIP-01; nostr-rs-relay lists it, older clients look for it | `nip12` |
 | 15 | now **Nostr Marketplace** (client-side, unrecommended) | the old NIP-15 (EOSE) is NIP-01 EOSE: yes | no | listing 15 today names the marketplace NIP, a client-side NIP; nostr-rs-relay's 15 is the old EOSE meaning | `nip15_eose` |
 | 16 Event Treatment | "Moved to NIP-01" | yes | yes | unchanged | `nip16` |
@@ -79,6 +79,31 @@ advertised"). Sources, pinned:
 
 Also changed while auditing: `max_content_length` now counts Unicode
 characters as 11.md defines it (it counted bytes).
+
+### NIP-15 and NIP-22: the numbers were reused
+
+The owner's list says 15 and 22 because nostr-rs-relay lists them. Those
+numbers meant something else when nostr-rs-relay chose them, and the nips
+repository has since reused them:
+
+| | old meaning (what nostr-rs-relay means) | text at `7b2b4633` (2026-12-02) |
+|---|---|---|
+| NIP-15 | "End of Stored Events Notice" (`EOSE`), later folded into NIP-01 | **Nostr Marketplace**: stalls, products, auctions (kinds 30017-30020, 1021, 1022, ...); `unrecommended`, client-side |
+| NIP-22 | "Event `created_at` Limits" (reject events too far in the past or future), later folded into NIP-01 / NIP-11 | **Comment**: kind 1111 threaded comments with `K` / `E` / `A` / `I` tags; client-side |
+
+Both behaviors the owner meant are supported, under their current homes, and
+tested: EOSE after the stored events of every REQ (NIP-01; `nip15_eose`) and
+`created_at_lower_limit` / `created_at_upper_limit`, enforced and published in
+NIP-11 `limitation` (`nip22_created_at`). The new meanings put no requirement
+on a relay, and the relay serves kind 1111 and the marketplace kinds like any
+others (`#K` / `#E` / `#A` / `#I` filters work: `nip12`). **Decision: 15 and 22
+are not listed in `supported_nips`.** Listing them would tell a client that
+reads the current NIP-15 / NIP-22 that the relay offers a marketplace or comment
+service, and 11.md says client-side NIPs should not be advertised; nostr-rs-relay
+lists them only because its list predates the renumbering. If parity of the
+raw list with nostr-rs-relay is wanted anyway, it is a one-word change per row
+in `src/nips/nip_registry.c` (`NIP_WHEN_NEVER` to `NIP_WHEN_ALWAYS`); the docs
+table and the tests follow the registry.
 
 ---
 
@@ -111,7 +136,7 @@ once. Empty string fields are omitted (11.md: "Any field may be omitted").
 | `limitation.min_pow_difficulty` | `min_pow_difficulty` | 0 |
 | `limitation.auth_required` | always `false`: AUTH is never required before every action (only for DMs, gift wraps, protected events, private groups) | false |
 | `limitation.payment_required` | always `false` (no pay-to-relay) | false |
-| `limitation.restricted_writes` | `members_only` (NIP-43), a NIP-86 pubkey or kind allow list, or `min_pow_difficulty > 0` (11.md names PoW as such a condition) | false |
+| `limitation.restricted_writes` | `members_only` (NIP-43), a NIP-86 pubkey or kind allow list, `verified_users_mode = enabled` (NIP-05), or `min_pow_difficulty > 0` (11.md names PoW as such a condition) | false |
 | `limitation.created_at_lower_limit` | `created_at_lower_limit` seconds; **omitted when 0** (off), since a 0 would read as "now only" | omitted |
 | `limitation.created_at_upper_limit` | `created_at_upper_limit` seconds; omitted when 0 | 900 |
 | `limitation.default_limit` | `default_limit` | 500 |
@@ -429,6 +454,113 @@ These follow chorus `MANAGEMENT.md`, khatru `nip86.go` and haven `nip86.go`:
 - Booleans are `true`.
 - Clients that send no `payload` tag (allowed by plain NIP-98) are refused, because NIP-86
   requires the tag.
+
+---
+
+## NIP-05 — verified users (opt-in write policy)
+
+**Reference:** [05.md @ 7b2b4633](https://github.com/nostr-protocol/nips/blob/7b2b4633a305db26e8356bb5454a6c190ad6083e/05.md) (last change `999f9bf`; `18b948a` made lowercase names and keys explicit) · **Model:** nostr-rs-relay `dbf922f`, `src/nip05.rs`, `src/db.rs`, `config.toml` `[verified_users]`, `docs/user-verification-nip05.md` · **Implementation:** `src/nips/nip05.c`, `src/net/https_get.c`, `src/core/https_service.c`
+
+NIP-05 maps `name@domain` to a pubkey for clients; it says nothing about
+relays. nostr-rs-relay turned it into a write policy, and so does this relay,
+as nostr-rs-relay's own design document describes it. **Off by default.**
+
+| nostr-rs-relay (`[verified_users]`) | here (`nostrogotho.conf`) | default |
+|---|---|---|
+| `mode = "disabled" / "passive" / "enabled"` | `verified_users_mode` | `disabled` |
+| `domain_whitelist` (TOML list) | `verified_users_domain_whitelist` (comma or space separated) | empty |
+| `domain_blacklist` | `verified_users_domain_blacklist` | empty |
+| `verify_expiration = "1 week"` | `verified_users_verify_expiration` (`1 week`, `24 hours`, `90 s`, plain seconds) | 1 week |
+| `verify_update_frequency = "24 hours"` | `verified_users_verify_update_frequency` | 24 hours |
+| `max_consecutive_failures = 20` | `verified_users_max_consecutive_failures` | 20 |
+| (system roots) | `verified_users_tls_ca_file`; `verified_users_connect_to` and `verified_users_allow_private` are for tests and local proxies | system bundle, off, off |
+
+A config translator maps the first six one to one (a TOML list becomes a
+comma-separated string). All are startup-only.
+
+**Semantics, as nostr-rs-relay:**
+
+- `disabled` does nothing. `passive` checks the nip05 of kind 0 events and
+  records successes, and never rejects anything. `enabled` accepts an event
+  only from an author with a current record: a success no older than
+  `verify_expiration`, on a domain the lists still allow. Every kind is gated.
+- The domain lists: when a whitelist is set a domain must be on it (the
+  blacklist is then ignored); otherwise it must not be on the blacklist. A
+  domain on neither list is allowed. The lists apply when a candidate is
+  queued, at every re-check, and at admission (a record on a domain that has
+  since been disallowed stops admitting).
+- A candidate is a kind 0 event whose content has a `nip05` field naming a
+  valid identifier, from an author without a current record, or with a
+  different name than the record's and newer than the event it came from.
+  Candidates are never stored. The verifier looks up
+  `https://<domain>/.well-known/nostr.json?name=<local>`; the pubkey must be
+  the value under `names.<local>`. A success creates the record (name, the kind
+  0 `created_at`, `last_success = now`); a document that does not name the
+  author, a failed lookup or a malformed document creates nothing.
+- Re-verification: the record whose last check (success or failure) is oldest,
+  and older than
+  `verify_update_frequency` is checked next, at most one re-check a second.
+  Success: `last_success = now`, failures reset. The domain answers but no
+  longer names the author: the record is dropped at once. The lookup fails (or
+  the domain is now disallowed): failures + 1 and `last_failure = now`, and a
+  record already at `max_consecutive_failures` is dropped.
+- Candidate lookups are rate limited to four a second (so at most five lookups a second with the re-check), the queue holds 256
+  authors (the newest metadata per author wins) and drops the rest, so a flood
+  of kind 0 events cannot make the relay hammer other servers.
+
+**Where this differs from nostr-rs-relay, on purpose:**
+
+- nostr-rs-relay stores the kind 0 event itself once its check succeeds. Here
+  the first publish of the kind 0 is answered `OK false "restricted: NIP-05 check
+  of name@domain queued; publish this event again in a moment"`; the same signed
+  event is accepted once the record exists (the id is not remembered after a
+  rejection). This keeps the verifier off the write path: it only creates
+  records, through the one writer, and never has to inject someone else's
+  signed event.
+- One record per author, replaced as soon as the new name verifies (nostr-rs-relay
+  keeps the old one valid until it expires). A name has one owner: when another
+  author verifies the same name, the earlier author's record is removed.
+- In `enabled` mode nostr-rs-relay's writer rejects every event of an author
+  without a valid record before it forwards kind 0 events to its verifier
+  (`src/db.rs`: the `nip05_enabled` check precedes `metadata_tx.send`), so at
+  that commit a first-time author's kind 0 never reaches the verifier. Here the
+  kind 0 is exactly how an author gets in, as the design document describes.
+- The operator (`relay_pubkey`), the relay's own key and NIP-86 allowed authors
+  and admins are exempt from the gate.
+- `local@domain` is checked tighter (no IP literals, no ports, no
+  credentials, local part `a-z0-9-_.` only as 05.md says) and a lookup refuses
+  redirects and private addresses, because the name is chosen by a stranger.
+
+**Reasons** (`OK false`): `restricted: NIP-05 verification needed to publish; publish a kind 0 with a nip05 first`
+(no record), `restricted: NIP-05 check of ... queued; ...` / `... verifier is busy; try again later`,
+`restricted: your NIP-05 verification expired; ...`, `blocked: the NIP-05 domain ... is not allowed on this relay`.
+
+**The lookup** (`src/net/https_get.c`, on the BearSSL client of `acquire_tls.c`,
+one blocking request on the verifier's own thread, never an I/O loop): the
+certificate chain and name are verified; HTTP/1.0 with `Connection: close` (no
+chunked bodies); only status 200 counts, a redirect is a failed lookup; 5 s
+for connect, handshake and response together; the body is capped at 1 MiB (and
+the headers at 8 KiB); a host that resolves to a loopback, private, link-local,
+CGNAT, multicast or unspecified address is refused unless
+`verified_users_allow_private = 1`. Name resolution (`getaddrinfo`) is not
+covered by the 5 s, which is why it runs on its own thread. The trust anchors
+are shared with `acquire` (one store, loaded once); if `acquire_tls_insecure`
+is on, verified users refuse to start rather than check names without
+certificates. If the CA bundle cannot be loaded the relay does not start in
+`passive` or `enabled`.
+
+**State and durability.** Records are rows of the `mgmt` table (list `nip05`,
+key = pubkey, value = `name event_created last_success last_failure failures`),
+written only by writer jobs (`relay_core_submit_job`): one job per verifier
+step, inside the writer's batch transaction under `synchronous = FULL`, so
+batching is the writer's. Memory (a keyset behind a rwlock) changes only
+after the COMMIT is durable; the verifier waits for it. Records are loaded at
+startup. Admission is one hash lookup under a read lock: O(1), no I/O.
+
+**Not done:** re-checking at the writer (`commit_check`): an expiry or domain
+change that lands while an event is queued is not caught; kind 0 events of
+other authors are not annotated with verification in query results (nostr-rs-relay
+does not either).
 
 ---
 
