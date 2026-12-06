@@ -202,7 +202,10 @@ which the kernel refuses.) What happens, in order, in the one process:
    away") and up to `NG_STOP_GRACE_MS` (default 1000) to answer; whoever has
    not answered is cut. Clients reconnect, through nginx as usual, and
    resubscribe.
-4. **Commit and close.** The writer commits what it has queued, the workers
+4. **Commit and close.** Plugin stop hooks run first (the NIP-05 verifier
+   joins and prints its counters). The acquire/mirror thread stops and
+   hands each settled push cursor to the writer as a job. The writer
+   commits those cursors and whatever else it has queued, the workers
    drain and the database connection is closed (SQLite folds the WAL into
    the file when the last connection closes). Nothing is acknowledged after this point.
 5. **Exec.** The same pid executes the binary, passing the listening sockets
@@ -233,8 +236,12 @@ client sees a clean close (1001) and reconnects.
   check makes that safe, an OK'd event is never lost or stored twice).
   tests/test_zdr.py publishes through three restarts and checks this.
 - Subscriptions, rate-limit buckets, the query cache and the NIP-86 replay
-  window are in memory and start empty. Clients resubscribe themselves.
+  window are in memory and start empty (expected: a retry of the same
+  NIP-98 event is processed again, not served from the cache). Clients
+  resubscribe themselves. tests/test_nip86.py.
 - A NIP-86 request whose reply was still pending is cut; a client retries.
+- The NIP-05 verifier thread is stopped and started again; verification
+  records are durable. tests/test_nip05.py.
 - Changing `--port` (or the bind address) is not handed over: the new
   image binds the port itself and the log says so.
 - If the new binary passes the check but fails after the exec (a database

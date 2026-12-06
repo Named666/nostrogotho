@@ -2,7 +2,8 @@
 signing: every method, the auth / request negative cases, and the effects
 (admission, banned events gone from REQ / COUNT / search / live, blocked IPs
 refused and swept, NIP-11 changes, NIP-43 claims and roles) surviving a
-SIGKILL restart. Spec: NIP-86 / NIP-43 @62d5fed, NIP-98 @ae0fd96."""
+SIGKILL restart. SIGUSR2 empties the in-memory NIP-98 replay ring (expected).
+Spec: NIP-86 / NIP-43 @62d5fed, NIP-98 @ae0fd96."""
 import base64, hashlib, json, os, signal, socket, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, summary, until
@@ -542,7 +543,30 @@ def main():
     w = WS(r.port)
     m = w.publish(eve.ev("still banned after restart"))
     check("10084 ban list survives SIGKILL restart", m and m[2] is False and "10084" in (m[3] or ""), m)
-    r.stop()
+
+    # The NIP-98 replay ring is in memory and starts empty after a restart
+    # (docs/DEPLOYMENT.md). A retry of the same event after SIGUSR2 is
+    # processed again, so it sees mutations made after the exec; a retry
+    # before the exec is served from the cache and would not.
+    body = json.dumps({"method": "listbannedpubkeys", "params": []}).encode()
+    authz = auth_header(body, nonce=False)
+    st1, doc1, _ = rpc(r, "listbannedpubkeys", body=body, authz=authz)
+    st2, doc2, _ = rpc(r, "listbannedpubkeys", body=body, authz=authz)
+    check("listbannedpubkeys retry is served from the replay cache",
+          st1 == 200 and st2 == 200 and doc1 == doc2 and isinstance(doc1.get("result"), list), (st1, st2, doc1, doc2))
+    pid0 = r.p.pid
+    nlisten = r.logtext().count("listening on :")
+    os.kill(r.p.pid, signal.SIGUSR2)
+    until(lambda: r.logtext().count("listening on :") > nlisten, 40)
+    check("USR2: same pid after the exec", r.p.pid == pid0 and r.p.poll() is None, (r.p.pid, pid0, r.p.poll()))
+    check("NIP-11 still lists 86 after USR2", 86 in nip11(r)[1].get("supported_nips", []), nip11(r)[1].get("supported_nips"))
+    fresh = Key()
+    ok_ban, _ = ok(r, "banpubkey", [fresh.pk, "usr2-replay"])
+    check("USR2 prep: a new ban after the exec took", ok_ban)
+    st3, doc3, _ = rpc(r, "listbannedpubkeys", body=body, authz=authz)
+    names = [x.get("pubkey") for x in (doc3.get("result") or [])] if isinstance(doc3, dict) else []
+    check("USR2: the same NIP-98 event is processed again (the replay ring was empty)",
+          st3 == 200 and fresh.pk in names, (st3, names, doc3))
 
     r.stop()
     return summary()

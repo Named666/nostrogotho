@@ -6,10 +6,11 @@ certificate for the real domain name, e.g. good.example). No real domain is
 contacted. Sections: enforced flow (queue, retry, other kinds, liars, failed
 lookups, redirects, oversize and malformed documents, restart), domain
 lists, passive and disabled modes, NIP-11, re-verification and withdrawal,
-a stalled lookup, and the private-address refusal."""
-import http.server, json, os, shutil, ssl, subprocess, sys, tempfile, threading, time
+a stalled lookup, the private-address refusal, and SIGUSR2 running the
+verifier start/stop hooks."""
+import http.server, json, os, shutil, signal, ssl, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ngtest import Key, WS, Relay, check, summary
+from ngtest import Key, WS, Relay, check, summary, until
 
 if not shutil.which("openssl"):
     print("SKIP: openssl not found"); sys.exit(0)
@@ -287,4 +288,32 @@ p = subprocess.run([BIN, "--port", "0", "--db", os.path.join(D, "x.sqlite"), "--
                    capture_output=True, text=True, timeout=30)
 out = p.stdout + p.stderr
 check("an unreadable CA file refuses to start", p.returncode != 0 and "nip05" in out, (p.returncode, out[-300:]))
+
+# ---- SIGUSR2: the verifier stop hook runs, then start loads the records --------
+r = Relay(conf()); w = WS(r.port)
+ok, _ = publish_until(w, meta(alice, "alice@good.example", now))
+check("USR2 prep: alice is verified", ok)
+m = w.publish(alice.ev("before usr2", 1, [], ca=now + 40))
+check("USR2 prep: verified kind 1 accepted", m and m[2], m)
+pid0 = r.p.pid
+nlisten = r.logtext().count("listening on :")
+n_stop = r.logtext().count("nip05: queued=")
+n_load = r.logtext().count("nip05: verified users enabled")
+w.close()
+os.kill(r.p.pid, signal.SIGUSR2)
+until(lambda: r.logtext().count("listening on :") > nlisten, 40)
+log = r.logtext()
+check("USR2: same pid after the exec", r.p.pid == pid0 and r.p.poll() is None, (r.p.pid, pid0, r.p.poll()))
+i_stop, i_exec = log.find("nip05: queued="), log.find("restart: exec")
+check("USR2: the NIP-05 stop hook ran before the exec",
+      log.count("nip05: queued=") > n_stop and 0 <= i_stop < i_exec, log[-600:])
+check("USR2: the new image loaded the verification records",
+      log.count("nip05: verified users enabled") > n_load, log[-600:])
+w = WS(r.port)
+m = w.publish(alice.ev("after usr2", 1, [], ca=now + 41))
+check("USR2: a verified author is still accepted (record is durable)", m and m[2], m)
+m = w.publish(bob.ev("stranger after usr2", 1, [], ca=now + 41))
+check("USR2: an unverified author is still restricted", m and not m[2], m)
+w.close(); r.stop()
+
 summary()

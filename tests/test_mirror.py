@@ -9,7 +9,8 @@ filters (authors / kinds / #t); NIP-70 protected and ephemeral events never
 pushed; A <-> B push loops stay bounded; an AUTH-required upstream with and
 without `auth`; a large backlog catch-up with a bounded window and bounded
 memory; a seq the database hands out again (replaceable update) is still
-pushed; pull lines; /metrics; config errors."""
+pushed; pull lines; /metrics; SIGUSR2 flushes the push cursor and resumes with no
+loss; config errors."""
 import json, os, re, signal, sqlite3, subprocess, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, check, free_port, summary, until
@@ -323,6 +324,48 @@ msg = refused(f"mirror = {U.url} push {{\"kinds\":[1],\"limit\":5}}\n")
 check("limit in a mirror filter: refused", "do not apply" in msg, msg[-200:])
 msg = refused("mirror = http://x push\n")
 check("non-ws URL: refused", "started" not in msg, msg[-200:])
+
+# ---- 13. SIGUSR2: the acquire thread stops, the cursor is flushed, no loss ----
+# Distinct from §3 (SIGKILL, then a new process): this is the exec-in-place
+# path (docs/DEPLOYMENT.md "Restart without dropping clients"). acquire_stop
+# force-persists each settled push cursor as a writer job, the writer commits
+# it before the database closes, and the new image resumes from that cursor.
+Uz = Upstream()
+Z = Relay(FAST + f"mirror = {Uz.url} push\n")
+pid0 = Z.p.pid
+nlisten = Z.logtext().count("listening on :")
+batchz = evs(k1, 40, "usr2")
+publish(Z, batchz)
+wantz = {e["id"] for e in batchz}
+until(lambda: Uz.seen, 15, ok=lambda s: wantz <= s)
+until(lambda: metric(Z, "mirror_lag", Uz.url), 5, ok=lambda v: v == 0)
+seen_before = set(Uz.seen)
+n_ans = len(Uz.answers)
+os.kill(Z.p.pid, signal.SIGUSR2)
+until(lambda: Z.logtext().count("listening on :") > nlisten, 40)
+log = Z.logtext()
+check("USR2: same pid after the exec", Z.p.pid == pid0 and Z.p.poll() is None, (Z.p.pid, pid0, Z.p.poll()))
+i_cur, i_exec = log.find("mirror: " + Uz.url), log.find("restart: exec")
+check("USR2: acquire_stop printed the push cursor before the exec",
+      i_cur >= 0 and "cursor=" in log[i_cur:i_cur + 200] and 0 <= i_cur < i_exec,
+      log[max(0, i_cur):i_cur + 200] if i_cur >= 0 else log[-400:])
+time.sleep(1.0)
+extra = Uz.answers[n_ans:]
+resent = [a for a in extra if a[0] in seen_before]
+check("USR2 after lag=0: already-acked events are not resent (cursor was durable)", not resent, f"{len(resent)} resent of {len(seen_before)}")
+con = sqlite3.connect(Z.db, timeout=5)
+row = con.execute("SELECT fc.since_checkpoint, (SELECT max(seq) FROM event) FROM fetch_cursor fc "
+                  "JOIN relay_source rs ON rs.relay_id = fc.relay_id "
+                  "WHERE fc.stream_id = 'push' AND rs.canonical_url = ?", (Uz.url,)).fetchone()
+con.close()
+check("USR2: the push cursor in the database has caught up to the head seq",
+      row and row[0] == row[1] and row[1] > 0, row)
+after = evs(k2, 20, "after usr2")
+publish(Z, after)
+got = until(lambda: Uz.seen, 15, ok=lambda s: {e["id"] for e in after} <= s)
+check("USR2: events published after the exec are mirrored", {e["id"] for e in after} <= got,
+      f"{len({e['id'] for e in after} & got)}/20")
+Z.stop(); Uz.stop()
 
 for u in (U, U2, Ua, Ut, Uau, Uno, Um, Us, Up): u.stop()
 sys.exit(summary())

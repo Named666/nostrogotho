@@ -221,7 +221,10 @@ SIGUSR2 -> handler sets a flag
 watcher thread: preflight child "exe --check-config <same args>"   (fail: log, keep serving)
               -> server_stop_for_restart: loops dup() each listening fd, close their copies,
                  queue Close(1001) on every WebSocket, 1 s grace timer
-loops end -> writer drains + commits -> workers drain -> relay_core_shutdown
+loops end -> nip_plugins_stop (NIP-05 verifier) -> acquire_stop
+             (force-persist each settled push cursor as a writer job)
+          -> writer drains those jobs + commits -> workers drain
+          -> relay_core_shutdown
           -> storage deinit (connection closed, flock released) -> cleanup()
 main: setenv NG_LISTEN_PID/NG_LISTEN_FDS, execv(exe_path, argv)       (same pid)
 new image: flock the database, open, migrate, adopt the fds (usockets
@@ -237,6 +240,9 @@ Invariants:
 | listening never refused | the kernel keeps the sockets: a `dup` survives the loops' close and the exec, so connections complete their handshake and queue in the accept backlog until the new image accepts. SO_REUSEPORT with two processes (strfry) was rejected: closing a listener resets the connections still queued on it. |
 | a crash anywhere recovers | SIGKILL before the exec: sockets die with the process, the next start replays the WAL (tests/test_zdr.py B kills at seven points). After the exec it is the same as any crash. |
 | SIGTERM wins | `terminating` is checked before the exec. |
+| mirror push cursors survive the exec | `acquire_stop` force-persists each settled cursor; the writer commits it before the database closes. tests/test_mirror.py (SIGUSR2). |
+| NIP-05 verifier stops and starts | plugin `stop` runs before the writer; `start` runs in the new image; records are in the `mgmt` table. tests/test_nip05.py. |
+| NIP-86 replay ring starts empty | in memory, as expected; lists and bans are durable. tests/test_nip86.py. |
 
 What was cut, and why:
 
