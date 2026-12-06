@@ -77,7 +77,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
 | **Cost** (RAM, disk, VPS size) | [F] strfry's LMDB uses 3.4x our disk per event. [S] Most relays run on small VPSes, so disk and RAM set the monthly bill. | 340 B/event; one binary; SQLite file |
 | **Spam / abuse** | [F] 108 of 263 nostr-rs-relay relays restrict writes, and the WoT relays (haven, wot-relay) are ~14% of all relays. [F] Before this task, one client sending #r-miss REQs added 290 ms to every user's live delivery on our relay. strfry has no per-IP limits without a plugin. | PoW, GCRA rate limits per IP and per pubkey, in-process plugins, and now fair query scheduling. Missing: an external write-policy plugin compatible with strfry's protocol (P1). |
 | **Moderation** | [F] 32% advertise NIP-86 (all of haven, 80% of khatru). | NIP-86, all 32 methods (2026-12-05, branch `nip86`): runtime bans and allow lists for pubkeys, events, kinds and IPs, NIP-11 name/description/icon, NIP-43 claims and roles, and a NIP-56 report queue. Changes are durable before the reply |
-| **Sync / backfill** | [F] 87% of strfry relays advertise NIP-77 negentropy. strfry router and stream setups are common. | NIP-77 server (off by default); acquire (pull, cursors, NIP-77 repair). Missing: push mirroring. |
+| **Sync / backfill** | [F] 87% of strfry relays advertise NIP-77 negentropy. strfry router and stream setups are common. | NIP-77 server (off by default); acquire (pull, cursors, NIP-77 repair); push mirroring with a durable per-upstream cursor (`mirror`, branch `mirror1`). |
 | **Migration risk** | [S] An operator will not switch unless the switch can be undone in one command. | `--export/--import` in strfry JSONL format, both directions (done) |
 | **Paid relays** | [F] only 3% require payment, but nostream relays are half paid (17/36) | NIP-43 membership; no payment flow |
 | **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary. Missing: config hot reload. |
@@ -113,7 +113,7 @@ already unhappy. In order:
   1. The strfry write-policy plugin protocol: JSON lines over stdin/stdout, as used by relay.tools. Already planned P1; estimated effort [E]: M, 2–3 days.
   2. A `strfry.conf` → `nostrogotho.conf` translator. It must switch on NIP-77 for migrants, because 87% of strfry relays advertise it and their peers sync against them. NIP-77 stays off by default for new installs, which is the hard constraint.
   3. Import of a strfry export, which is already done.
-  4. Push mirroring ("stream up"). Estimated effort [E]: M. Without it, strfry router setups can't switch.
+  4. Push mirroring ("stream up"): **done** (branch `mirror1`, local): `mirror = <url> push|pull|both [auth] [filter]`, at-least-once with a durable cursor, unlike strfry stream (memory cursor) and blastr (fire and forget). Remaining: hot reload of mirror lines.
 - **Risk [S]:** strfry operators are the most technical. Benchmarks will be checked; publish only what we can reproduce (BENCHMARKS.md).
 
 ### W3. Catch nostream's end of life (2026-12-31): a small, timely segment [F + S]
@@ -149,7 +149,7 @@ already unhappy. In order:
 | 1 | nostr-rs-relay importer + config translator (W1) | biggest unhappy segment, cheapest migration | S (2–4 d) | their schema versions 0.8–0.10 need fixtures |
 | 2 | nostream migration guide (W3) | hard deadline 2026-12-31 | XS (1 d) | small segment |
 | 3 | strfry plugin protocol + conf translator (W2) | largest segment; plugins are their moderation | M (3–5 d) | IPC off the writer thread, timeouts, fail-open/closed choice |
-| 4 | push mirroring (strfry stream up / router) | unblocks strfry sync topologies | M | |
+| ✔ | push mirroring (strfry stream up / router) | unblocks strfry sync topologies | M | **done** (branch `mirror1`, local): durable cursor, OK-aware retries, AUTH, /metrics |
 | 5 | config hot reload | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
 | 6 | cost-based per-IP query budget (FAIRNESS.md future) | turns fair into fair and cheap for the operator | S–M | NAT false positives; needs evidence first |
 | 7 | idle memory per connection 605 → ~300 B | the one benchmark strfry wins | M | |

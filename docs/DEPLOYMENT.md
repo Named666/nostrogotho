@@ -116,6 +116,46 @@ bans (ban_file re-read) apply at once; storage, thread, budget and index
 settings wait for a restart, and the log says so. An invalid file is
 rejected whole and the running config stays (tests/test_reload.py).
 
+## Mirroring (push to / pull from other relays)
+
+Replaces strfry `stream` / `router` and haven's blastr. One `mirror` line
+per upstream in nostrogotho.conf (at most 16; a change needs a restart):
+
+```ini
+# everything stored from now on, to a public relay
+mirror = wss://relay.example.com push
+# upload the whole history once, then keep up; only some kinds
+mirror = wss://archive.example.org push from=start {"kinds":[0,1,3,10002]}
+# a team relay that requires NIP-42 AUTH: push and pull one topic
+relay_secret_key_file = /etc/nostrogotho/relay.key
+mirror = wss://team.example.net both auth {"#t":["nostrogotho"]}
+metrics = 1
+```
+
+- Delivery is at least once per upstream. The relay keeps a durable cursor
+  per push upstream; a restart, crash or outage resumes from it, so nothing
+  stored is lost and at most a window of 256 events is sent twice (the
+  upstream answers `duplicate:`).
+- Watch it in `/metrics`: `nostrogotho_mirror_lag{url="…"}` (events stored
+  here that upstream has not acknowledged; it grows while the upstream is
+  down or refusing), `_rejected_total` (refused for good: blocked, invalid,
+  pow …; skipped), `_retried_total` (rate-limited, error, auth-required),
+  `_reconnects_total`, `_connected`. The shutdown log prints one
+  `mirror: <url> cursor=… sent=… ok=…` line per upstream.
+- A lag that grows while connected usually means `auth-required:` (add `auth`
+  and a `relay_secret_key_file`; the log says so once) or a rate limit at the
+  upstream (retries back off up to `acquire_reconnect_max_ms`).
+- Two relays mirroring each other (`push` both ways) converge; each event is
+  echoed back once and answered `duplicate:`. With `both` on both sides, what
+  one pulled from the other is not pushed back.
+- Not mirrored: ephemeral events (never stored) and NIP-70 protected events.
+- Outbound TLS is the relay's own BearSSL client, verified against
+  `acquire_tls_ca_file` (default: the system bundle); nginx stays in front for
+  inbound TLS only. `wss://` needs a host name, not an IP address.
+- Reconnect and per-connection budgets are the acquire ones
+  (`acquire_reconnect_*`, `acquire_queue_max`, `acquire_max_bytes_per_sec`);
+  `acquire = 1` is not needed.
+
 ## Shutdown and restart
 
 SIGTERM or SIGINT stops intake and closes sessions; events already OK'd are

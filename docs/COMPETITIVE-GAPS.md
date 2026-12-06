@@ -61,7 +61,7 @@ Legend: ✔ built in, ◐ partial / opt-in / plugin, – no.
 | Prometheus metrics | ✔ `/metrics` (opt-in, new) | ✔ `/metrics` | – | ✔ | ◐ OTel | ✔ ext | – | – | – | – |
 | export / import JSONL | ✔ `--export` / `--import` (strfry format, new) | ✔ export/import/compact | – | – | – | ✔ | – | ◐ | ✔ `--import` | – |
 | config hot reload | – | ✔ | n/a | – | ✔ | ✔ | – | ✔ | ✔ | – |
-| upstream mirroring | ✔ acquire (pull, cursors, NIP-65 hints, NIP-77 repair) | ✔ stream / router / sync | ◐ | – | ◐ peering | – | – | – | ◐ import | – |
+| upstream mirroring | ✔ acquire (pull, cursors, NIP-65 hints, NIP-77 repair); `mirror` push / pull / both with durable cursors, OK-aware retry, NIP-42 AUTH | ✔ stream / router / sync | ◐ | – | ◐ peering | – | – | – | ◐ import | – |
 | permessage-deflate | – | ✔ | ◐ (fasthttp) | ✔ | – | – | – | – | ✔ | – |
 | NIP-05 / pay-to-relay | – | – | ◐ | ✔ | ✔ | – | – | – | – | ✔ NIP-05 |
 | Windows | stub (WSL2) + BearSSL | – | ✔ (Go) | ✔ | ✔ | ✔ | ✔ | Android | ✔ | ✔ |
@@ -181,7 +181,7 @@ same as strfry.
 | `--export` / `--import` JSONL (migrate from / to strfry, nostr-rs-relay) | strfry, rnostr, gnost | S-M | **done 531668c** (strfry format both ways; import while serving through admission) |
 | config reload without restart (bans, rate limits, NIP-11 fields) | strfry, rnostr, nostream, gnost | M (1-2 d: SIGHUP, re-validate, swap read-mostly structs) | open |
 | permessage-deflate (bandwidth for mobile clients) | strfry, nostr-rs-relay, gnost | M-L (2-4 d in ngws: per-connection zlib-free inflate/deflate is a new vendored dep or an in-tree deflate; memory per connection) | open, needs owner decision (no new deps) |
-| push mirroring (stream up / router) | strfry | M (acquire is pull only) | open |
+| push mirroring (stream up / router) | strfry, haven (blastr) | M | **done** (branch `mirror1`): durable per-upstream cursor (strfry's stream loses what is stored while down), OK false handling, AUTH, per-upstream /metrics; hot reload of mirror lines open |
 | container image | strfry, nostr-rs-relay, nostream, khatru apps | S | **done** (`Dockerfile`, podman-verified, docs/DEPLOYMENT.md) |
 
 ### P2: nice to have
