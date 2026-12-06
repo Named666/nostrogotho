@@ -203,8 +203,10 @@ publish(S, se)
 allb = {e["id"] for e in re_ + se}
 check("both <-> both: union", allb <= until(lambda: ids_on(R), 15, ok=lambda s: allb <= s) and
       allb <= until(lambda: ids_on(S), 15, ok=lambda s: allb <= s))
-time.sleep(1.5)
-sk = metric(R, "mirror_skipped_total", S.url) + metric(S, "mirror_skipped_total", R.url)
+# ASan is slower: wait for the pusher to scan the peer's rows rather than
+# assuming 1.5 s is enough for the skip counters to move.
+sk = until(lambda: metric(R, "mirror_skipped_total", S.url) + metric(S, "mirror_skipped_total", R.url),
+           15, ok=lambda v: v > 0)
 check("both <-> both: events pulled from the peer are skipped, not echoed", sk > 0, sk)
 R.stop(); S.stop()
 
