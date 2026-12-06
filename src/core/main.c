@@ -5,6 +5,7 @@
 #include <string.h>
 #include <limits.h>
 
+#include "nips/nip_registry.h"
 #include "ng_config.h"
 #include "crypto.h"
 #include "server.h"
@@ -306,6 +307,18 @@ static void cleanup(void) {
     crypto_deinit();
 }
 
+/* --nips-markdown: the NIP registry as the Markdown table NIPS.md holds
+ * between its "nips-registry" markers (tests/test_nip_registry.py compares
+ * them). */
+static void print_nips_markdown(void) {
+    size_t n;
+    const nip_info_t *rows = nip_registry(&n);
+    printf("| NIP | Title | In NIP-11 supported_nips | Notes |\n|---|---|---|---|\n");
+    for (size_t i = 0; i < n; i++)
+        printf("| [%02d](%s) | %s | %s | %s |\n", rows[i].nip, rows[i].url, rows[i].title,
+               nip_when_text(rows[i].when), rows[i].note);
+}
+
 int main(int argc, const char **argv) {
     const char *db_path = getenv("DATABASE_URL");
     const char *service_url = getenv("SERVICE_URL");
@@ -365,6 +378,9 @@ int main(int argc, const char **argv) {
             seg_shard = argv[++i];
         } else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) {
             seg_expect = argv[++i];
+        } else if (strcmp(argv[i], "--nips-markdown") == 0) {
+            print_nips_markdown();
+            return 0;
         } else if (strcmp(argv[i], "--help") == 0) {
             printf("Usage: %s [-database path] [-port num] [-service-url url] [--debug] [--help]\n", argv[0]);
             printf("  -database path                 SQLite database (default: ./nostrogotho.sqlite)\n");
@@ -386,6 +402,7 @@ int main(int argc, const char **argv) {
                    "                                 one read snapshot, also while a relay serves it), then exit\n");
             printf("  --import file                  Ingest a JSONL event file (\"-\" = stdin; strfry export format)\n"
                    "                                 while serving, through the normal admission path\n");
+            printf("  --nips-markdown                The NIP table (registry, as in NIPS.md), then exit\n");
             printf("  --help       Show this help message\n");
             return 0;
         } else {

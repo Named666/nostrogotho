@@ -35,6 +35,7 @@ struct aq_tls {
 static br_x509_trust_anchor *tas;
 static size_t n_tas, cap_tas;
 static bool insecure;
+static int refs;                                 /* aq_tls_init calls not yet matched by an aq_tls_cleanup */
 
 /* ------------------------------------------------------- insecure X.509 -- */
 static void xi_start_chain(const br_x509_class **ctx, const char *server_name) {
@@ -191,10 +192,19 @@ const char *aq_tls_default_ca(void) {
 }
 
 bool aq_tls_init(const char *ca_file, bool insec) {
+    if (refs > 0) {                              /* a second user (acquire, NIP-05): one trust store, loaded once */
+        if (insec != insecure) {
+            fprintf(stderr, "tls: another module already set up TLS %s verification; not mixing it\n", insecure ? "without" : "with");
+            return false;
+        }
+        refs++;
+        return true;
+    }
     insecure = insec;
     if (insecure) {
         fprintf(stderr, "acquire: WARNING acquire_tls_insecure = 1: upstream certificates and names are NOT "
                         "verified (tests only)\n");
+        refs = 1;
         return true;
     }
     const char *path = ca_file && *ca_file ? ca_file : aq_tls_default_ca();
@@ -208,10 +218,15 @@ bool aq_tls_init(const char *ca_file, bool insec) {
         return false;
     }
     fprintf(stderr, "acquire: %zu trust anchors from %s\n", n_tas, path);
+    refs = 1;
     return true;
 }
 
+bool aq_tls_is_insecure(void) { return refs > 0 && insecure; }
+
 void aq_tls_cleanup(void) {
+    if (refs > 1) { refs--; return; }
+    refs = 0;
     for (size_t i = 0; i < n_tas; i++) ta_free(&tas[i]);
     free(tas); tas = NULL; n_tas = cap_tas = 0;
 }

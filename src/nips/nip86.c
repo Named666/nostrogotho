@@ -219,7 +219,8 @@ static bool mem_apply(const char *list, const char *key, const char *value) {
 
 static void load_row(const char *list, const char *key, const char *value, void *arg) {
     (void) arg;
-    if (list && key && value && !mem_apply(list, key, value))
+    if (!list || (list_index(list) < 0 && strcmp(list, L_INFO))) return;     /* another module's rows (nip05) */
+    if (key && value && !mem_apply(list, key, value))
         fprintf(stderr, "nip86: ignoring stored row %s/%s\n", list, key);
 }
 

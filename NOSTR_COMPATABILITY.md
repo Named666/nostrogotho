@@ -8,8 +8,10 @@
 > (threads, HTTP / NIP-11 serving) and `src/storage/` (`storage_sqlite.c`,
 > `storage_write.c`, `storage_read.c`, `storage_query.c`). The current
 > as-built map is [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
-> Each NIP is audited by comparing `src/nips/nip<X>.c` against the reference
-> specification in `thirdparty/nips/<X>.md`.
+> Each NIP is audited by comparing the code against the official text in
+> https://github.com/nostr-protocol/nips (pinned for the 2026-12-05 audit at
+> `7b2b4633`, 2026-12-02). Older sections linked a local `thirdparty/nips/`
+> copy that no longer exists; their links now point to the official repo.
 >
 > **2026-09-03 audit:** NIP-16 and NIP-33 were consolidated into `nip01.c`
 > (both specs are `final mandatory` "Moved to NIP-01"); NIP-40 and NIP-45 were
@@ -31,64 +33,153 @@
 
 ## Summary Table
 
-| NIP | Title | Status | Kind(s) registered | Wired into server |
-| --- | ----- | ------ | ------------------ | ----------------- |
-| [01](thirdparty/nips/01.md) | Basic Protocol Flow | ✅ Complete | dispatcher core + NIP-16/33 | ✅ |
-| [09](thirdparty/nips/09.md) | Event Deletion Request | ✅ Complete | `5` | ✅ |
-| [11](thirdparty/nips/11.md) | Relay Information Document | ✅ Complete | HTTP document | ✅ |
-| [13](thirdparty/nips/13.md) | Proof of Work | ✅ Complete | (via NIP-01) | ✅ |
-| [16](thirdparty/nips/16.md) | Event Treatment | ✅ Complete (→ NIP-01) | `0, 3, 10000-19999` | ✅ |
-| [17](thirdparty/nips/17.md) | Private Direct Messages | ✅ Complete | gating only + `auth` hint | ✅ |
-| [26](thirdparty/nips/26.md) | Delegated Event Signing | ❌ Removed (deprecated NIP) | — | — |
-| [33](thirdparty/nips/33.md) | Parameterized Replaceable Events | ✅ Complete (→ NIP-01) | `30000-39999` | ✅ |
-| [40](thirdparty/nips/40.md) | Expiration Timestamp | ✅ Complete | — | ✅ |
-| [42](thirdparty/nips/42.md) | Client Authentication | ✅ Complete | `22242` (auth) | ✅ |
-| [45](thirdparty/nips/45.md) | Event Counts | ✅ Complete | — | ✅ |
-| [62](thirdparty/nips/62.md) | Request to Vanish | ✅ Complete | `62` | ✅ |
-| [67](thirdparty/nips/67.md) | EOSE Completeness Hint | ❌ Removed (EOSE is exactly `["EOSE",sub]`) | — | — |
-| [86](https://github.com/nostr-protocol/nips/blob/62d5feddb1a12f4d454af3890af5253e7292f1d2/86.md) | Relay Management API | ✅ Complete (all 32 methods; claims and roles with NIP-43) | HTTP JSON-RPC (NIP-98 auth) | ✅ |
+The list of NIPs, their titles, spec links and when each one appears in NIP-11
+`supported_nips` is generated from the code: see
+[NIPS.md "Current NIP support"](NIPS.md#current-nip-support-generated-from-the-code)
+(`src/nips/nip_registry.c`, checked by `tests/test_nip_registry.py`). This
+document keeps the per-NIP details and the reasoning behind each decision.
 
+---
+
+## NIP support decisions (2026-12-05)
+
+The owner asked for parity with nostr-rs-relay on NIPs 02, 03, 05, 12, 15, 20,
+22, 28 and 91. "Support" below means the relay behaves as the current text
+requires; "advertised" means the number is in NIP-11 `supported_nips`, which
+11.md limits to relay-side NIPs ("Client-side NIPs SHOULD NOT be
+advertised"). Sources, pinned:
+
+- nips repo `7b2b4633` (2026-12-02): [README](https://github.com/nostr-protocol/nips/blob/7b2b4633a305db26e8356bb5454a6c190ad6083e/README.md),
+  the NN.md files (last change of each: 01 `98b57cf`, 02 `46f8e95`, 03 `5491bd5`,
+  05 `999f9bf`, 11 `999f9bf`, 12/16/20 `37f6cbb`, 15 `396c584`, 22 `13664fb`,
+  28 `999f9bf`, 33 `ca3c52e`).
+- NIP-91: merged as [#1365](https://github.com/nostr-protocol/nips/pull/1365) (`7ec4271`, 2026-03-03),
+  reverted the same day (`c0398b4`), reopened as [#2252](https://github.com/nostr-protocol/nips/pull/2252)
+  (open; implemented text: head `b93bda29`).
+- nostr-rs-relay `dbf922f` (0.10.0, 2026-11-20): NIP-11 `supported_nips` =
+  `[1, 2, 9, 11, 12, 15, 16, 20, 22, 33, 40]` + 42 when AUTH is on
+  (`src/info.rs`); its README checklist adds 05, 28 and 91 (not in NIP-11).
+- strfry `4cd3cf6`: `[1, 2, 4, 9, 11, 28, 40, 59, 70]` + 42 / 45 / 77 when on
+  (`src/apps/relay/RelayWebsocket.cpp`). khatru `9f99b98`: `[1, 11, 40, 42, 70, 86]`
+  (`relay.go`); haven inherits khatru's list.
+
+| NIP | Current text | Supported | Advertised | Evidence and decision | Tests |
+|---|---|---|---|---|---|
+| 02 Follow List | relays SHOULD delete past follow lists | yes: kind 3 is replaceable (NIP-01), equal `created_at` keeps the lowest id | **yes** (new) | relay-side requirement; nostr-rs-relay and strfry list it | `test_nip_compat.py nip02` |
+| 03 OpenTimestamps | kind 1040, `e` + `k` tags; unrecommended | yes: stored, queryable by `#e` / `#k`; proofs are not verified | no | no relay requirement in 03.md; verifying needs Bitcoin block headers (not a relay job); nostr-rs-relay does not support it (README unchecked) | `nip03` |
+| 05 DNS identifiers | `/.well-known/nostr.json` mapping; "final optional"; local part `a-z0-9-_.`; defines no relay behavior | yes, as an opt-in write policy: nostr-rs-relay's `verified_users` (see "NIP-05 verified users" below). Off by default: kind 0 stored as published | **only while `verified_users_mode = enabled`** | 05.md has no relay requirement, so nostr-rs-relay, strfry and khatru do not list 5 (nostr-rs-relay claims it in its README only). The owner asked for 05, so the policy is built; it is the one case where 05 changes what the relay accepts, which is the test for advertising (a client learns "this relay only takes verified authors"). `passive` and `disabled` do not advertise it (no write constraint) | `test_nip05.c`, `test_nip05.py`, `test_nip_registry.py` |
+| 12 Generic Tag Queries | "Moved to NIP-01" | yes: `#<letter>` on all 52 letters (default `tag_index_letters = *`) | **yes** (new) | same meaning as NIP-01; nostr-rs-relay lists it, older clients look for it | `nip12` |
+| 15 | now **Nostr Marketplace** (client-side, unrecommended) | the old NIP-15 (EOSE) is NIP-01 EOSE: yes | no | listing 15 today names the marketplace NIP, a client-side NIP; nostr-rs-relay's 15 is the old EOSE meaning | `nip15_eose` |
+| 16 Event Treatment | "Moved to NIP-01" | yes | yes | unchanged | `nip16` |
+| 20 Command Results | "Moved to NIP-01" | yes: OK with the NIP-01 prefixes (`duplicate:`, `invalid:`, ...; a superseded replaceable gets strfry's `replaced: have newer event`) | **yes** (new) | same meaning as NIP-01 | `nip20` |
+| 22 | now **Comment** (kind 1111, client-side) | old NIP-22 (`created_at` limits): yes, `created_at_lower_limit` (default 0 = off) and `created_at_upper_limit` (default 900 s), refused with `invalid: created_at is out of the acceptable range`, both in NIP-11 `limitation`. Comments: `#K` / `#E` / `#A` / `#I` filters work | no | listing 22 today names the comment NIP, which puts no requirement on relays | `nip22_created_at`, `nip12` |
+| 28 Public Chat | kinds 40-44; "imposing no additional requirements on relays"; unrecommended | yes: all stored and queryable; every kind 41 is kept | no | 28.md says relays need nothing; "Only the most recent kind 41 per `e` tag value MAY be available" is a permission, and pruning by `e` alone would let anyone evict a channel owner's metadata, so nothing is pruned (clients take the newest kind 41 by the creator) | `nip28` |
+| 33 Addressable | "Renamed ... and moved to NIP-01" | yes | yes | unchanged | `nip33` |
+| 91 AND filters | open PR #2252 | yes (see "NIP-91" below) | **yes** (new) | the PR lists nostr-rs-relay, nostr.land, netstr and others as implementations; nostr-rs-relay spells it `#t&` and keeps one operator per letter; we implement the PR's `&t` and accept `#t&` too | `test_json_util.c`, `nip91` |
+
+Also changed while auditing: `max_content_length` now counts Unicode
+characters as 11.md defines it (it counted bytes).
+
+### NIP-15 and NIP-22: the numbers were reused
+
+The owner's list says 15 and 22 because nostr-rs-relay lists them. Those
+numbers meant something else when nostr-rs-relay chose them, and the nips
+repository has since reused them:
+
+| | old meaning (what nostr-rs-relay means) | text at `7b2b4633` (2026-12-02) |
+|---|---|---|
+| NIP-15 | "End of Stored Events Notice" (`EOSE`), later folded into NIP-01 | **Nostr Marketplace**: stalls, products, auctions (kinds 30017-30020, 1021, 1022, ...); `unrecommended`, client-side |
+| NIP-22 | "Event `created_at` Limits" (reject events too far in the past or future), later folded into NIP-01 / NIP-11 | **Comment**: kind 1111 threaded comments with `K` / `E` / `A` / `I` tags; client-side |
+
+Both behaviors the owner meant are supported, under their current homes, and
+tested: EOSE after the stored events of every REQ (NIP-01; `nip15_eose`) and
+`created_at_lower_limit` / `created_at_upper_limit`, enforced and published in
+NIP-11 `limitation` (`nip22_created_at`). The new meanings put no requirement
+on a relay, and the relay serves kind 1111 and the marketplace kinds like any
+others (`#K` / `#E` / `#A` / `#I` filters work: `nip12`). **Decision: 15 and 22
+are not listed in `supported_nips`.** Listing them would tell a client that
+reads the current NIP-15 / NIP-22 that the relay offers a marketplace or comment
+service, and 11.md says client-side NIPs should not be advertised; nostr-rs-relay
+lists them only because its list predates the renumbering. If parity of the
+raw list with nostr-rs-relay is wanted anyway, it is a one-word change per row
+in `src/nips/nip_registry.c` (`NIP_WHEN_NEVER` to `NIP_WHEN_ALWAYS`); the docs
+table and the tests follow the registry.
 
 ---
 
 ## NIP-11 — Relay Information Document
 
-**Reference:** `thirdparty/nips/11.md` · **Implementation:** `src/nips/nip11.c`
+**Reference:** [11.md @ 7b2b4633](https://github.com/nostr-protocol/nips/blob/7b2b4633a305db26e8356bb5454a6c190ad6083e/11.md) (last change `999f9bf`) · **Implementation:** `src/nips/nip11.c` (document), `src/nips/nip_registry.c` (`supported_nips`), `src/core/backend_ngws.c` `on_http` (HTTP)
 
-### What is implemented ✅
+Rendered per request from the running config, so a config reload shows at
+once. Empty string fields are omitted (11.md: "Any field may be omitted").
 
-- **`name`** — `"nostrogotho"`.
-- **`supported_nips` advertisement** — `[1, 9, 11, 13, 16, 17, 26, 33, 40, 42, 45, 62]`,
-  matching the NIPs actually wired into the server.
-- **`limitation` block** — built from the real runtime constants passed in via
-  `nip11_configure()` during `server_configure()`: `max_message_length` (5242880),
-  `max_subscriptions` (20), `max_filters` (10), `max_subid_length` (100),
-  `max_event_tags` (100), `max_content_length` (16384), `max_limit` (500),
-  `default_limit` (500), `created_at_lower_limit` / `created_at_upper_limit`
-  (emitted only when non-zero), `auth_required`.
-- **HTTP delivery** — `nostr_event_handler` in `server.c` serves the document
-  for HTTP requests with `Accept: application/nostr+json`, including the
-  `Access-Control-Allow-Origin: *` CORS header.
+| Field (11.md) | Rendered from | Default |
+|---|---|---|
+| `name` | NIP-86 `changerelayname`, else `relay_name` | `Nostrogotho Relay` (11.md: SHOULD be under 30 characters) |
+| `description` | NIP-86 `changerelaydescription`, else `relay_description` | `A Nostr DSHT Relay.` |
+| `banner` | `relay_banner` | omitted |
+| `icon` | NIP-86 `changerelayicon`, else `relay_icon` | omitted |
+| `pubkey` | `relay_pubkey` (64 lowercase hex, checked at load) | omitted |
+| `self` | `relay_self`, else the pubkey of `relay_secret_key_file` (they must match when both are set) | omitted |
+| `contact` | `relay_contact` (11.md: SHOULD be a URI such as `mailto:`) | omitted |
+| `supported_nips` | the registry rows whose condition holds, ascending | see NIPS.md |
+| `software` | `relay_software` (startup only) | `https://github.com/Named666/nostrogotho` (11.md: MUST be the project's homepage URL) |
+| `version` | `relay_version` (startup only) | `0.01` |
+| `terms_of_service` | `terms_of_service` | omitted |
+| `limitation.max_message_length` | `max_message_length` | 5242880 |
+| `limitation.max_subscriptions` | `max_subscriptions` | 100 |
+| `limitation.max_limit` | `max_limit` | 500 |
+| `limitation.max_subid_length` | `max_subid_length` | 100 |
+| `limitation.max_event_tags` | `max_event_tags` | 5000 |
+| `limitation.max_content_length` | `max_content_length`, counted in Unicode characters as 11.md defines it | 262144 |
+| `limitation.min_pow_difficulty` | `min_pow_difficulty` | 0 |
+| `limitation.auth_required` | always `false`: AUTH is never required before every action (only for DMs, gift wraps, protected events, private groups) | false |
+| `limitation.payment_required` | always `false` (no pay-to-relay) | false |
+| `limitation.restricted_writes` | `members_only` (NIP-43), a NIP-86 pubkey or kind allow list, `verified_users_mode = enabled` (NIP-05), or `min_pow_difficulty > 0` (11.md names PoW as such a condition) | false |
+| `limitation.created_at_lower_limit` | `created_at_lower_limit` seconds; **omitted when 0** (off), since a 0 would read as "now only" | omitted |
+| `limitation.created_at_upper_limit` | `created_at_upper_limit` seconds; omitted when 0 | 900 |
+| `limitation.default_limit` | `default_limit` | 500 |
+| `payments_url` | `payments_url` (for an external payment page) | omitted |
+| `fees` | not rendered: the relay has no payment support, so a fee schedule would be false | – |
 
-### Planned features
+Extensions (clients MUST ignore unknown fields): `limitation.max_filters` (an
+enforced limit; it was in 11.md until `611b635`, 2025-04). `privacy_policy`,
+`posting_policy`, `relay_countries`, `language_tags` and `tags` (config key
+`relay_tags`) were removed from 11.md in `b914aef` (2026-02-14); they are
+rendered only when an operator sets them, so a default document carries only
+spec fields. Checked against strfry, which still renders `privacy_policy`.
 
-- [ ] Populate optional metadata (`description`, `software`, `version`,
-      `contact`, admin `pubkey`) from configuration.
+HTTP: a request whose `Accept` header contains `application/nostr+json` gets
+the document with `Content-Type: application/nostr+json`; any other GET gets a
+short text line. Every response, including `OPTIONS` (204), carries
+`Access-Control-Allow-Origin: *`, `Access-Control-Allow-Headers: Authorization, *`
+and `Access-Control-Allow-Methods: GET, POST, OPTIONS`, as 11.md requires. A
+blocked IP gets 403.
+
+Defaults: the owner's suggestion (name, description, software URL, version)
+was applied as given. Nothing in 11.md or other relays conflicts: strfry,
+khatru and nostr-rs-relay all use a homepage URL for `software` and a free-form
+`version`.
+
+Tests: `tests/test_nips.py nip11` (defaults, CORS, default `supported_nips`,
+no removed fields by default, omitted lower limit), `tests/test_nip_compat.py
+nip22_created_at`, `tests/test_nip_registry.py`.
 
 ---
 
 ## NIP-17 — Private Direct Messages
 
-**Reference:** `thirdparty/nips/17.md` · **Implementation:** `src/nips/nip17.c`
+**Reference:** [17.md](https://github.com/nostr-protocol/nips/blob/master/17.md) · **Implementation:** `src/nips/nip17.c`
 
 ### What is implemented ✅
 
 - **Gift-wrap gating** — `nip17_can_deliver()` refuses to serve `kind 1059` and
   `kind 21059` events unless the connection is authenticated (NIP-42) as a
   pubkey `p`-tagged on the event.
-- **Enforced in both delivery paths** — used in `broadcast_event()` and
-  `query_sender()` in `server.c`, so gift-wrap metadata is only served to
-  participants.
+- **Enforced in both delivery paths** — the `can_deliver` hook runs for live
+  broadcasts and stored queries (`relay_core.c`), so gift-wrap metadata is
+  only served to participants.
 - **`kind 10050` inbox list** — stored as a replaceable event via the
   consolidated NIP-01 listener (10000–19999 range), which is all a relay needs.
 - **`auth` hint support** — unauthenticated `REQ`s targeting gift-wrap kinds
@@ -108,7 +199,7 @@
 
 ## NIP-45 — Event Counts
 
-**Reference:** `thirdparty/nips/45.md` · **Implementation:** `src/nips/nip45.c`
+**Reference:** [45.md](https://github.com/nostr-protocol/nips/blob/master/45.md) · **Implementation:** `src/nips/nip45.c`
 
 ### What is implemented ✅
 
@@ -121,18 +212,21 @@
   protocol formatting.
 - **Multiple filters are OR'd and aggregated** into a single count, per spec.
 
+- **HyperLogLog** — `hll` (256 registers, the spec's deterministic offset)
+  for single-tag COUNTs (`count_hll_offset`).
+- **Gating** — COUNT of DMs / gift wraps answers `CLOSED` with
+  `auth-required:` / `restricted:` unless the authenticated pubkey is the
+  author or the `p` recipient (NIP-17 `accept_query`).
+
 ### Planned features
 
-- [ ] Optional `approximate` probabilistic counting.
-- [ ] Optional HyperLogLog `hll` support with the deterministic `offset`.
-- [ ] `CLOSED` + `auth-required` / `restricted` gating for `COUNT` of protected
-  kinds.
+- [ ] Optional `approximate` flag (counts are exact today, so it is never set).
 
 ---
 
 ## NIP-62 — Request to Vanish
 
-**Reference:** `thirdparty/nips/62.md` · **Implementation:** `src/nips/nip62.c`
+**Reference:** [62.md](https://github.com/nostr-protocol/nips/blob/master/62.md) · **Implementation:** `src/nips/nip62.c`
 
 ### What is implemented ✅
 
@@ -151,22 +245,16 @@
   `"invalid: kind 62 requires at least one relay tag"` (spec: the tag list
   MUST include at least one `relay` value).
 
-### What is missing / partial 🟡
-
-- **NIP-59 gift-wrap cleanup** — the spec says relays SHOULD delete gift-wraps
-  that `p`-tagged the pubkey (deleting DMs received by the pubkey). Not
-  implemented: `delete_all_events_by_pubkey` only removes events **authored by**
-  the pubkey, not gift-wraps **received by** them.
-
-### Planned features
-
-- [ ] Gift-wrap (`1059` / `21059`) cleanup for `p`-tagged recipients on vanish.
+- **Gift-wrap cleanup** — kind 1059 events `p`-tagged to the vanishing
+  pubkey are deleted too (`storage_write.c` `VANISH_WRAPS` / memidx
+  `mem_delete_tagged`), and the vanish is kept in the durable `vanished`
+  table so re-broadcast copies are refused.
 
 ---
 
 ## NIP-67 — EOSE Completeness Hint
 
-**Reference:** `thirdparty/nips/67.md` · **Implementation:** `src/core/relay_core.c` (EOSE), `src/storage/storage_read.c` (the `more` probe)
+**Reference:** [67.md](https://github.com/nostr-protocol/nips/blob/master/67.md) · **Implementation:** `src/core/relay_core.c` (EOSE), `src/storage/storage_read.c` (the `more` probe)
 
 ### What is implemented ✅
 
@@ -379,6 +467,143 @@ These follow chorus `MANAGEMENT.md`, khatru `nip86.go` and haven `nip86.go`:
 
 ---
 
+## NIP-05 — verified users (opt-in write policy)
+
+**Reference:** [05.md @ 7b2b4633](https://github.com/nostr-protocol/nips/blob/7b2b4633a305db26e8356bb5454a6c190ad6083e/05.md) (last change `999f9bf`; `18b948a` made lowercase names and keys explicit) · **Model:** nostr-rs-relay `dbf922f`, `src/nip05.rs`, `src/db.rs`, `config.toml` `[verified_users]`, `docs/user-verification-nip05.md` · **Implementation:** `src/nips/nip05.c`, `src/net/https_get.c`, `src/core/https_service.c`
+
+NIP-05 maps `name@domain` to a pubkey for clients; it says nothing about
+relays. nostr-rs-relay turned it into a write policy, and so does this relay,
+as nostr-rs-relay's own design document describes it. **Off by default.**
+
+| nostr-rs-relay (`[verified_users]`) | here (`nostrogotho.conf`) | default |
+|---|---|---|
+| `mode = "disabled" / "passive" / "enabled"` | `verified_users_mode` | `disabled` |
+| `domain_whitelist` (TOML list) | `verified_users_domain_whitelist` (comma or space separated) | empty |
+| `domain_blacklist` | `verified_users_domain_blacklist` | empty |
+| `verify_expiration = "1 week"` | `verified_users_verify_expiration` (`1 week`, `24 hours`, `90 s`, plain seconds) | 1 week |
+| `verify_update_frequency = "24 hours"` | `verified_users_verify_update_frequency` | 24 hours |
+| `max_consecutive_failures = 20` | `verified_users_max_consecutive_failures` | 20 |
+| (system roots) | `verified_users_tls_ca_file`; `verified_users_connect_to` and `verified_users_allow_private` are for tests and local proxies | system bundle, off, off |
+
+A config translator maps the first six one to one (a TOML list becomes a
+comma-separated string). All are startup-only.
+
+**Semantics, as nostr-rs-relay:**
+
+- `disabled` does nothing. `passive` checks the nip05 of kind 0 events and
+  records successes, and never rejects anything. `enabled` accepts an event
+  only from an author with a current record: a success no older than
+  `verify_expiration`, on a domain the lists still allow. Every kind is gated.
+- The domain lists: when a whitelist is set a domain must be on it (the
+  blacklist is then ignored); otherwise it must not be on the blacklist. A
+  domain on neither list is allowed. The lists apply when a candidate is
+  queued, at every re-check, and at admission (a record on a domain that has
+  since been disallowed stops admitting).
+- A candidate is a kind 0 event whose content has a `nip05` field naming a
+  valid identifier, from an author without a current record, or with a
+  different name than the record's and newer than the event it came from.
+  Candidates are never stored. The verifier looks up
+  `https://<domain>/.well-known/nostr.json?name=<local>`; the pubkey must be
+  the value under `names.<local>`. A success creates the record (name, the kind
+  0 `created_at`, `last_success = now`); a document that does not name the
+  author, a failed lookup or a malformed document creates nothing.
+- Re-verification: the record whose last check (success or failure) is oldest,
+  and older than
+  `verify_update_frequency` is checked next, at most one re-check a second.
+  Success: `last_success = now`, failures reset. The domain answers but no
+  longer names the author: the record is dropped at once. The lookup fails (or
+  the domain is now disallowed): failures + 1 and `last_failure = now`, and a
+  record already at `max_consecutive_failures` is dropped.
+- Candidate lookups are rate limited to four a second (so at most five lookups a second with the re-check), the queue holds 256
+  authors (the newest metadata per author wins) and drops the rest, so a flood
+  of kind 0 events cannot make the relay hammer other servers.
+
+**Where this differs from nostr-rs-relay, on purpose:**
+
+- nostr-rs-relay stores the kind 0 event itself once its check succeeds. Here
+  the first publish of the kind 0 is answered `OK false "restricted: NIP-05 check
+  of name@domain queued; publish this event again in a moment"`; the same signed
+  event is accepted once the record exists (the id is not remembered after a
+  rejection). This keeps the verifier off the write path: it only creates
+  records, through the one writer, and never has to inject someone else's
+  signed event.
+- One record per author, replaced as soon as the new name verifies (nostr-rs-relay
+  keeps the old one valid until it expires). A name has one owner: when another
+  author verifies the same name, the earlier author's record is removed.
+- In `enabled` mode nostr-rs-relay's writer rejects every event of an author
+  without a valid record before it forwards kind 0 events to its verifier
+  (`src/db.rs`: the `nip05_enabled` check precedes `metadata_tx.send`), so at
+  that commit a first-time author's kind 0 never reaches the verifier. Here the
+  kind 0 is exactly how an author gets in, as the design document describes.
+- The operator (`relay_pubkey`), the relay's own key and NIP-86 allowed authors
+  and admins are exempt from the gate.
+- `local@domain` is checked tighter (no IP literals, no ports, no
+  credentials, local part `a-z0-9-_.` only as 05.md says) and a lookup refuses
+  redirects and private addresses, because the name is chosen by a stranger.
+
+**Reasons** (`OK false`): `restricted: NIP-05 verification needed to publish; publish a kind 0 with a nip05 first`
+(no record), `restricted: NIP-05 check of ... queued; ...` / `... verifier is busy; try again later`,
+`restricted: your NIP-05 verification expired; ...`, `blocked: the NIP-05 domain ... is not allowed on this relay`.
+
+**The lookup** (`src/net/https_get.c`, on the BearSSL client of `acquire_tls.c`,
+one blocking request on the verifier's own thread, never an I/O loop): the
+certificate chain and name are verified; HTTP/1.0 with `Connection: close` (no
+chunked bodies); only status 200 counts, a redirect is a failed lookup; 5 s
+for connect, handshake and response together; the body is capped at 1 MiB (and
+the headers at 8 KiB); a host that resolves to a loopback, private, link-local,
+CGNAT, multicast or unspecified address is refused unless
+`verified_users_allow_private = 1`. Name resolution (`getaddrinfo`) is not
+covered by the 5 s, which is why it runs on its own thread. The trust anchors
+are shared with `acquire` (one store, loaded once); if `acquire_tls_insecure`
+is on, verified users refuse to start rather than check names without
+certificates. If the CA bundle cannot be loaded the relay does not start in
+`passive` or `enabled`.
+
+**State and durability.** Records are rows of the `mgmt` table (list `nip05`,
+key = pubkey, value = `name event_created last_success last_failure failures`),
+written only by writer jobs (`relay_core_submit_job`): one job per verifier
+step, inside the writer's batch transaction under `synchronous = FULL`, so
+batching is the writer's. Memory (a keyset behind a rwlock) changes only
+after the COMMIT is durable; the verifier waits for it. Records are loaded at
+startup. Admission is one hash lookup under a read lock: O(1), no I/O.
+
+**Not done:** re-checking at the writer (`commit_check`): an expiry or domain
+change that lands while an event is queued is not caught; kind 0 events of
+other authors are not annotated with verification in query results (nostr-rs-relay
+does not either).
+
+---
+
+## NIP-91 — AND tag filters
+
+**Reference:** [PR #2252 @ b93bda29](https://github.com/nostr-protocol/nips/pull/2252) (open; the same text was merged as #1365 and reverted) · **Implementation:** `src/util/json_util.c` (`nip91_fold`)
+
+- `"&t": ["a", "b"]` matches events whose `t` tags include `a` **and** `b`.
+  Any single letter (a-z, A-Z) works; `&e` / `&p` values must be 64-char hex
+  like `#e` / `#p`.
+- "AND MUST take precedence over OR" and "Any tag value used in AND SHOULD be
+  ignored in OR": a value listed under `&t` is removed from `#t`; a `#t` left
+  empty imposes nothing. So `{"&t": ["meme", "cat"], "#t": ["meme", "cat",
+  "black", "white"]}` returns events with meme and cat and (black or white),
+  and the client-compatibility form `{"&t": [...], "#t": [same values]}` is
+  the plain AND. Relays without NIP-91 ignore `&t` and answer the `#t` OR,
+  which clients post-filter (the PR's rule for clients).
+- nostr-rs-relay's spelling `"#t&"` is accepted as `"&t"`.
+- At most 32 `&` values per filter (`CLOSED "error: too many & tag values in
+  one filter (at most 32)"`); an empty list is `invalid:`. The PR suggests a
+  NIP-11 `limitation` field for this but defines none, so none is rendered.
+- How: each `&` value becomes its own one-value tag condition. Conditions of a
+  filter already AND together everywhere (live matching, the in-memory tag
+  index, SQL, COUNT, the query cache), and the query drives from the
+  condition with the fewest postings and rechecks the rest, so there is no
+  new query code. Parse cost only applies to filters that use `&`.
+
+Tests: `tests/test_json_util.c` (fold cases, limits, malformed input),
+`tests/test_nip_compat.py nip91` (stored, COUNT, live, `&p`, both tag index
+modes).
+
+---
+
 ## Cross-cutting notes
 
 ### Consolidation record (2026-09-03)
@@ -391,15 +616,12 @@ These follow chorus `MANAGEMENT.md`, khatru `nip86.go` and haven `nip86.go`:
 - **NIP-40** — fully wired (accept + query paths); advertisement is honest.
 - **NIP-45** — `nip45_build_count_response` is the single COUNT formatter;
   storage returns the raw count via `out_count`.
-- **NIP-11** — document generated from `nip11_configure()` with real limits.
+- **NIP-11** — document rendered from the running config (`ng_cfg()`); `supported_nips` from the NIP registry (2026-12-05).
 
-### Target `supported_nips`
+### `supported_nips`
 
-Implemented (as advertised by `nip11.c`):
-
-```
-[1, 9, 11, 13, 16, 17, 26, 33, 40, 42, 45, 62]
-```
+Generated from `src/nips/nip_registry.c`; the table and the conditions are in
+[NIPS.md](NIPS.md#current-nip-support-generated-from-the-code).
 
 ### Shared theme: JSON escaping
 
@@ -412,7 +634,7 @@ source of truth for escaping) so all string fields are emitted correctly.
 ## References
 
 - Implementation headers: `src/nips/nip<X>.h`
-- Reference specs: `thirdparty/nips/<X>.md`
+- Reference specs: https://github.com/nostr-protocol/nips (`NN.md`); NIP-91: PR #2252
 - Storage: `src/storage/storage.h` (interface), `src/storage/storage_sqlite.c` (schema/lifecycle), `src/storage/storage_write.c`, `src/storage/storage_query.c` (filter -> SQL), `src/storage/storage_read.c`
 - Crypto (ID / signature / delegation / PoW): `src/util/crypto.c`, `src/util/crypto.h`
 - Server wiring: `src/server.c`, `src/core/main.c`

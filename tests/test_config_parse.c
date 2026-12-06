@@ -98,7 +98,9 @@ static void test_load(void) {
 
 static void test_limits_and_info(void) {
     ng_config_t c, d; ng_config_defaults(&c);
-    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 100 && !strcmp(c.info.name, "nostrogotho"));
+    CHECK(c.limits.max_event_tags == 5000 && c.limits.max_subscriptions == 100 && !strcmp(c.info.name, "Nostrogotho Relay") &&
+          !strcmp(c.info.description, "A Nostr DSHT Relay.") && !strcmp(c.info.version, "0.01") &&
+          !strcmp(c.info.software, "https://github.com/Named666/nostrogotho"));
     CHECK(ng_config_set(&c, "max_event_size", "256K") == NG_OK && c.limits.max_event_size == 256 << 10);
     CHECK(ng_config_set(&c, "max_filters", "65") == NG_E_RANGE);
     CHECK(ng_config_set(&c, "max_event_tags", "0") == NG_E_RANGE);
@@ -256,6 +258,45 @@ static void test_bootstrap(void) {
     CHECK(ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
 }
 
+static void test_duration_and_verified(void) {
+    size_t x = 7;
+    CHECK(ng_parse_duration("90", 0, 1000, &x) && x == 90);
+    CHECK(ng_parse_duration("90s", 0, 1000, &x) && x == 90);
+    CHECK(ng_parse_duration("1 week", 0, 10000000, &x) && x == 604800);
+    CHECK(ng_parse_duration("24 hours", 0, 10000000, &x) && x == 86400);
+    CHECK(ng_parse_duration("1h 30m", 0, 10000000, &x) && x == 5400);
+    CHECK(ng_parse_duration("2 Days", 0, 10000000, &x) && x == 172800);
+    CHECK(ng_parse_duration("10min", 0, 10000000, &x) && x == 600);
+    x = 7;
+    CHECK(!ng_parse_duration("", 0, 1000, &x) && x == 7);
+    CHECK(!ng_parse_duration("week", 0, 1000, &x));
+    CHECK(!ng_parse_duration("1 fortnight", 0, 10000000, &x));
+    CHECK(!ng_parse_duration("1 hour 5", 0, 10000000, &x));        /* a bare number only stands alone */
+    CHECK(!ng_parse_duration("1.5 hours", 0, 10000000, &x));
+    CHECK(!ng_parse_duration("-5", 0, 1000, &x));
+    CHECK(!ng_parse_duration("2000", 0, 1000, &x));                 /* above hi */
+    CHECK(!ng_parse_duration("0", 1, 1000, &x));                    /* below lo */
+    CHECK(!ng_parse_duration("99999999999999999999 s", 0, (size_t) -1, &x));
+    CHECK(!ng_parse_duration(NULL, 0, 10, &x));
+
+    ng_config_t c;
+    ng_config_defaults(&c);
+    CHECK(c.verified.mode == NG_VERIFIED_OFF && c.verified.verify_expiration == 7 * 86400 &&
+          c.verified.verify_update_frequency == 86400 && c.verified.max_consecutive_failures == 20);
+    CHECK(ng_config_set(&c, "verified_users_mode", "enabled") == NG_OK && c.verified.mode == NG_VERIFIED_ENABLED);
+    CHECK(ng_config_set(&c, "verified_users_mode", "passive") == NG_OK && c.verified.mode == NG_VERIFIED_PASSIVE);
+    CHECK(ng_config_set(&c, "verified_users_mode", "on") == NG_E_INVALID && c.verified.mode == NG_VERIFIED_PASSIVE);
+    CHECK(ng_config_set(&c, "verified_users_verify_expiration", "2 days") == NG_OK && c.verified.verify_expiration == 172800);
+    CHECK(ng_config_set(&c, "verified_users_verify_update_frequency", "30 minutes") == NG_OK && c.verified.verify_update_frequency == 1800);
+    CHECK(ng_config_set(&c, "verified_users_verify_update_frequency", "soon") == NG_E_RANGE && c.verified.verify_update_frequency == 1800);
+    CHECK(ng_config_set(&c, "verified_users_max_consecutive_failures", "3") == NG_OK && c.verified.max_consecutive_failures == 3);
+    CHECK(ng_config_set(&c, "verified_users_domain_whitelist", "a.com, b.com") == NG_OK && !strcmp(c.verified.domain_whitelist, "a.com, b.com"));
+    CHECK(ng_config_set(&c, "verified_users_domain_blacklist", "bad.com") == NG_OK && !strcmp(c.verified.domain_blacklist, "bad.com"));
+    ng_config_t next;
+    ng_config_defaults(&next);
+    CHECK(ng_config_keep_startup(&next, &c) && next.verified.mode == NG_VERIFIED_PASSIVE);   /* startup-only: a reload keeps it */
+}
+
 int main(void) {
     test_parse_line();
     test_parse_size();
@@ -264,6 +305,7 @@ int main(void) {
     test_keys();
     test_load();
     test_limits_and_info();
+    test_duration_and_verified();
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("test_config_parse: all passed\n");
     return 0;

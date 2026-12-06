@@ -34,6 +34,21 @@ void nip_plugins_init(storage_context_t *storage) {
     }
 }
 
+bool nip_plugins_start(void) {
+    for (nip_plugin_t *plugin = registry; plugin; plugin = plugin->next)
+        if (plugin->start && !plugin->start(plugin->ctx)) return false;
+    return true;
+}
+
+void nip_plugins_stop(void) {
+    for (nip_plugin_t *plugin = registry; plugin; plugin = plugin->next)
+        if (plugin->stop) plugin->stop(plugin->ctx);
+}
+
+static const nip_https_service_t *https_service;
+void nip_plugin_set_https(const nip_https_service_t *service) { https_service = service; }
+const nip_https_service_t *nip_plugin_https(void) { return https_service; }
+
 void nip_plugin_send_json(relay_conn_t *connection, const char *json) {
     if (connection && json) relay_conn_send(connection, json, strlen(json));
 }

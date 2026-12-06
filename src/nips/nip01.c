@@ -56,6 +56,12 @@ static nip01_process_result_t rejectf(const char *fmt, ...) {
     return r;
 }
 
+static size_t utf8_chars(const char *s, size_t len) {
+    size_t n = 0;
+    for (size_t i = 0; i < len; i++) if (((unsigned char) s[i] & 0xC0) != 0x80) n++;
+    return n;
+}
+
 /* Stateless, CPU-bound checks (sizes, id/sig, created_at window) against
  * the running limits. Safe on any worker thread; never touches storage.
  * PoW is the nip13 plugin's accept_publish hook. */
@@ -63,8 +69,12 @@ nip01_process_result_t nip01_precheck_event(const event_t *event) {
     const ng_config_t *cfg = ng_cfg();
     const ng_limits_t *lim = &cfg->limits;
     if (!event) return rejectf("error: invalid event");
-    if (lim->max_content_length > 0 && event->content_len > lim->max_content_length)
-        return rejectf("invalid: content is longer than %zu bytes", lim->max_content_length);
+    /* NIP-11 max_content_length counts Unicode characters: only content
+     * longer in bytes than the limit can be over it, so count code points
+     * (bytes that are not UTF-8 continuation bytes) just then. */
+    if (lim->max_content_length > 0 && event->content_len > lim->max_content_length &&
+        utf8_chars(event->content, event->content_len) > lim->max_content_length)
+        return rejectf("invalid: content is longer than %zu characters", lim->max_content_length);
     if (json_serialized_event_size(event) > lim->max_event_size)
         return rejectf("invalid: event is larger than %zu bytes", lim->max_event_size);
     if (json_event_tag_count(event) > (size_t) lim->max_event_tags)

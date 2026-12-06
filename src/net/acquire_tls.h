@@ -29,7 +29,12 @@ typedef struct aq_tls aq_tls_t;
  * found (aq_tls_default_ca). insecure: no anchors needed. false (with a
  * message on stderr) when no usable certificate was found. */
 bool aq_tls_init(const char *ca_file, bool insecure);
+/* Calls nest: a second aq_tls_init (another module) shares the first one's
+ * trust store, which must have the same insecure setting (else false); the
+ * store is freed by the last aq_tls_cleanup. */
 void aq_tls_cleanup(void);
+/* TLS is set up without certificate verification (acquire_tls_insecure). */
+bool aq_tls_is_insecure(void);
 /* The system CA bundle aq_tls_init falls back to, or NULL. */
 const char *aq_tls_default_ca(void);
 

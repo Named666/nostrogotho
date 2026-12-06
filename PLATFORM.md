@@ -47,6 +47,9 @@ Rules:
   `nob_win.c` builds the same archive for Windows). Certificates are verified
   against a PEM CA bundle (`acquire_tls_ca_file`, default: the system bundle)
   with SNI and a host-name check; `acquire_tls_insecure` exists for tests only.
+  The same client (`net/https_get.c`, blocking, on one thread) makes the HTTPS
+  lookups of the opt-in NIP-05 verified-users policy (`verified_users_mode`);
+  both share one trust store.
   One TLS connection costs 23,640 bytes (engine 3,720 + X.509 3,168 + one
   16,709-byte BR_SSL_BUFSIZE_MONO buffer), allocated while it is open.
   BearSSL speaks TLS 1.0-1.2; a TLS 1.3-only upstream can still be reached

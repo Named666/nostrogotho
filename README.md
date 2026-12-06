@@ -61,12 +61,22 @@ start and hot-reloaded when `config_reload = 1`; unknown keys fail at startup.
 
 ## NIP Support Status
 
-NIP-11 advertises `supported_nips` from the plugins actually built in
-(`src/nips/nip11.c`): 1, 9, 11, 13, 16, 17, 29, 33, 40, 42, 43, 45, 50, 59,
-62, 67, 70, 77. NIP-29 is listed only with a relay key, NIP-50 only with
-search on, and NIP-77 only with `sync_enabled = 1` (off by default). NIP-26
-delegation is not supported (deprecated). Per-NIP status, wiring and tests are
-in [NOSTR_COMPATABILITY.md](NOSTR_COMPATABILITY.md).
+NIP-11 `supported_nips` is generated from one table in the code
+(`src/nips/nip_registry.c`): with the default config it is 1, 2, 9, 11, 12,
+13, 16, 17, 20, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91. NIP-29 is added with a
+relay key, NIP-43 with `nip43 = 1`, NIP-77 with `sync_enabled = 1`, NIP-86
+while its API is active; NIP-50 drops out with `search = 0` and 17 / 42 / 59
+with `nip42 = 0`. NIP-91 AND filters (`"&t": [...]`) follow open PR #2252.
+NIPs 03, 15, 22 and 28 are handled (their events are stored and
+queryable) but not advertised, because NIP-11 says client-side NIPs should
+not be (15 and 22 are now the Marketplace and Comment NIPs; their old
+meanings, EOSE and `created_at` limits, are NIP-01 and NIP-11 `limitation`).
+NIP-05 is an opt-in write policy, nostr-rs-relay's `verified_users`
+(`verified_users_mode = passive | enabled`, off by default); 5 is advertised
+only in `enabled` mode, when it constrains who may publish. The full table, generated from the same code, is in
+[NIPS.md](NIPS.md#current-nip-support-generated-from-the-code); per-NIP
+details and the reasoning are in [NOSTR_COMPATABILITY.md](NOSTR_COMPATABILITY.md).
+NIP-26 delegation is not supported (deprecated).
 
 ## Limits And Operations
 

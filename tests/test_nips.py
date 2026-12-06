@@ -104,6 +104,10 @@ def limits():
     check("max_event_tags = 3 enforced", m and m[2] is False and "3 tags" in m[3], m and m[3])
     m = w.publish(k.ev("a" * 1025))
     check("max_content_length = 1K enforced", m and m[2] is False and "1024" in m[3], m and m[3])
+    m = w.publish(k.ev("\u00e9" * 1024))     # 2048 bytes, 1024 characters
+    check("max_content_length counts characters, not bytes (1024 x U+00E9 accepted)", m and m[2] is True, m)
+    m = w.publish(k.ev("\u20ac" * 1025))      # 3075 bytes, 1025 characters
+    check("1025 multi-byte characters refused", m and m[2] is False and "1024 characters" in m[3], m)
     m = w.publish(k.ev("", 1, [["t", "a" * 1500], ["t", "b" * 1500], ["t", "c" * 1500]]))
     check("max_event_size = 4K enforced", m and m[2] is False and "4096" in m[3], m and m[3])
     w.req("a", {"limit": 0}); w.req("b", {"limit": 0})
@@ -195,7 +199,22 @@ def nip11():
     r = Relay()
     head, d = nip11_doc(r)
     check("NIP-11 served with application/nostr+json", "application/nostr+json" in head.lower(), head.splitlines()[:3])
-    check("software and version present", d.get("software", "").startswith("https://") and d.get("version"), d)
+    check("defaults: name, description, software, version",
+          d.get("name") == "Nostrogotho Relay" and d.get("description") == "A Nostr DSHT Relay."
+          and d.get("software") == "https://github.com/Named666/nostrogotho" and d.get("version") == "0.01", d)
+    low = head.lower()
+    check("CORS: Allow-Origin, Allow-Headers and Allow-Methods sent",
+          "access-control-allow-origin: *" in low and "access-control-allow-headers:" in low
+          and "access-control-allow-methods:" in low, head)
+    sn = d.get("supported_nips", [])
+    check("supported_nips under the defaults (registry), sorted", sn == sorted(sn) and
+          sn == [1, 2, 9, 11, 12, 13, 16, 17, 20, 33, 40, 42, 45, 50, 59, 62, 67, 70, 91], sn)
+    check("client-side / renumbered NIPs not advertised (3, 5, 15, 22, 28)",
+          not any(n in sn for n in (3, 5, 15, 22, 28)), sn)
+    check("no field removed from 11.md unless configured", not any(k in d for k in
+          ("privacy_policy", "posting_policy", "relay_countries", "language_tags", "tags", "retention")), d)
+    check("created_at_lower_limit = 0 (off) is left out, not sent as 0",
+          "created_at_lower_limit" not in d.get("limitation", {}), d.get("limitation"))
     lim = d.get("limitation", {})
     check("limitation reflects runtime limits", lim.get("max_subscriptions") == 100 and lim.get("max_event_tags") == 5000
           and lim.get("max_content_length") == 256 << 10 and lim.get("max_limit") == 500 and lim.get("default_limit") == 500

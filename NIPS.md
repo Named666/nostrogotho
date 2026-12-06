@@ -7,18 +7,65 @@ below point to `https://github.com/nostr-protocol/nips/blob/master/NN.md`.
 
 Scope decision (owner, 2026-11-10 13:08 CST): implement everything below **except NIP-86 (management API) and NIP-77 (negentropy)**, which are intentionally out of scope. (Reversed 2026-12-05 for NIP-86: implemented in full on branch `nip86`, see "NIP-86" below.)
 
+## Current NIP support (generated from the code)
+
+This table is the NIP registry in `src/nips/nip_registry.c`, printed by
+`build/main --nips-markdown`. NIP-11 `supported_nips` is generated from the
+same rows: a row is advertised when its condition holds under the running
+config, sorted by number. `tests/test_nip_registry.py` fails when this
+block differs from the binary's output, so edit the registry and paste the
+new output here. Rows marked "no" are NIPs the relay handles (their events
+are stored and queryable) but does not advertise: NIP-11 says "Client-side
+NIPs SHOULD NOT be advertised", and NIP-15 / NIP-22 now name client-side
+NIPs (Marketplace, Comment); their old relay meanings (EOSE, `created_at`
+limits) are part of NIP-01 and NIP-11 `limitation`. Evidence for each
+decision: NOSTR_COMPATABILITY.md "NIP support decisions".
+
+<!-- nips-registry:begin -->
+| NIP | Title | In NIP-11 supported_nips | Notes |
+|---|---|---|---|
+| [01](https://github.com/nostr-protocol/nips/blob/master/01.md) | Basic protocol flow description | yes |  |
+| [02](https://github.com/nostr-protocol/nips/blob/master/02.md) | Follow List | yes | kind 3 is replaceable: the newest list per author replaces the older ones |
+| [03](https://github.com/nostr-protocol/nips/blob/master/03.md) | OpenTimestamps Attestations for Events | no | kind 1040 stored and queryable by #e / #k; proofs are not verified (clients verify). Client-side, unrecommended |
+| [05](https://github.com/nostr-protocol/nips/blob/master/05.md) | Mapping Nostr keys to DNS-based internet identifiers | when verified_users_mode = enabled (default disabled) | client-side NIP with no relay requirement, so advertised only while the opt-in verified-users policy (nostr-rs-relay's verified_users) gates writes; otherwise kind 0 nip05 fields are stored as published |
+| [09](https://github.com/nostr-protocol/nips/blob/master/09.md) | Event Deletion Request | yes |  |
+| [11](https://github.com/nostr-protocol/nips/blob/master/11.md) | Relay Information Document | yes |  |
+| [12](https://github.com/nostr-protocol/nips/blob/master/12.md) | Generic Tag Queries | yes | moved to NIP-01: #<letter> filters on all 52 single-letter tags |
+| [13](https://github.com/nostr-protocol/nips/blob/master/13.md) | Proof of Work | yes | min_pow_difficulty |
+| [15](https://github.com/nostr-protocol/nips/blob/master/15.md) | Nostr Marketplace | no | now the client-side Marketplace NIP (unrecommended). The old NIP-15 (EOSE) is NIP-01 EOSE |
+| [16](https://github.com/nostr-protocol/nips/blob/master/16.md) | Event Treatment | yes | moved to NIP-01: replaceable and ephemeral kinds |
+| [17](https://github.com/nostr-protocol/nips/blob/master/17.md) | Private Direct Messages | when nip42 != 0 (default 1) | gift wraps served only to their authenticated recipient |
+| [20](https://github.com/nostr-protocol/nips/blob/master/20.md) | Command Results | yes | moved to NIP-01: OK with machine-readable prefixes |
+| [22](https://github.com/nostr-protocol/nips/blob/master/22.md) | Comment | no | now the client-side Comment NIP (kind 1111; #K/#E/#A/#I filters work). The old NIP-22 (created_at limits) is created_at_lower_limit / created_at_upper_limit |
+| [28](https://github.com/nostr-protocol/nips/blob/master/28.md) | Public Chat | no | kinds 40-44 stored and queryable; every kind 41 is kept (the spec allows, not requires, keeping only the newest). Client-side, unrecommended |
+| [29](https://github.com/nostr-protocol/nips/blob/master/29.md) | Relay-based Groups | when relay_secret_key_file is set |  |
+| [33](https://github.com/nostr-protocol/nips/blob/master/33.md) | Parameterized Replaceable Events | yes | moved to NIP-01 as addressable events |
+| [40](https://github.com/nostr-protocol/nips/blob/master/40.md) | Expiration Timestamp | yes |  |
+| [42](https://github.com/nostr-protocol/nips/blob/master/42.md) | Authentication of clients to relays | when nip42 != 0 (default 1) |  |
+| [43](https://github.com/nostr-protocol/nips/blob/master/43.md) | Relay Access Metadata and Requests | when nip43 = 1, nip42 != 0 and relay_secret_key_file is set |  |
+| [45](https://github.com/nostr-protocol/nips/blob/master/45.md) | Counting results | yes | with HyperLogLog |
+| [50](https://github.com/nostr-protocol/nips/blob/master/50.md) | Search Capability | when search = 1 (default) | eventually consistent (docs/PERF-REFACTOR.md 8) |
+| [59](https://github.com/nostr-protocol/nips/blob/master/59.md) | Gift Wrap | when nip42 != 0 (default 1) |  |
+| [62](https://github.com/nostr-protocol/nips/blob/master/62.md) | Request to Vanish | yes |  |
+| [67](https://github.com/nostr-protocol/nips/blob/master/67.md) | EOSE Completeness Hint | yes |  |
+| [70](https://github.com/nostr-protocol/nips/blob/master/70.md) | Protected Events | yes |  |
+| [77](https://github.com/nostr-protocol/nips/blob/master/77.md) | Negentropy Syncing | when sync_enabled = 1 (default 0) |  |
+| [86](https://github.com/nostr-protocol/nips/blob/master/86.md) | Relay Management API | when the API is active (nip86 = auto with an admin and a URL) |  |
+| [91](https://github.com/nostr-protocol/nips/pull/2252) | AND filters | yes | &<letter> filters, at most 32 & values per filter; #<letter>& accepted (nostr-rs-relay). Text: open PR #2252 @ b93bda29 (merged, then reverted, as #1365) |
+<!-- nips-registry:end -->
+
 ## Final status (2026-11-10, branch `usockets`, local only, not pushed)
 
 Everything in this audit is done except NIP-86 and NIP-77, which the owner put out of scope. (Later: NIP-77 was implemented as an opt-in, `sync_enabled = 1`, off by default. NIP-86 was implemented on 2026-12-05: `nip86 = auto` (default) enables the API when an admin and a URL resolve; `nip86 = off` disables it.) The tables further down are the **baseline audit at `d2f276e`**. They are kept for reference and no longer describe the code.
 
 | Item | Status | Commit(s) | Notes / remaining |
 |---|---|---|---|
-| A1 NIP-01 `#tag` filters | **done** | 182fe68, 755e00d, 9b1c4fc | `tag_index = memory` (default): in-memory posting index `memidx` (snapshot side file + replay, exact SQL recheck of every candidate; also drives COUNT/HLL, NIP-29 group deletes and NIP-62 gift-wrap deletes); `tag_index = sqlite`: compact `tag` table (letter code + 8-byte value key) + delete trigger. WAL write-coalescing VFS (`ngwal`). Only `tag_index_letters` (default e,p,a,q,t,d,h,k) are indexed, at most `tag_index_max_per_event` (default 2000) per event; other letters and tags past the cap are answered from the stored tags JSON (correct, slower). The `kind` column stays: kinds filters are checked on the tag row before the join |
+| A1 NIP-01 `#tag` filters | **done** | 182fe68, 755e00d, 9b1c4fc | `tag_index = memory` (default): in-memory posting index `memidx` (snapshot side file + replay, exact SQL recheck of every candidate; also drives COUNT/HLL, NIP-29 group deletes and NIP-62 gift-wrap deletes); `tag_index = sqlite`: compact `tag` table (letter code + 8-byte value key) + delete trigger. WAL write-coalescing VFS (`ngwal`). `tag_index_letters` (default `*`: all 52 single letters, a-z and A-Z) are indexed, at most `tag_index_max_per_event` (default 2000) per event; other letters and tags past the cap are answered from the stored tags JSON (correct, slower). The `kind` column stays: kinds filters are checked on the tag row before the join |
 | A2 `limit:0` | **done** | 94aeaf6 | |
 | A3/B7 tag count, sizes | **done** | 2d5e673 | configurable (`max_event_tags`, `max_content_length`, ...) |
 | A4 OK for invalid events | **done** | 9257dad | NIP-01 prefixes |
 | A5/A6 CLOSED, home-feed REQs | **done** | 734b4c4 | |
-| A7 NIP-11 | **done** | d340020, a682d05 | supported_nips = 1, 9, 11, 13, 16, 17, 29\*, 33, 40, 42, 43\*, 45, 50\*, 59, 62, 67, 70, 77\*, 86\* (\* when enabled) |
+| A7 NIP-11 | **done** | d340020, a682d05, branch `nips1` | supported_nips is generated from the NIP registry (see "Current NIP support" above) |
 | A8 NIP-09 | **done** | 76c3042 | recipient deletes gift wraps |
 | A9 NIP-42 | **done** | d340020 | works without SERVICE_URL |
 | A10-A12 | **done** | (baseline) | id tie-break covered in A1 ordering |
@@ -38,7 +85,7 @@ Everything in this audit is done except NIP-86 and NIP-77, which the owner put o
 
 Known limitations:
 - NIP-29/43 in-memory state is updated before COMMIT. If a writer COMMIT fails, the relay-generated events roll back, but the in-memory state does not until restart, when the state is replayed from the DB.
-- Tag filters on letters outside `tag_index_letters` (e.g. NIP-22 `#E`/`#K`/`#P`, `#r`, `#g`) scan the tags JSON of the events the rest of the filter selects: correct, but O(candidates) instead of an index lookup. Add heavily queried letters to the list (the index is rebuilt at the next start: seconds per million events in memory mode).
+- If an operator narrows `tag_index_letters` (default `*`, every letter), tag filters on the letters left out (e.g. NIP-22 `#E`/`#K`/`#P`, `#r`, `#g`) scan the tags JSON of the events the rest of the filter selects: correct, but O(candidates) instead of an index lookup. Add heavily queried letters to the list (the index is rebuilt at the next start: seconds per million events in memory mode).
 - Ban lists in `nostrogotho.conf` / `ban_file` are read at startup only. Runtime bans go through NIP-86 (`banpubkey`, `blockip`, ...), which cannot remove the config entries.
 - NIP-50 search is eventually consistent: an event is searchable only after the FTS feed catches up (at most 100 000 events behind; see docs/PERF-REFACTOR.md §8). Other REQ filters see it as soon as it is OK'd.
 
@@ -106,7 +153,7 @@ Method:
 
 | Probe | Result |
 |---|---|
-| NIP-11 `GET /` with `Accept: application/nostr+json` | 200, `application/nostr+json`, CORS headers present. Body: `name`, `supported_nips:[1,9,11,13,16,17,26,33,40,42,45,62]`, `limitation{max_message_length:5242880, max_subscriptions:20, max_filters:10, max_subid_length:100, max_event_tags:100, max_content_length:16384, max_limit:500, default_limit:500, created_at_upper_limit:900, auth_required:false}` |
+| NIP-11 `GET /` with `Accept: application/nostr+json` | 200, `application/nostr+json`, CORS headers present. Body: `name`, `supported_nips:[1,9,11,13,16,17,26,33,40,42,45,62]`, `limitation{max_message_length:5242880, max_subscriptions:20, max_filters:10, max_subid_length:100, max_event_tags:100, max_content_length:16384 (baseline; the default is now 262144 = 256 KiB, counted in characters), max_limit:500, default_limit:500, created_at_upper_limit:900, auth_required:false}` |
 | kind 0 twice, then an older one | newest kept; the older one gets `OK true "duplicate: have this or a newer version"`; REQ returns only the newest ✅ |
 | kind 30023 with the same `d`, twice | newest kept ✅ |
 | kind 5 with an `e` target | target gone; republishing it gets `OK false "blocked: this event was deleted by its author"`; the kind 5 is still served ✅ |
@@ -119,7 +166,7 @@ Method:
 | **`#e` filter vs tag `["e",<id>,"","reply"]`** | **NOT matched** ❌ |
 | **`limit:0`** | **returned 3 stored events** ❌ (NIP-01: MUST NOT return stored events) |
 | **kind 3 with 101 `p` tags** | **`NOTICE "error: invalid event"`, no OK** ❌ (100 works) |
-| **content of 20,000 chars (kind 30023)** | `OK false "invalid: content too large"` (16 KiB cap) ⚠️ |
+| **content of 20,000 chars (kind 30023)** | `OK false "invalid: content too large"` (16 KiB cap at baseline; the default `max_content_length` is now 256 KiB) ⚠️ |
 | REQ with 5 filters × 256 authors (1280 > 1024 cap) | **`EOSE` only, no `CLOSED`** ❌ (log: `REQ too complex`) |
 | Unauthenticated COUNT of kind 1059 `#p` | **returns the real count (1)** ⚠️ metadata leak (REQ correctly returns nothing) |
 | Unauthenticated REQ for kind 1059 | AUTH challenge then `["EOSE","g"]`; no NIP-67 `["auth"]` hint, although nip17.c says otherwise |

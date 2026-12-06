@@ -48,6 +48,8 @@
 #include "ngb_outbox.h"
 #include "ngb_workers.h"
 #include "acquire.h"
+#include "https_service.h"
+#include "nips/nip_plugin.h"
 #include "segment.h"
 #include "projector.h"
 #include "qcache.h"
@@ -471,6 +473,7 @@ bool server_run(int port) {
     if (n_workers > RELAY_MAX_SHARDS) n_workers = RELAY_MAX_SHARDS;
 
     signal(SIGPIPE, SIG_IGN);
+    nip_plugin_set_https(&core_https_service);
     relay_core_set_publisher(ngb_writer_publish);
     relay_core_set_job_runner(ngb_writer_job);       /* NIP-86 changes: durable before the reply */
     relay_core_set_ip_sweep(sweep_ips);
@@ -508,12 +511,14 @@ bool server_run(int port) {
         if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
+        if (srv && ok && !nip_plugins_start()) ok = false;      /* background plugin work (the NIP-05 verifier) */
         if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
         if (srv && ok && segment_import_requested() && !segment_import_begin()) ok = false;   /* --segment-import */
         listen_info.loops = n_loops; listen_info.backlog = ngws_listen_backlog(&cfg);
         ok = ok && srv && ngws_server_run(srv);
     }
 
+    nip_plugins_stop();         /* before the writer: its last job still completes */
     segment_import_stop();      /* like acquire: before the workers and writer stop */
     acquire_stop();             /* its last EVENTs still reach the workers and writer */
     projector_stop();

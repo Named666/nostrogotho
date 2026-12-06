@@ -15,7 +15,7 @@ rm -rf "$L"; mkdir -p "$L"
 # Longest first (they bound the wall time).
 ALL="consistency acquire zdr overload nips nips_sqlite memidx_crash acquire_bad fetch sub_release
 acquire_targeted acquire_hinted acquire_tls acquire_repair rebind durability wal_truncate qcache
-segment nip77 nip86 negentropy provenance projections rank followers_count qcache_churn handoff tricks query_merge query_offload
+segment nip77 nip86 nip_compat nip_compat_sqlite nip_registry nip05 negentropy provenance projections rank followers_count qcache_churn handoff tricks query_merge query_offload
 interest_share metrics export backup migration follow_list replaceable_compat
 replaceable_compat_sqlite reload config listen_backlog nip13 core dedupe dedupe_norecent
 strfry_interop ws_conformance"
@@ -56,6 +56,7 @@ one() {
     dedupe_norecent)   NG_DEDUPE_RECENT=0 with_relay '' $PY test_dedupe.py ;;  # batch + UNIQUE guards alone
     nip13)             $PY test_nip13.py ;;
     nips_sqlite)       NG_TEST_CONF="tag_index = sqlite" $PY tests/test_nips.py ;;
+    nip_compat_sqlite) NG_TEST_CONF="tag_index = sqlite" $PY tests/test_nip_compat.py ;;
     replaceable_compat_sqlite) NG_TEST_CONF="tag_index = sqlite" $PY tests/test_replaceable_compat.py ;;
     strfry_interop)    $PY tests/interop_strfry.py ;;                     # SKIP without STRFRY / /tmp/strfry
     ws_conformance)    with_echo sh -c 'STRICT=1 $PY tests/rfc6455_conformance.py 127.0.0.1 $ECHO_PORT &&

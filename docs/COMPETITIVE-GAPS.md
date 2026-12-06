@@ -52,6 +52,7 @@ Legend: ✔ built in, ◐ partial / opt-in / plugin, – no.
 | NIP-45 COUNT (+HLL) | ✔ | ✔ | ✔ | – | ✔ | ✔ ext | ✔ | ✔ | – | – |
 | NIP-50 search | ✔ FTS5 | – | ◐ (es backend) | – | ✔ | ✔ ext | – | ✔ | – | ✔ |
 | NIP-62 vanish | ✔ | – | – | – | – | – | – | – | – | – |
+| NIP-91 AND tag filters (open PR #2252) | ✔ `&t` (and `#t&`) | – (PRs open) | – | ✔ `#t&` (0.10) | – | – | – | – | – | ✔ |
 | NIP-70 protected | ✔ | ✔ | ✔ | – | – | ✔ | – | ✔ | – | – |
 | NIP-77 negentropy | ✔ off by default | ✔ on | ✔ | – | ✔ (pg) | ✔ ext | ✔ | ✔ | – | – |
 | NIP-86 management | ✔ all 32 methods (branch `nip86`) | – | ✔ | – | – (custom /admin console, not NIP-86)¹ | – | ✔ | ✔ | – | – |
@@ -60,10 +61,10 @@ Legend: ✔ built in, ◐ partial / opt-in / plugin, – no.
 | rate limits | ✔ GCRA per IP / pubkey | – (plugin) | ✔ policies | ✔ | ✔ (Redis) | ✔ ext | ◐ | – | ✔ token bucket | ✔ |
 | Prometheus metrics | ✔ `/metrics` (opt-in, new) | ✔ `/metrics` | – | ✔ | ◐ OTel | ✔ ext | – | – | – | – |
 | export / import JSONL | ✔ `--export` / `--import` (strfry format, new) | ✔ export/import/compact | – | – | – | ✔ | – | ◐ | ✔ `--import` | – |
-| config hot reload | – | ✔ | n/a | – | ✔ | ✔ | – | ✔ | ✔ | – |
+| config hot reload | ✔ `config_reload = 1` | ✔ | n/a | – | ✔ | ✔ | – | ✔ | ✔ | – |
 | upstream mirroring | ✔ acquire (pull, cursors, NIP-65 hints, NIP-77 repair) | ✔ stream / router / sync | ◐ | – | ◐ peering | – | – | – | ◐ import | – |
 | permessage-deflate | – | ✔ | ◐ (fasthttp) | ✔ | – | – | – | – | ✔ | – |
-| NIP-05 / pay-to-relay | – | – | ◐ | ✔ | ✔ | – | – | – | – | ✔ NIP-05 |
+| NIP-05 / pay-to-relay | ◐ NIP-05 verified users (opt-in, new; same keys as nostr-rs-relay), no pay-to-relay | – | ◐ | ✔ | ✔ | – | – | – | – | ✔ NIP-05 |
 | Windows | stub (WSL2) + BearSSL | – | ✔ (Go) | ✔ | ✔ | ✔ | ✔ | Android | ✔ | ✔ |
 
 n/t = not tested here. Ditto (Deno/TS, Postgres, NIP-50, NIP-77 verified live
@@ -179,7 +180,7 @@ same as strfry.
 | NIP-11 lists 59 next to 17 | chorus, Citrine | XS | **done 38cf2e2** |
 | external write-policy plugin (strfry JSONL stdin/stdout protocol, so relay.tools-style policies run unchanged) | strfry, nostr-rs-relay (gRPC), khatru (hooks) | M (2-3 d: process supervision, per-event IPC off the writer thread, timeouts, fail-closed/open) | open |
 | `--export` / `--import` JSONL (migrate from / to strfry, nostr-rs-relay) | strfry, rnostr, gnost | S-M | **done 531668c** (strfry format both ways; import while serving through admission) |
-| config reload without restart (bans, rate limits, NIP-11 fields) | strfry, rnostr, nostream, gnost | M (1-2 d: SIGHUP, re-validate, swap read-mostly structs) | open |
+| config reload without restart (bans, rate limits, NIP-11 fields) | strfry, rnostr, nostream, gnost | M (1-2 d: SIGHUP, re-validate, swap read-mostly structs) | **done** (`config_reload = 1`, tests/test_reload.py) |
 | permessage-deflate (bandwidth for mobile clients) | strfry, nostr-rs-relay, gnost | M-L (2-4 d in ngws: per-connection zlib-free inflate/deflate is a new vendored dep or an in-tree deflate; memory per connection) | open, needs owner decision (no new deps) |
 | push mirroring (stream up / router) | strfry | M (acquire is pull only) | open |
 | container image | strfry, nostr-rs-relay, nostream, khatru apps | S | **done** (`Dockerfile`, podman-verified, docs/DEPLOYMENT.md) |
@@ -190,7 +191,8 @@ same as strfry.
 |---|---|---|
 | NIP-86 management API | khatru, chorus, Citrine (nostream: own admin API only¹) | M, **done** 2026-12-05 (branch `nip86`) |
 | Blossom / NIP-96 media | khatru, chorus, haven | L (separate service) |
-| NIP-05 verified writers, pay-to-relay | nostr-rs-relay, nostream, nestjs | M |
+| NIP-05 verified writers | nostr-rs-relay, nostream, nestjs | M, **done** 2026-12-05 (branch `nips1`, opt-in `verified_users_mode`) |
+| pay-to-relay | nostr-rs-relay, nostream, nestjs | M |
 | native Windows relay (uSockets libuv backend) | Go/Rust relays | L |
 | `created_at` beyond 2^31 / negative | none of the tested relays accept all | XS (policy) |
 | NIP-29 subgroups, LiveKit; NIP-43 roles / claims | – | M |

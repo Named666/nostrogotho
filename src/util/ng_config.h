@@ -34,7 +34,7 @@ typedef enum { NG_DB_SYNC_FULL = 0, NG_DB_SYNC_NORMAL = 1 } ng_db_sync_t;
 typedef struct {
     size_t max_message_length;  /* max_message_length: bytes of one client message */
     size_t max_event_size;      /* max_event_size: bytes of the serialized event JSON */
-    size_t max_content_length;  /* max_content_length: bytes of "content" */
+    size_t max_content_length;  /* max_content_length: Unicode characters of "content" (NIP-11) */
     int max_event_tags;         /* max_event_tags: tags per event */
     int max_subscriptions;      /* max_subscriptions: open REQs per connection */
     int max_filters;            /* max_filters: filters per REQ/COUNT */
@@ -173,8 +173,26 @@ ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays);
  * such entry or it does not fit. */
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
 
+/* NIP-05 verified users (nip05.c), the keys and semantics of nostr-rs-relay's
+ * [verified_users] table under a verified_users_ prefix. Off by default. */
+enum { NG_VERIFIED_OFF = 0, NG_VERIFIED_PASSIVE = 1, NG_VERIFIED_ENABLED = 2 };
+typedef struct {
+    int mode;                   /* verified_users_mode: disabled (default) | passive (check, never block) | enabled (only verified authors publish) */
+    char domain_whitelist[512]; /* verified_users_domain_whitelist: comma/space separated; when set only these domains verify */
+    char domain_blacklist[512]; /* verified_users_domain_blacklist: these domains never verify (ignored when a whitelist is set) */
+    int verify_expiration;      /* verified_users_verify_expiration: seconds a success stays valid, "1 week" (default) */
+    int verify_update_frequency; /* verified_users_verify_update_frequency: seconds between checks of one author, "24 hours" (default) */
+    int max_consecutive_failures; /* verified_users_max_consecutive_failures: failed checks in a row before the record is dropped (20) */
+    char tls_ca_file[256];      /* verified_users_tls_ca_file: PEM CA bundle for the https lookups ("" = the system bundle) */
+    char connect_to[128];       /* verified_users_connect_to: host:port every lookup connects to instead of the domain (tests, a local proxy) */
+    int allow_private;          /* verified_users_allow_private: 1 = a domain may resolve to a loopback / private address (tests, LANs) */
+} ng_verified_t;
+
 #define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
-#define NG_VERSION      "0.2.0"
+#define NG_VERSION      "0.01"
+/* NIP-11 name / description defaults (relay_name / relay_description). */
+#define NG_DEFAULT_NAME        "Nostrogotho Relay"
+#define NG_DEFAULT_DESCRIPTION "A Nostr DSHT Relay."
 
 typedef struct {
     ng_db_sync_t db_sync;       /* db_sync: full (default) | normal */
@@ -196,6 +214,7 @@ typedef struct {
     ng_relay_info_t info;       /* identity and policy (see ng_relay_info_t) */
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */
     ng_acquire_t acquire;       /* upstream acquisition (see ng_acquire_t) */
+    ng_verified_t verified;     /* NIP-05 verified users (see ng_verified_t) */
     int projections;            /* projections: social projections without acquire (1); acquire = 1 implies on */
 } ng_config_t;
 
@@ -242,6 +261,10 @@ ng_status_t ng_config_parse_line(char *line, char **key, char **value);
  * or out of range;
  * *out is written only on success. */
 bool ng_parse_size(const char *text, size_t lo, size_t hi, size_t *out);
+/* A duration in seconds: a plain number, or terms of a number and a unit
+ * ("1 week", "24 hours", "1h 30m", "90s"; s sec second(s), m min minute(s),
+ * h hr hour(s), d day(s), w week(s)), within lo..hi. */
+bool ng_parse_duration(const char *text, size_t lo, size_t hi, size_t *out);
 
 /* Where loading stopped. line is 1-based (0: the file itself failed). */
 typedef struct {

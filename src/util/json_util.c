@@ -783,6 +783,77 @@ size_t json_event_tag_count(const event_t *event) {
     return n;
 }
 
+/* ---- NIP-91 AND tag filters (nips PR #2252 @ b93bda29) ----
+ * "&t": ["a", "b"] keeps events whose t tags include a AND b. A filter's
+ * tag entries already AND together (each entry is one OR list), so the AND
+ * list becomes one single-value entry per value, and everything downstream
+ * (live matching, memidx, SQL, COUNT, the query cache) is unchanged. The
+ * rules of the PR: AND takes precedence over OR, and a value listed under
+ * "&t" is ignored in "#t" (clients repeat the & values in # so relays
+ * without NIP-91 still narrow the result); a "#t" left without values
+ * imposes nothing more. nostr-rs-relay's "#t&" spelling is accepted too. */
+#define NIP91_MAX_AND_VALUES 32   /* per filter: each value is one more index probe */
+
+static void tag_elements_free(tag_t *t) {
+    for (size_t i = 0; i < t->count; i++) free(t->elements[i]);
+    free(t->elements);
+    t->elements = NULL; t->count = t->capacity = 0;
+}
+
+static bool tag_has_value(const tag_t *t, const char *v) {
+    for (size_t i = 1; i < t->count; i++) if (strcmp(t->elements[i], v) == 0) return true;
+    return false;
+}
+
+/* Fold the AND lists of `and` into f (see above). false on OOM or when the
+ * filter would hold too many tag entries. */
+static bool nip91_fold(filter_t *f, const filter_t *and, const char **why) {
+    size_t n_and = 0;
+    for (size_t a = 0; a < and->tags_count; a++) n_and += and->tags[a].count - 1;
+    if (n_and > NIP91_MAX_AND_VALUES) { *why = "error: too many & tag values in one filter (at most 32)"; return false; }
+    /* "#x" values that also appear under "&x" are dropped; an emptied
+     * "#x" entry goes away. */
+    for (size_t t = 0; t < f->tags_count;) {
+        tag_t *tg = &f->tags[t];
+        for (size_t j = 1; j < tg->count;) {
+            bool in_and = false;
+            for (size_t a = 0; a < and->tags_count && !in_and; a++)
+                in_and = and->tags[a].elements[0][0] == tg->elements[0][0] && tag_has_value(&and->tags[a], tg->elements[j]);
+            if (!in_and) { j++; continue; }
+            free(tg->elements[j]);
+            memmove(&tg->elements[j], &tg->elements[j + 1], (tg->count - j - 1) * sizeof(char *));
+            tg->count--;
+        }
+        if (tg->count >= 2) { t++; continue; }
+        tag_elements_free(tg);
+        memmove(&f->tags[t], &f->tags[t + 1], (f->tags_count - t - 1) * sizeof(tag_t));
+        f->tags_count--;
+    }
+    if (f->tags_count + n_and > MAX_TAG_ELEMENTS) { *why = "error: too many tag filters in one filter"; return false; }
+    tag_t *grown = (tag_t *) ng_realloc_array(f->tags, f->tags_count + n_and ? f->tags_count + n_and : 1, sizeof(tag_t));
+    if (!grown) return false;
+    f->tags = grown;
+    for (size_t a = 0; a < and->tags_count; a++) {
+        const tag_t *at = &and->tags[a];
+        for (size_t j = 1; j < at->count; j++) {
+            bool seen = false;                          /* the same value twice: one entry */
+            for (size_t t = 0; t < f->tags_count && !seen; t++)
+                seen = f->tags[t].count == 2 && f->tags[t].elements[0][0] == at->elements[0][0] &&
+                       strcmp(f->tags[t].elements[1], at->elements[j]) == 0;
+            if (seen) continue;
+            tag_t *one = tag_alloc(2);
+            if (!one) return false;
+            one->elements[0] = string_dup(at->elements[0]);
+            one->elements[1] = string_dup(at->elements[j]);
+            one->count = 2;
+            if (!one->elements[0] || !one->elements[1]) { tag_free(one); return false; }
+            f->tags[f->tags_count++] = *one;
+            free(one);
+        }
+    }
+    return true;
+}
+
 bool json_parse_filter(const char *json_str, filter_t *filter) {
     return json_parse_filter_why(json_str, filter, NULL);
 }
@@ -800,13 +871,16 @@ bool json_parse_filter_why(const char *json_str, filter_t *filter, const char **
     if (object.len < 2 || object.buf[0] != '{') return false;
 
     const size_t max_items = (size_t) ng_lim()->max_filter_items;   /* one snapshot per filter */
+    filter_t and_tags = {0};                                          /* NIP-91 "&x" lists */
     bool ok = true;
     while (ok && (offset = jl_next(object, offset, &key, &value)) != 0) {
         char *field = json_raw_string(key);
         ok = field != NULL;
         if (!ok) break;
+        /* NIP-91: "&x", or nostr-rs-relay's "#x&" (rewritten to "&x"). */
+        if (field[0] == '#' && field[1] && field[2] == '&' && !field[3]) { field[0] = '&'; field[2] = '\0'; }
         bool listy = strcmp(field, "ids") == 0 || strcmp(field, "authors") == 0 ||
-                     strcmp(field, "kinds") == 0 || field[0] == '#';
+                     strcmp(field, "kinds") == 0 || field[0] == '#' || field[0] == '&';
         if (listy && (value.len < 2 || value.buf[0] != '[')) {
             *why = "invalid: filter values must be arrays";
             ok = false;
@@ -842,8 +916,8 @@ bool json_parse_filter_why(const char *json_str, filter_t *filter, const char **
                 filter->kinds[filter->kinds_count++] = (int) kind;
             }
             if (!ok) *why = "invalid: kinds must be integers";
-        } else if (field[0] == '#' && field[1] != '\0') {
-            ok = append_filter_tag(filter, field + 1, value);
+        } else if ((field[0] == '#' || field[0] == '&') && field[1] != '\0') {
+            ok = append_filter_tag(field[0] == '#' ? filter : &and_tags, field + 1, value);
             if (!ok) *why = field[2] ? "invalid: only single-letter tag filters are supported"
                                      : "invalid: malformed tag filter (#e/#p values must be 64-character lowercase hex)";
         } else if (strcmp(field, "since") == 0 || strcmp(field, "until") == 0 ||
@@ -870,6 +944,8 @@ bool json_parse_filter_why(const char *json_str, filter_t *filter, const char **
         free(field);
         if (!ok) break;
     }
+    if (ok && and_tags.tags_count) ok = nip91_fold(filter, &and_tags, why);
+    filter_release(&and_tags);
     if (!ok) filter_release(filter);   /* no partial filter escapes */
     else *why = NULL;
     return ok;

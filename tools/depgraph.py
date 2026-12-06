@@ -16,7 +16,7 @@ LAYERS = [  # low -> high; the directory is the layer (src/<layer>/...)
     ("util", r"^util/"),
     ("net", r"^net/"),
     ("storage", r"^storage/"),
-    ("core", r"^(core/|nips/nip_plugin$|nips/nip01$)"),   # the plugin interface and NIP-01 are core
+    ("core", r"^(core/|nips/nip_plugin$|nips/nip01$|nips/nip_registry$)"),   # the plugin interface, NIP-01 and the NIP table are core
     ("nips", r"^nips/"),
 ]
 
