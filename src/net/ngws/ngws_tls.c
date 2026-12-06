@@ -389,7 +389,7 @@ static bool to_records(sockx_t *x) {
     default: return false;
     }
     if (sp.version != BR_TLS12) return false;
-    unsigned char kb[2 * (32 + 12)];
+    unsigned char kb[2 * (32 + 12)] = { 0 };      /* filled by the PRF (cppcheck cannot see it) */
     br_tls_prf_seed_chunk seed[2] = { { e->server_random, 32 }, { e->client_random, 32 } };
     (prf384 ? br_tls12_sha384_prf : br_tls12_sha256_prf)(kb, 2 * (kl + ivl), sp.master_secret, sizeof sp.master_secret,
                                                         "key expansion", 2, seed);

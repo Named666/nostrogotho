@@ -1383,7 +1383,7 @@ static void wput(wbuf_t *w, const void *d, size_t n) {
     memcpy(*w->p + *w->len, d, n); *w->len += n;
 }
 static void wput_u(wbuf_t *w, uint32_t v, int bytes) {
-    unsigned char b[4];
+    unsigned char b[4] = { 0 };
     for (int i = 0; i < bytes; i++) b[i] = (unsigned char) (v >> (8 * i));
     wput(w, b, (size_t) bytes);
 }
