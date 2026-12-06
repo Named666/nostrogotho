@@ -259,6 +259,11 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
     }
     if (opt.metrics && req->path_len >= 8 && memcmp(req->path, "/metrics", 8) == 0 &&
         (req->path_len == 8 || req->path[8] == '?' || (req->path[8] == '/' && req->path_len == 9))) {
+        if (!rl_is_loopback(tcp_peer)) {          /* operational data: this host only (scrape over loopback, SSH or a local proxy) */
+            static const char msg[] = "forbidden: /metrics is served to loopback only\n";
+            ngws_http_respond(s, "403 Forbidden", cors, "text/plain", msg, sizeof(msg) - 1);
+            return;
+        }
         size_t cap = 8192 + (size_t) acquire_mirror_count() * 6144;   /* 10 mirror series per push upstream */
         char *body = (char *) malloc(cap);
         if (!body) { ngws_http_respond(s, "503 Service Unavailable", cors, "text/plain", "", 0); return; }
@@ -624,6 +629,7 @@ bool server_run(int port) {
         cfg.user_size = sizeof(ng_conn_t *);
         cfg.on_open = on_open; cfg.on_message = on_message; cfg.on_close = on_close; cfg.on_drain = on_drain;
         cfg.on_http = on_http;
+        cfg.plain_ok = rl_plain_allowed;             /* plain ws:// / http:// only from loopback (and plain_allow_from) */
         cfg.on_listen = on_listen;
         cfg.restore = handover_buf = handover_from_env(&cfg.restore_len);   /* before inherit_from_env clears NG_LISTEN_PID */
         cfg.n_inherit = inherit_from_env(); cfg.inherit_fds = inherited_fds;
@@ -631,8 +637,13 @@ bool server_run(int port) {
         cfg.on_save = on_save; cfg.on_restore = on_restore;
         ngws_server_t *created = ngws_server_create(&cfg);
         if (created && tls) {
-            fprintf(stderr, "tls: serving wss:// and https:// (%s), plain ws:// on the same port\n", ngws_tls_creds_describe(tls));
+            fprintf(stderr, "tls: serving wss:// and https:// (%s); plain ws:// only from loopback%s\n", ngws_tls_creds_describe(tls),
+                    ng_cfg()->policy.plain_allow_from[0] ? " and plain_allow_from" : "");
             ngws_server_set_tls(created, tls); tls = NULL;
+        } else if (created) {
+            fprintf(stderr, "tls: no certificate (tls_cert_file / tls_key_file not set): plain ws:// is served to loopback only "
+                    "(127.0.0.1, ::1)%s, every other client is refused with 426. Set both keys to serve the public.\n",
+                    ng_cfg()->policy.plain_allow_from[0] ? " and plain_allow_from" : "");
         }
         __atomic_store_n(&srv, created, __ATOMIC_RELEASE);   /* the restart watcher reads it from its own thread */
         if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }

@@ -88,6 +88,11 @@ typedef struct {
      * the loops; the port is theirs unless a different nonzero port is
      * configured (then they are closed and the port is bound). */
     const int *inherit_fds; int n_inherit;
+    /* Plain (non-TLS) policy: called on the loop thread with the TCP peer
+     * ("a.b.c.d:port" / "[v6]:port") when a plain connection sends its
+     * first bytes. false: it is answered "426 Upgrade Required" (use
+     * wss:// or https://) and closed, whatever it sent. NULL: accept. */
+    bool (*plain_ok)(const char *peer);
     unsigned stop_grace_ms;      /* stop: wait this long (default 1000) for clients to answer our Close(1001) */
     int skip_utf8_check;        /* 1: don't validate TEXT payloads as UTF-8 (RFC 6455 8.1 requires it) */
 

@@ -38,6 +38,9 @@ typedef struct {
      * comma/space separated addresses or CIDR prefixes ("10.0.0.0/8").
      * NULL = RL_TRUSTED_PROXIES_DEFAULT, "" = none. */
     const char *trusted_proxies;
+    /* Plain (non-TLS) connections are accepted from loopback and from these
+     * addresses / CIDR prefixes only. NULL or "" = loopback only. */
+    const char *plain_allow_from;
 } rl_config_t;
 
 #define RL_TRUSTED_PROXIES_DEFAULT "127.0.0.1,::1"
@@ -63,6 +66,11 @@ bool rl_allow(rl_class_t c, const void *key, size_t len);
  * true when a header was used. */
 bool rl_client_ip(const char *peer, const char *headers, size_t headers_len, char *out, size_t cap);
 bool rl_trusted_proxy(const char *addr);
+/* May a client at this TCP peer ("ip:port", "[v6]:port" or a bare ip) talk
+ * plain ws:// / http://? Loopback (127.0.0.0/8, ::1, ::ffff:127.x) always;
+ * others only inside plain_allow_from. */
+bool rl_plain_allowed(const char *peer);
+bool rl_is_loopback(const char *peer);     /* 127.0.0.0/8, ::1, ::ffff:127.x */
 
 bool rl_pubkey_banned(const char *hex64);
 /* Connections keep the parsed address, not the string. rl_parse_peer of

@@ -450,6 +450,7 @@ static const cfg_key_t keys[] = {
     { "banned_pubkeys",     K_STR,     0, sizeof(((ng_policy_t *) 0)->banned_pubkeys), F(policy.banned_pubkeys) },
     { "banned_ips",         K_STR,     0, sizeof(((ng_policy_t *) 0)->banned_ips), F(policy.banned_ips) },
     { "ban_file",           K_STR,     0, sizeof(((ng_policy_t *) 0)->ban_file), F(policy.ban_file) },
+    { "plain_allow_from",   K_STR,     0, sizeof(((ng_policy_t *) 0)->plain_allow_from), F(policy.plain_allow_from) },
     { "trusted_proxies",    K_STR,     0, sizeof(((ng_policy_t *) 0)->trusted_proxies), F(policy.trusted_proxies) },
     { "acquire",            K_INT,     0, 1,                           F(acquire.enabled) },
     { "bootstrap_relays",   K_STR,     0, sizeof(((ng_acquire_t *) 0)->bootstrap), F(acquire.bootstrap) },

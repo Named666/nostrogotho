@@ -38,6 +38,7 @@ typedef struct rl_state {
     unsigned char (*ban_pk)[32]; size_t ban_pk_n;
     unsigned char (*ban_ip)[16]; size_t ban_ip_n;
     rl_net_t *trust; size_t trust_n;
+    rl_net_t *plain; size_t plain_n;
     struct rl_state *prev;      /* replaced states, freed by rl_shutdown */
 } rl_state_t;
 
@@ -213,6 +214,24 @@ static bool trusted_proxy(const rl_state_t *S, const char *addr) {
 
 bool rl_trusted_proxy(const char *addr) { return trusted_proxy(state(), addr); }
 
+bool rl_is_loopback(const char *peer) {
+    unsigned char a[16];
+    int n = rl_parse_peer(peer, a);
+    if (n == 4) return a[0] == 127;
+    return n == 16 && !memcmp(a, "\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", 15) && a[15] == 1;
+}
+
+bool rl_plain_allowed(const char *peer) {
+    unsigned char a[16], e[16];
+    int n = rl_parse_peer(peer, a);
+    if (n == 0) return false;
+    if (rl_is_loopback(peer)) return true;
+    const rl_state_t *S = state();
+    ip_entry(a, n == 4, e);
+    for (size_t i = 0; S && i < S->plain_n; i++) if (net_match(&S->plain[i], e)) return true;
+    return false;
+}
+
 /* s[0..n) trimmed of spaces/tabs; parse into a (ip_entry form) + v4. */
 static bool parse_token(const char *s, size_t n, unsigned char a[16], unsigned char e[16], bool *v4) {
     while (n && (*s == ' ' || *s == '\t')) { s++; n--; }
@@ -362,7 +381,7 @@ static void dedup_sorted(vec_t *v) {
 
 static void state_free(rl_state_t *S) {
     for (int c = 0; c < RL_CLASSES; c++) if (S->own_tat[c]) free(S->classes[c].tat);
-    free(S->ban_pk); free(S->ban_ip); free(S->trust); free(S);
+    free(S->ban_pk); free(S->ban_ip); free(S->trust); free(S->plain); free(S);
 }
 
 void rl_shutdown(void) {
@@ -422,18 +441,20 @@ ng_status_t rl_configure(const rl_config_t *cfg, unsigned *bad_line) {
         S->own_tat[c] = b->tat != NULL;
         if (!b->tat) st = NG_E_NOMEM;
     }
-    vec_t pk = { NULL, 0, 0, 32 }, ip = { NULL, 0, 0, 16 }, tn = { NULL, 0, 0, sizeof(rl_net_t) };
+    vec_t pk = { NULL, 0, 0, 32 }, ip = { NULL, 0, 0, 16 }, tn = { NULL, 0, 0, sizeof(rl_net_t) }, pn = { NULL, 0, 0, sizeof(rl_net_t) };
     if (st == NG_OK) st = add_list(&pk, cfg->banned_pubkeys, add_pubkey);
     if (st == NG_OK) st = add_list(&ip, cfg->banned_ips, add_ip);
     if (st == NG_OK && cfg->ban_file && *cfg->ban_file) st = load_file(cfg->ban_file, &pk, &ip, bad_line);
     if (st == NG_OK)
         st = add_list(&tn, cfg->trusted_proxies ? cfg->trusted_proxies : RL_TRUSTED_PROXIES_DEFAULT, add_net);
+    if (st == NG_OK && cfg->plain_allow_from) st = add_list(&pn, cfg->plain_allow_from, add_net);
     if (pk.n) qsort(pk.p, pk.n, 32, cmp32);
     if (ip.n) qsort(ip.p, ip.n, 16, cmp16);
     dedup_sorted(&pk); dedup_sorted(&ip);
     S->ban_pk = (unsigned char (*)[32]) pk.p; S->ban_pk_n = pk.n;
     S->ban_ip = (unsigned char (*)[16]) ip.p; S->ban_ip_n = ip.n;
     S->trust = (rl_net_t *) (void *) tn.p; S->trust_n = tn.n;
+    S->plain = (rl_net_t *) (void *) pn.p; S->plain_n = pn.n;
     if (st != NG_OK) { state_free(S); return st; }    /* the running state stays */
     S->prev = old;
     ng_atomic_store_explicit(&current, (void *) S, NG_MO_RELEASE);

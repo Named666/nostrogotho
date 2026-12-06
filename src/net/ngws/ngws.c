@@ -166,6 +166,19 @@ static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length
         ng_atomic_load_explicit(&SRV(x)->tls_on, NG_MO_RELAXED)) {
         if (!nx_tls_start(x)) return us_socket_close(0, s, 0, NULL);
     }
+    if (!x->tls && x->state == ST_HTTP && !x->plain_ok) {
+        x->plain_ok = 1;
+        if (SRV(x)->cfg.plain_ok) {
+            char peer[64];
+            ngws_remote_address((ngws_socket_t *) s, peer, sizeof peer);
+            if (!SRV(x)->cfg.plain_ok(peer)) {
+                static const char msg[] = "This relay serves TLS only: connect with wss:// (or https://).\n";
+                ngws_http_respond((ngws_socket_t *) s, "426 Upgrade Required", "Upgrade: TLS/1.2, HTTP/1.1\r\n", "text/plain", msg, sizeof msg - 1);
+                if (x->dpos && !us_socket_is_closed(0, s)) { nx_dirty_del(x); nx_flush(x); }
+                return s;
+            }
+        }
+    }
     x->in_data = 1;
     if (x->tls) nx_tls_input(x, (unsigned char *) data, (size_t) length);
     else nx_plain_input(x, (unsigned char *) data, (size_t) length);

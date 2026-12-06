@@ -63,6 +63,7 @@ typedef struct sockx {
     uint32_t dpos, bpos, ppos;        /* set positions + 1: dirty, blog, paused */
     uint8_t state, msg_op, ping_sent, shutdown_after_flush, in_data, in_frame, frame_op, drain;
     uint8_t opened;                   /* on_open ran: on_close is owed */
+    uint8_t plain_ok;                 /* a plain connection passed cfg.plain_ok (checked once, at its first bytes) */
     /* the uSockets socket is just before this struct (S(x)); the loop is in
      * the socket context's extension (LOOP(x)) */
     uint32_t qhead, qtail;                     /* this iteration's iovec queue (node idx+1) */

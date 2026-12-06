@@ -142,12 +142,13 @@ static bool apply_policy(const ng_policy_t *p) {
     rc.banned_ips = p->banned_ips;
     rc.ban_file = p->ban_file;
     rc.trusted_proxies = p->trusted_proxies;
+    rc.plain_allow_from = p->plain_allow_from;
     unsigned line = 0;
     ng_status_t st = rl_configure(&rc, &line);
     if (st == NG_OK) return true;
     if (st == NG_E_IO) perror(p->ban_file);
     else if (line) fprintf(stderr, "%s:%u: invalid ban entry (expected \"pubkey <hex>\" or \"ip <address>\")\n", p->ban_file, line);
-    else fprintf(stderr, "invalid banned_pubkeys / banned_ips / trusted_proxies entry: %s\n", ng_status_str(st));
+    else fprintf(stderr, "invalid banned_pubkeys / banned_ips / trusted_proxies / plain_allow_from entry: %s\n", ng_status_str(st));
     return false;
 }
 
