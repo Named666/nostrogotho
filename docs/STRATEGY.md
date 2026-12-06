@@ -80,7 +80,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
 | **Sync / backfill** | [F] 87% of strfry relays advertise NIP-77 negentropy. strfry router and stream setups are common. | NIP-77 server (off by default); acquire (pull, cursors, NIP-77 repair). Missing: push mirroring. |
 | **Migration risk** | [S] An operator will not switch unless the switch can be undone in one command. | `--export/--import` in strfry JSONL format, both directions (done) |
 | **Paid relays** | [F] only 3% require payment, but nostream relays are half paid (17/36) | NIP-43 membership; no payment flow |
-| **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary. Missing: config hot reload. |
+| **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary, config hot reload (SIGHUP / file change), zero-downtime restart (SIGUSR2, 2026-12-05, branch `zdr1`: listening sockets survive, clients get 1001 and reconnect; docs/DEPLOYMENT.md). |
 
 ## 3. The wedge
 
@@ -153,6 +153,7 @@ already unhappy. In order:
 | 5 | config hot reload | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
 | 6 | cost-based per-IP query budget (FAIRNESS.md future) | turns fair into fair and cheap for the operator | S–M | NAT false positives; needs evidence first |
 | 7 | idle memory per connection 605 → ~300 B | the one benchmark strfry wins | M | |
+| 8 | zero-downtime restart (binary upgrade, startup-only settings) | strfry has it (two processes, REUSEPORT), nginx and haproxy have it; an operator on a public relay expects upgrades without a blip | done (2026-12-05) | re-exec in place keeps one SQLite writer; clients reconnect (nginx in front already makes them); cuts and invariants in ARCHITECTURE §5.1 |
 | ✔ | NIP-86 management API | 32% advertise it; needed for the khatru/haven segment | M | **done** 2026-12-05 (branch `nip86`, local): all 32 methods, NIP-98 auth, durable before reply |
 | ? | permessage-deflate | mobile bandwidth | M–L | **owner decision** (no new deps) |
 

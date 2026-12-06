@@ -119,9 +119,11 @@ rejected whole and the running config stays (tests/test_reload.py).
 
 ## Shutdown and restart
 
-SIGTERM or SIGINT stops intake and closes sessions; events already OK'd are
+SIGTERM or SIGINT stops intake and closes sessions (a Close frame, 1001, so
+clients see a clean close); events already OK'd are
 committed (db_sync = full), so a restart loses nothing that was
-acknowledged (tests/test_durability.py also covers SIGKILL). Example
+acknowledged (tests/test_durability.py also covers SIGKILL). To restart
+without refusing connections, see the next section. Example
 systemd unit:
 
 ```ini
@@ -134,6 +136,95 @@ LimitNOFILE=1048576
 User=nostrogotho
 WorkingDirectory=/var/lib/nostrogotho
 ```
+
+## Restart without dropping clients
+
+SIGUSR2 restarts the relay in place (Linux, like the relay itself), for a new binary or for settings that
+are read once at startup (storage, threads, budgets), without a refused
+connection and without losing an acknowledged event:
+
+```sh
+install -m 755 new-main /opt/nostrogotho/build/main.new && mv /opt/nostrogotho/build/main.new /opt/nostrogotho/build/main
+kill -USR2 $(pidof main)            # or: systemctl kill -s USR2 nostrogotho / docker kill -s USR2 <container>
+```
+
+(Replace the file with `mv` or `install`, not `cp` over the running binary,
+which the kernel refuses.) What happens, in order, in the one process:
+
+1. **Check.** The relay runs the binary now at its path with your arguments
+   and `--check-config` (a child process: the config parses, the settings
+   validate). If that fails the log says `restart: refused ...` and the
+   relay keeps serving; nothing changed.
+2. **Stop intake.** It stops accepting but keeps the listening sockets open:
+   the kernel keeps completing connections and queues them (the listen
+   backlog, `net.core.somaxconn`, 4096 by default), so a connect during the restart is not refused, it waits.
+3. **Close clients.** Every WebSocket gets a Close frame (1001, "going
+   away") and up to `NG_STOP_GRACE_MS` (default 1000) to answer; whoever has
+   not answered is cut. Clients reconnect, through nginx as usual, and
+   resubscribe.
+4. **Commit and close.** The writer commits what it has queued, the workers
+   drain and the database connection is closed (SQLite folds the WAL into
+   the file when the last connection closes). Nothing is acknowledged after this point.
+5. **Exec.** The same pid executes the binary, passing the listening sockets
+   in `NG_LISTEN_FDS`. The new image opens the database (migrating the
+   schema if needed), adopts the sockets, and serves the queued
+   connections. The log shows `restart: exec ...`, then `adopted N inherited
+   listening socket(s)` and the usual `listening on :PORT` line.
+
+The gap clients see is steps 3 to 5. Measured on an idle relay with an
+empty database: 0.36 s from the signal to the new `listening on` line, and
+the first 0.1 to 0.2 s of that (the watcher's 100 ms tick and the check)
+happen before any client is touched. It grows with the database open and
+memidx snapshot load, and by up to the grace period if a client does not
+answer the Close. There is never more than
+one process, so never more than one SQLite writer: the new image takes the
+database only after the old one closed it (and a second relay started by
+hand on the same file is refused: `database ... is in use by another
+process`, an flock on the database file).
+
+nginx needs nothing special: `proxy_connect_timeout` and
+`proxy_read_timeout` (the usual 60 s) are longer than the gap. A WebSocket
+client sees a clean close (1001) and reconnects.
+
+**What is not hitless**
+
+- Events a client sent but the relay had not yet acknowledged when the Close
+  went out get no OK; the client resends after reconnecting (the duplicate
+  check makes that safe, an OK'd event is never lost or stored twice).
+  tests/test_zdr.py publishes through three restarts and checks this.
+- Subscriptions, rate-limit buckets, the query cache and the NIP-86 replay
+  window are in memory and start empty. Clients resubscribe themselves.
+- A NIP-86 request whose reply was still pending is cut; a client retries.
+- Changing `--port` (or the bind address) is not handed over: the new
+  image binds the port itself and the log says so.
+- If the new binary passes the check but fails after the exec (a database
+  it refuses, for instance), the process exits non-zero: that is an
+  ordinary restart from here, and systemd's `Restart=on-failure` brings it
+  back. Take a `--backup` before an upgrade, as always. A SIGKILL at any
+  point of the handover is the crash case: the next start recovers from the
+  WAL (tests/test_zdr.py kills at seven points).
+- SIGTERM or SIGINT during a restart cancels the exec and shuts down.
+
+**systemd socket activation** also works, and makes even a crash restart
+hitless for new connections, because systemd, not the relay, owns the
+socket (the relay adopts `LISTEN_FDS` when `LISTEN_PID` is its pid):
+
+```ini
+# nostrogotho.socket
+[Socket]
+ListenStream=127.0.0.1:7447
+[Install]
+WantedBy=sockets.target
+```
+
+```ini
+# nostrogotho.service (add to the unit above): same pid before and after SIGUSR2
+ExecReload=/bin/kill -HUP $MAINPID
+```
+
+`systemctl reload` stays the live config reload; use `systemctl kill -s
+USR2 nostrogotho` for the restart. Without the socket unit, the relay binds
+its own socket at first start and hands it to its successors.
 
 ## Backup and restore
 

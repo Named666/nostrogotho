@@ -9,6 +9,16 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
 | bearssl/ | https://bearssl.org | release tarball bearssl-0.6.tar.gz, sha256 6705bba1714961b41a728dfc5debbe348d2966c117649392f8c8139efc83ff14 | 0.6 | src/, inc/, LICENSE.txt (MIT), README.txt |
 | sqlite3.c/.h | https://sqlite.org amalgamation | 3.54.1 (zip sha3-256 92281c86…e30, matches sqlite.org) | 3.54.1 | sqlite3.c (one local patch, below), sqlite3.h (public domain) |
 
+## uSockets local patches
+- `us_set_listen_backlog` (context/bsd.c): listen(2) backlog for sockets created
+  afterwards, upstream hardcodes 512.
+- `us_socket_context_listen_fd` (context.c, libusockets.h): the listen-socket
+  setup of `us_socket_context_listen` for an fd that is already bound and
+  listening (inherited across the zero-downtime restart, or from systemd). It
+  creates no socket and does not touch the fd's options. Not for TLS contexts.
+  Used by src/net/ngws/ngws.c (`adopt_inherited`); tested by tests/test_zdr.py.
+- Update: re-apply both after replacing src/ (grep for "nostrogotho patch").
+
 ## SQLite local patch (pcache1Rekey)
 - One change, marked "nostrogotho patch" in `pcache1Rekey`: a rekey to the
   lock-page number (PENDING_BYTE / page_size + 1) does not raise the cache's
