@@ -28,8 +28,12 @@ check("every row has a title and an official URL", all(t and (u == f"https://git
 # the rows not marked "no".
 key = os.path.join(tempfile.mkdtemp(prefix="ngreg-"), "relay.key")
 open(key, "w").write("1" * 64); os.chmod(key, 0o600)
+tmp = os.path.dirname(key)
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", os.path.join(tmp, "ca.key"),
+                "-out", os.path.join(tmp, "ca.pem"), "-days", "2", "-subj", "/CN=reg", "-addext", "basicConstraints=critical,CA:TRUE"],
+               check=True, capture_output=True)       # verified_users needs a CA bundle to start
 r = Relay(f"relay_secret_key_file = {key}\nnip43 = 1\nsync_enabled = 1\nrelay_url = ws://127.0.0.1/\n"
-          f"relay_pubkey = {'2' * 64}\n")
+          f"relay_pubkey = {'2' * 64}\nverified_users_mode = enabled\nverified_users_tls_ca_file = {os.path.join(tmp, 'ca.pem')}\n")
 _, body = r.http("/", {"Accept": "application/nostr+json"})
 sn = json.loads(body).get("supported_nips")
 want = [n for n, _, _, when in rows if when != "no"]

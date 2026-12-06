@@ -23,6 +23,7 @@ typedef enum {
     NIP_WHEN_NIP43,         /* nip43 = 1, nip42 != 0 and a relay key */
     NIP_WHEN_SYNC,          /* sync_enabled = 1 */
     NIP_WHEN_NIP86,         /* the NIP-86 API is active */
+    NIP_WHEN_VERIFIED,      /* verified_users_mode = enabled (NIP-05 gates writes) */
     NIP_WHEN_NEVER          /* handled, but not advertised (see note) */
 } nip_when_t;
 

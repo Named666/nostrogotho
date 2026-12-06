@@ -8,6 +8,7 @@
 #include "ng_config.h"
 #include "crypto.h"
 #include "nip86.h"
+#include "nip05.h"
 #include "nip_registry.h"
 
 /* ============================================================================
@@ -34,6 +35,7 @@ static bool nip_when_on(nip_when_t when) {
     case NIP_WHEN_NIP43:     return cfg->info.nip43 && cfg->info.nip42 && crypto_relay_pubkey();
     case NIP_WHEN_SYNC:      return cfg->limits.sync_enabled != 0;
     case NIP_WHEN_NIP86:     return nip86_enabled();
+    case NIP_WHEN_VERIFIED:  return nip05_enforced();
     case NIP_WHEN_NEVER:     return false;
     }
     return false;
@@ -114,7 +116,7 @@ char *nip11_render(void) {
     json_builder_object_key_bool(&b, "payment_required", false);
     /* 11.md: a condition users must meet to write, "including ...
      * min_pow_difficulty"; ordinary anti-spam does not count. */
-    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted() ||
+    json_builder_object_key_bool(&b, "restricted_writes", (info->nip43 && info->members_only) || nip86_writes_restricted() || nip05_enforced() ||
                                                           info->min_pow_difficulty > 0);
     /* Seconds before / after now an accepted created_at may lie; 0 = no
      * limit, so the key is left out (a 0 would read as "now only"). */

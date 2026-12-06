@@ -12,8 +12,8 @@ static const nip_info_t rows[] = {
     { 2,  "Follow List", NIP_URL("02"), NIP_WHEN_ALWAYS, "kind 3 is replaceable: the newest list per author replaces the older ones" },
     { 3,  "OpenTimestamps Attestations for Events", NIP_URL("03"), NIP_WHEN_NEVER,
       "kind 1040 stored and queryable by #e / #k; proofs are not verified (clients verify). Client-side, unrecommended" },
-    { 5,  "Mapping Nostr keys to DNS-based internet identifiers", NIP_URL("05"), NIP_WHEN_NEVER,
-      "no relay-side requirement; kind 0 nip05 fields are stored as published. Client-side" },
+    { 5,  "Mapping Nostr keys to DNS-based internet identifiers", NIP_URL("05"), NIP_WHEN_VERIFIED,
+      "client-side NIP with no relay requirement, so advertised only while the opt-in verified-users policy (nostr-rs-relay's verified_users) gates writes; otherwise kind 0 nip05 fields are stored as published" },
     { 9,  "Event Deletion Request", NIP_URL("09"), NIP_WHEN_ALWAYS, "" },
     { 11, "Relay Information Document", NIP_URL("11"), NIP_WHEN_ALWAYS, "" },
     { 12, "Generic Tag Queries", NIP_URL("12"), NIP_WHEN_ALWAYS, "moved to NIP-01: #<letter> filters on all 52 single-letter tags" },
@@ -58,6 +58,7 @@ const char *nip_when_text(nip_when_t when) {
     case NIP_WHEN_NIP43:     return "when nip43 = 1, nip42 != 0 and relay_secret_key_file is set";
     case NIP_WHEN_SYNC:      return "when sync_enabled = 1 (default 0)";
     case NIP_WHEN_NIP86:     return "when the API is active (nip86 = auto with an admin and a URL)";
+    case NIP_WHEN_VERIFIED:  return "when verified_users_mode = enabled (default disabled)";
     case NIP_WHEN_NEVER:     return "no";
     }
     return "no";
