@@ -82,7 +82,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(query_threads); KEEP(listen_backlog);
     KEEP(conn_outbound_max); KEEP(total_outbound_max); KEEP(worker_queue_max);
     KEEP(writer_queue_max); KEEP(conn_pending_max); KEEP(read_pause); KEEP(stats_log_secs);
-    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire);
+    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire); KEEP(verified);
     KEEP(limits.max_message_length); KEEP(limits.search); KEEP(limits.tag_index_letters);
     KEEP(limits.tag_index_max_per_event); KEEP(limits.tag_index); KEEP(limits.tag_index_memory_mb);
     KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
@@ -102,6 +102,9 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->writer_queue_max = 65536;
     cfg->conn_pending_max = 1024;
     cfg->config_reload = 1;
+    cfg->verified.verify_expiration = 7 * 86400;            /* nostr-rs-relay's documented examples: 1 week, 24 hours, 20 failures */
+    cfg->verified.verify_update_frequency = 86400;
+    cfg->verified.max_consecutive_failures = 20;
     limits_defaults(&cfg->limits);
     info_defaults(&cfg->info);
     cfg->policy.event_ip_burst = 60;
@@ -243,8 +246,56 @@ bool ng_parse_size(const char *v, size_t lo, size_t hi, size_t *out) {
     return true;
 }
 
+bool ng_parse_duration(const char *v, size_t lo, size_t hi, size_t *out) {
+    static const struct { const char *name; unsigned long long secs; } units[] = {
+        { "s", 1 }, { "sec", 1 }, { "secs", 1 }, { "second", 1 }, { "seconds", 1 },
+        { "m", 60 }, { "min", 60 }, { "mins", 60 }, { "minute", 60 }, { "minutes", 60 },
+        { "h", 3600 }, { "hr", 3600 }, { "hrs", 3600 }, { "hour", 3600 }, { "hours", 3600 },
+        { "d", 86400 }, { "day", 86400 }, { "days", 86400 },
+        { "w", 604800 }, { "week", 604800 }, { "weeks", 604800 },
+    };
+    if (!v) return false;
+    unsigned long long total = 0;
+    int terms = 0;
+    const char *p = v;
+    for (;;) {
+        while (*p == ' ') p++;
+        if (!*p) break;
+        if (*p < '0' || *p > '9') return false;
+        unsigned long long x = 0;
+        while (*p >= '0' && *p <= '9') {
+            if (x > (1ull << 40)) return false;
+            x = x * 10 + (unsigned) (*p++ - '0');
+        }
+        while (*p == ' ') p++;
+        char u[12];
+        size_t n = 0;
+        while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) {
+            if (n + 1 >= sizeof u) return false;
+            u[n++] = (char) (*p >= 'A' && *p <= 'Z' ? *p + 32 : *p);
+            p++;
+        }
+        u[n] = '\0';
+        unsigned long long m = 1;
+        if (n) {
+            size_t i = 0;
+            while (i < sizeof units / sizeof units[0] && strcmp(units[i].name, u)) i++;
+            if (i == sizeof units / sizeof units[0]) return false;
+            m = units[i].secs;
+        } else if (terms || *p) {
+            return false;                       /* a bare number is the whole value */
+        }
+        total += x * m;
+        terms++;
+        if (total > (1ull << 40)) return false;
+    }
+    if (!terms || total < lo || total > hi) return false;
+    *out = (size_t) total;
+    return true;
+}
+
 /* Value kinds of the key table. */
-typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST } kind_t;
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST, K_DUR, K_VMODE } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -360,6 +411,15 @@ static const cfg_key_t keys[] = {
     { "acquire_repair_secs", K_INT,    0, 604800,                        F(acquire.repair_secs) },
     { "acquire_repair_window_secs", K_INT, 60, 1 << 30,                  F(acquire.repair_window_secs) },
     { "acquire_repair_max_items", K_INT, 1, 10000000,                    F(acquire.repair_max_items) },
+    { "verified_users_mode", K_VMODE,  0, 0,                             F(verified.mode) },
+    { "verified_users_domain_whitelist", K_STR, 0, sizeof(((ng_verified_t *) 0)->domain_whitelist), F(verified.domain_whitelist) },
+    { "verified_users_domain_blacklist", K_STR, 0, sizeof(((ng_verified_t *) 0)->domain_blacklist), F(verified.domain_blacklist) },
+    { "verified_users_verify_expiration", K_DUR, 1, 10 * 365 * 86400,    F(verified.verify_expiration) },
+    { "verified_users_verify_update_frequency", K_DUR, 1, 10 * 365 * 86400, F(verified.verify_update_frequency) },
+    { "verified_users_max_consecutive_failures", K_INT, 0, 1000000,      F(verified.max_consecutive_failures) },
+    { "verified_users_tls_ca_file", K_STR, 0, sizeof(((ng_verified_t *) 0)->tls_ca_file), F(verified.tls_ca_file) },
+    { "verified_users_connect_to", K_STR, 0, sizeof(((ng_verified_t *) 0)->connect_to), F(verified.connect_to) },
+    { "verified_users_allow_private", K_INT, 0, 1,                       F(verified.allow_private) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
 };
 #undef F
@@ -389,6 +449,16 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
     case K_INT:
         if (!ng_parse_size(value, k->lo, k->hi, &v)) return NG_E_RANGE;
         *(int *) (void *) field = (int) v;          /* hi <= 2^30: fits */
+        return NG_OK;
+    case K_DUR:
+        if (!ng_parse_duration(value, k->lo, k->hi, &v)) return NG_E_RANGE;
+        *(int *) (void *) field = (int) v;
+        return NG_OK;
+    case K_VMODE:
+        if (strcmp(value, "disabled") == 0) cfg->verified.mode = NG_VERIFIED_OFF;
+        else if (strcmp(value, "passive") == 0) cfg->verified.mode = NG_VERIFIED_PASSIVE;
+        else if (strcmp(value, "enabled") == 0) cfg->verified.mode = NG_VERIFIED_ENABLED;
+        else return NG_E_INVALID;
         return NG_OK;
     case K_SIZE:
         if (!ng_parse_size(value, k->lo, k->hi, &v)) return NG_E_RANGE;
