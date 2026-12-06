@@ -203,11 +203,19 @@ publish(S, se)
 allb = {e["id"] for e in re_ + se}
 check("both <-> both: union", allb <= until(lambda: ids_on(R), 15, ok=lambda s: allb <= s) and
       allb <= until(lambda: ids_on(S), 15, ok=lambda s: allb <= s))
-# ASan is slower: wait for the pusher to scan the peer's rows rather than
-# assuming 1.5 s is enough for the skip counters to move.
-sk = until(lambda: metric(R, "mirror_skipped_total", S.url) + metric(S, "mirror_skipped_total", R.url),
-           15, ok=lambda v: v > 0)
-check("both <-> both: events pulled from the peer are skipped, not echoed", sk > 0, sk)
+# Skip counts rise when pull stored the event (from_relay). If the peer's
+# push arrived first, it was stored as a normal client EVENT and the
+# originator answers "duplicate:" instead; skipped_total can stay 0. The
+# invariant is that the echo is bounded, not that one path always wins.
+def both_stats():
+    return (metric(R, "mirror_skipped_total", S.url) + metric(S, "mirror_skipped_total", R.url),
+            metric(R, "mirror_duplicate_total", S.url) + metric(S, "mirror_duplicate_total", R.url),
+            metric(R, "mirror_sent_total", S.url), metric(S, "mirror_sent_total", R.url))
+until(lambda: both_stats()[0] > 0 or both_stats()[1] > 0, 15)
+s1 = both_stats(); time.sleep(1.5); s2 = both_stats()
+check("both <-> both: the echo stops", s1[2:4] == s2[2:4], (s1, s2))
+check("both <-> both: events pulled from the peer are skipped, not echoed",
+      s2[0] > 0 or s2[1] > 0, s2)
 R.stop(); S.stop()
 
 # ---- 7. AUTH-required upstream -----------------------------------------------
