@@ -30,17 +30,28 @@
 #include <time.h>
 #include <unistd.h>
 
-#define HO_VERSION 1u
+#define HO_VERSION NGWS_HANDOVER_VERSION
 #define F_TLS 1u
 #define F_PING 2u
 #define F_HTTP 4u                  /* an HTTP connection between requests (or mid-request) */
 
 /* Handed over as it is: a WebSocket, or an HTTP connection with no reply
  * pending and no TLS handshake in progress (the BearSSL engine is not
- * carried over). Anything else gets the grace period, then is closed. */
+ * carried over). A socket we are already closing is neither handed over
+ * nor a loss: it is flushed and closed (closing()). Anything else gets the
+ * quiesce wait and the grace period, then is closed. */
 static bool portable(sockx_t *x) {
     if (x->state == ST_WS) return true;
     return x->state == ST_HTTP && !nx_tls_handshaking(x) && !x->shutdown_after_flush && !us_socket_is_shut_down(0, S(x));
+}
+static bool closing(sockx_t *x) {
+    return x->state == ST_CLOSING || x->shutdown_after_flush || (x->state == ST_HTTP && us_socket_is_shut_down(0, S(x)));
+}
+/* In flight: finishing it is worth waiting for (a handshake, a reply to
+ * come, a closing socket's last bytes still in user space). */
+static bool in_flight(sockx_t *x) {
+    if (closing(x)) return x->io->olen > x->io->ooff || x->qbytes;
+    return !portable(x);
 }
 
 /* ------------------------------------------------------------ bytes --- */
@@ -84,7 +95,7 @@ static void freeze_timer_cb(struct us_timer_t *t) {
     ngws_loop_t *l = *(ngws_loop_t **) us_timer_ext(t);
     for (struct us_socket_t *s = l->ctx->head_sockets, *nx; s; s = nx) {
         nx = s->next;
-        if (!us_socket_is_closed(0, s) && !portable(X(s))) us_socket_close(0, s, 0, NULL);
+        if (!us_socket_is_closed(0, s) && !portable(X(s)) && !closing(X(s))) us_socket_close(0, s, 0, NULL);
     }
     nx_loop_freeze_check(l);
 }
@@ -92,6 +103,7 @@ static void freeze_timer_cb(struct us_timer_t *t) {
 void nx_loop_freeze(ngws_loop_t *l) {
     if (l->frozen || !l->ctx) return;
     l->frozen = true;
+    if (l->quiet_timer) { us_timer_close(l->quiet_timer); l->quiet_timer = NULL; }
     nx_close_listeners(l);
     for (struct us_socket_t *s = l->ctx->head_sockets, *nx; s; s = nx) {
         nx = s->next;
@@ -107,10 +119,45 @@ void nx_loop_freeze(ngws_loop_t *l) {
     nx_loop_freeze_check(l);
 }
 
+/* ---------------------------------------------------------- quiesce --- */
+static void quiet_scan(ngws_loop_t *l) {
+    int n = 0;
+    for (struct us_socket_t *s = l->ctx ? l->ctx->head_sockets : NULL; s; s = s->next)
+        if (!us_socket_is_closed(0, s) && in_flight(X(s))) n++;
+    ng_atomic_fetch_add(&l->srv->n_inflight, n - l->inflight);
+    l->inflight = n;
+    if (n || l->quiet) return;
+    l->quiet = true;
+    if (l->quiet_timer) { us_timer_close(l->quiet_timer); l->quiet_timer = NULL; }
+    ng_atomic_fetch_add(&l->srv->n_quiet, 1);
+}
+
+static void quiet_timer_cb(struct us_timer_t *t) { quiet_scan(*(ngws_loop_t **) us_timer_ext(t)); }
+
+void nx_loop_quiesce(ngws_loop_t *l) {
+    if (l->quiescing || !l->ctx) return;
+    l->quiescing = true;
+    nx_close_listeners(l);
+    if (!l->frozen && (l->quiet_timer = us_create_timer(l->loop, 0, sizeof(ngws_loop_t *))) != NULL) {
+        *(ngws_loop_t **) us_timer_ext(l->quiet_timer) = l;
+        us_timer_set(l->quiet_timer, quiet_timer_cb, 5, 5);
+    }
+    quiet_scan(l);
+}
+
+bool ngws_server_quiesce(ngws_server_t *srv) {
+    if (ng_atomic_load(&srv->stopping) || ng_atomic_exchange(&srv->quiescing, true)) return false;
+    ng_atomic_store(&srv->handover, true);       /* nx_close_listeners keeps copies */
+    for (int i = 0; i < srv->n_loops; i++) if (srv->loops[i].loop) us_wakeup_loop(srv->loops[i].loop);
+    return true;
+}
+bool ngws_server_quiet(ngws_server_t *srv) { return ng_atomic_load(&srv->n_quiet) >= srv->n_loops; }
+int ngws_server_inflight(ngws_server_t *srv) { return ng_atomic_load(&srv->n_inflight); }
+
 void nx_loop_freeze_check(ngws_loop_t *l) {
     if (!l->frozen || l->settled) return;
     for (struct us_socket_t *s = l->ctx->head_sockets; s; s = s->next)
-        if (!us_socket_is_closed(0, s) && !portable(X(s))) return;
+        if (!us_socket_is_closed(0, s) && !portable(X(s)) && !closing(X(s))) return;
     l->settled = true;
     if (l->freeze_timer) { us_timer_close(l->freeze_timer); l->freeze_timer = NULL; }
     ng_atomic_fetch_add(&l->srv->n_settled, 1);
@@ -153,16 +200,16 @@ static bool save_one(ngws_loop_t *l, sockx_t *x, int fd) {
  * before it (the application stopped first), so it is all queued here. */
 static void loop_save(ngws_task_t *t, ngws_loop_t *l) {
     (void) t;
-    unsigned saved = 0, closed = 0;
+    unsigned saved = 0, closed = 0, winding = 0;
     size_t unsent = 0;
     if (!l->ho && (l->ho = (nx_wbuf_t *) calloc(1, sizeof *l->ho)) == NULL) fprintf(stderr, "ngws: handover: out of memory\n");
     for (struct us_socket_t *s = l->ctx ? l->ctx->head_sockets : NULL, *nx; s; s = nx) {
         nx = s->next;
         if (us_socket_is_closed(0, s)) continue;
         sockx_t *x = X(s);
-        if (portable(x) && l->ho) {
+        if ((portable(x) && l->ho) || closing(x)) {
             if (x->dpos) nx_dirty_del(x);
-            nx_flush(x);                         /* the kernel takes what it can; the rest is saved */
+            nx_flush(x);                         /* the kernel takes what it can; the rest is saved (closing: lost with it) */
         }
         int fd = -1;
         if (!us_socket_is_closed(0, s) && portable(x) && l->ho && !l->ho->oom && !x->qhead) {
@@ -171,6 +218,7 @@ static void loop_save(ngws_task_t *t, ngws_loop_t *l) {
         }
         if (us_socket_is_closed(0, s)) continue;
         if (fd >= 0) { x->opened = 0; saved++; unsent += x->io->olen - x->io->ooff; }   /* handed over: no on_close, the fd stays open */
+        else if (closing(x)) winding++;
         else closed++;
         us_socket_close(0, s, 0, NULL);
     }
@@ -179,7 +227,7 @@ static void loop_save(ngws_task_t *t, ngws_loop_t *l) {
     if (l->ctx && !l->ctx_closed) nx_close_listeners(l);
     if (l->ctx) us_socket_context_close(0, l->ctx);
     l->ctx_closed = true;                        /* a later stop has nothing to close here */
-    if (saved || closed) fprintf(stderr, "ngws: handover: loop %d saved %u connection(s) (%zu bytes unsent), closed %u\n", l->idx, saved, unsent, closed);
+    if (saved || closed || winding) fprintf(stderr, "ngws: handover: loop %d saved %u connection(s) (%zu bytes unsent), %u already closing (flushed, not counted), closed %u\n", l->idx, saved, unsent, winding, closed);
 }
 
 void ngws_server_handover(ngws_server_t *srv) {
@@ -274,7 +322,7 @@ void nx_loop_restore(ngws_loop_t *l) {
     if (!r.n) return;
     const unsigned char *magic = nx_get(&r, 4);
     uint32_t ver = nx_get_u32(&r), n = nx_get_u32(&r);
-    if (r.bad || memcmp(magic, "NGHO", 4) != 0 || ver != HO_VERSION || !nx_get(&r, (size_t) n * 4)) return;   /* ngws_server_run closed them */
+    if (r.bad || memcmp(magic, "NGHO", 4) != 0 || ver < NGWS_HANDOVER_READS_MIN || ver > HO_VERSION || !nx_get(&r, (size_t) n * 4)) return;   /* ngws_server_run closed them */
     unsigned got = 0;
     while (r.n && !r.bad) {
         uint32_t rl = nx_get_u32(&r);
@@ -287,6 +335,7 @@ void nx_loop_restore(ngws_loop_t *l) {
         got++;
     }
     if (got) fprintf(stderr, "ngws: loop %d restored %u connection(s)\n", l->idx, got);
+    ng_atomic_fetch_add(&srv->n_conn_restored, (int) got);
     /* Hand the restored connections' jobs (their subscriptions) to the
      * workers now, not at the first loop_post: see nx_restore_barrier. */
     for (uint32_t i = 0; i < l->n_defer; i++) l->defer[i].fn(l->defer[i].arg);
@@ -306,6 +355,8 @@ void nx_restore_barrier(ngws_loop_t *l) {
         struct timespec ts = { 0, 1000000L };
         nanosleep(&ts, NULL);
     }
+    if (ng_atomic_load(&srv->n_restored) >= srv->n_loops && !ng_atomic_exchange(&srv->restored_said, true) && srv->cfg.on_restored)
+        srv->cfg.on_restored((unsigned) ng_atomic_load(&srv->n_conn_restored));
 }
 
 /* ngws_server_run, before the loops start: an unreadable handover (another
@@ -321,9 +372,9 @@ bool nx_handover_check(ngws_server_t *srv) {
         fprintf(stderr, "ngws: the handover state is unreadable, its connections are lost\n");
         return false;
     }
-    bool ok = ver == HO_VERSION;
+    bool ok = ver >= NGWS_HANDOVER_READS_MIN && ver <= HO_VERSION;
     if (!ok) {
-        fprintf(stderr, "ngws: handover state version %u (this image reads %u): closing its %u connection(s)\n", ver, HO_VERSION, n);
+        fprintf(stderr, "ngws: handover state version %u (this image reads %u-%u): closing its %u connection(s)\n", ver, NGWS_HANDOVER_READS_MIN, HO_VERSION, n);
         for (uint32_t i = 0; i < n && !r.bad; i++) { int fd = (int) nx_get_u32(&r); if (!r.bad && fd > 2) close(fd); }
     }
     return ok;

@@ -103,6 +103,9 @@ struct ngws_loop {
     int64_t busy_ms;                    /* last iteration that queued output */
     unsigned char *tls_buf;             /* TLS: records sealed for one write (NX_TLS_SCRATCH) */
     /* live restart (ngws_handover.c) */
+    int inflight;                       /* in-flight sockets at the last quiet scan */
+    bool quiescing, quiet;              /* stopped accepting; no handshake or HTTP request in flight (ngws_server_quiesce) */
+    struct us_timer_t *quiet_timer;
     bool frozen, settled;               /* not reading WebSockets; only WebSockets left */
     struct us_timer_t *freeze_timer;    /* closes the other sockets after stop_grace_ms */
     ngws_task_t save_task;
@@ -125,6 +128,10 @@ struct ngws_server {
     pthread_mutex_t tls_mu;             /* guards tls (swapped by ngws_server_set_tls) */
     ngws_tls_creds_t *tls;              /* credentials for new handshakes; NULL: no TLS */
     ng_atomic_bool tls_on;              /* tls != NULL, read without the lock */
+    ng_atomic_bool quiescing;           /* live restart: ngws_server_quiesce ran */
+    ng_atomic_int n_quiet, n_inflight;  /* loops with nothing in flight; in-flight sockets at the last scan */
+    ng_atomic_bool restored_said;       /* cfg.on_restored was called */
+    ng_atomic_int n_conn_restored;      /* sockets adopted from the previous image */
     ng_atomic_bool freezing;            /* live restart: ngws_server_freeze ran */
     ng_atomic_int n_settled;            /* loops with only WebSockets left */
     unsigned char *ho_data; size_t ho_len;   /* ngws_server_handover_data */
@@ -188,6 +195,7 @@ uint32_t nx_get_u32(nx_rbuf_t *r);
 uint64_t nx_get_u64(nx_rbuf_t *r);
 const unsigned char *nx_get(nx_rbuf_t *r, size_t n);
 void nx_loop_freeze(ngws_loop_t *l);               /* loop thread, once freezing is set */
+void nx_loop_quiesce(ngws_loop_t *l);              /* loop thread, once quiescing is set */
 void nx_loop_freeze_check(ngws_loop_t *l);         /* loop_post while frozen */
 void nx_freeze_sock(sockx_t *x);                   /* stop reading it (WebSocket / idle HTTP) while frozen */
 void nx_restore_barrier(ngws_loop_t *l);

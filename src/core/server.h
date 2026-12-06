@@ -27,6 +27,15 @@ void server_stop(void);
  * systemd's LISTEN_FDS) instead of binding, and restores the connections. */
 bool server_stop_for_restart(void);
 bool server_handover_env(void);
+/* The handover format this build writes and reads (versions rmin..rmax,
+ * rmax = writes). The restart preflight runs the new binary with
+ * --check-config, which prints them ("handover-format: writes=W
+ * reads=A-B"); a restart is refused unless W is within the new binary's
+ * range, so the exec never drops connections for a format it cannot read. */
+void server_handover_formats(unsigned *writes, unsigned *rmin);
+/* Called once when the server is up and the previous image's connections
+ * (n, possibly 0) are adopted: the first start, or the end of a restart. */
+void server_set_ready_hook(void (*fn)(unsigned restored));
 
 /* TLS (docs/TLS.md): the credentials of c (tls_cert_file / tls_key_file).
  * server_tls_check loads and drops them (startup and the restart

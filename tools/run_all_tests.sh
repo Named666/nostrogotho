@@ -13,7 +13,7 @@ J=${J:-$(nproc)}
 rm -rf "$L"; mkdir -p "$L"
 
 # Longest first (they bound the wall time).
-ALL="consistency acquire mirror zdr overload nips nips_sqlite memidx_crash acquire_bad fetch sub_release zdr_live zdr_services plain_policy
+ALL="consistency acquire mirror zdr overload nips nips_sqlite memidx_crash acquire_bad fetch sub_release zdr_live zdr_services plain_policy zdr_quiet
 acquire_targeted acquire_hinted acquire_tls acquire_repair rebind durability wal_truncate qcache tls
 segment nip77 nip86 nip_compat nip_compat_sqlite nip_registry nip05 negentropy provenance projections rank followers_count qcache_churn handoff tricks query_merge query_offload
 interest_share metrics export backup migration follow_list replaceable_compat

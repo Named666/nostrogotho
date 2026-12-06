@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include "platform/ng_atomic.h"
 
@@ -175,42 +176,131 @@ static void sigint_handler(int sig) {
     server_stop();
 }
 
-/* The preflight: exe_path with the same arguments plus --check-config. */
-static bool restart_preflight(void) {
+/* ---------------------------------------------------------- status file
+ * <database>.status (one relay per database: the flock): what `./nob
+ * upgrade` and operators read. key=value lines, replaced atomically. */
+static char status_path[4096];
+static pthread_mutex_t status_mu = PTHREAD_MUTEX_INITIALIZER;
+static long status_restarts, status_refusals;
+static unsigned status_restored;
+static char status_refusal[300];
+static time_t status_started;
+static long status_exe_mtime;
+
+static void status_write(const char *state) {
+    if (!status_path[0]) return;
+    unsigned w = 0, rmin = 0;
+    server_handover_formats(&w, &rmin);
+    pthread_mutex_lock(&status_mu);
+    char tmp[sizeof status_path + 8];
+    snprintf(tmp, sizeof tmp, "%s.tmp", status_path);
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        fprintf(f, "pid=%ld\nstate=%s\nexe=%s\nexe_mtime=%ld\nstarted=%ld\nrestarts=%ld\nrestored=%u\nhandover_writes=%u\nhandover_reads=%u-%u\nrefusals=%ld\nrefusal=%s\n",
+                (long) getpid(), state, exe_path, status_exe_mtime, (long) status_started, status_restarts, status_restored, w, rmin, w,
+                status_refusals, status_refusal);
+        if (fclose(f) == 0) rename(tmp, status_path); else unlink(tmp);
+    }
+    pthread_mutex_unlock(&status_mu);
+}
+
+static void status_ready(unsigned restored) {          /* the server is up, the previous image's connections adopted */
+    const char *e = getenv("NG_RESTARTS");
+    status_restarts = e ? atol(e) : 0;
+    status_restored = restored;
+    unsetenv("NG_RESTARTS");
+    status_write("serving");
+}
+
+static void status_init(const char *db) {
+    if (!db || !*db || !strncmp(db, "file:", 5) || !strncmp(db, ":memory:", 8)) return;
+    char abs[4000];
+    if (db[0] == '/') snprintf(abs, sizeof abs, "%s", db);
+    else {
+        char cwd[3000];
+        if (!getcwd(cwd, sizeof cwd)) return;
+        snprintf(abs, sizeof abs, "%s/%s", cwd, db);
+    }
+    snprintf(status_path, sizeof status_path, "%s.status", abs);
+    status_started = time(NULL);
+    struct stat st;
+    status_exe_mtime = stat(exe_path, &st) == 0 ? (long) st.st_mtime : 0;
+}
+
+/* The preflight: exe_path with the same arguments plus --check-config. The
+ * new binary must start, accept this config (and TLS files), and report a
+ * handover format it can read ("handover-format: writes=W reads=A-B" on
+ * stdout; a binary without that line predates the live handover). On any
+ * failure the reason goes in why and the relay keeps serving. */
+static bool restart_preflight(char *why, size_t cap) {
     int argc = 0;
     while (saved_argv[argc]) argc++;
     char **av = (char **) calloc((size_t) argc + 2, sizeof(*av));
-    if (!av) return false;
+    int pfd[2];
+    if (!av || pipe(pfd) != 0) { free(av); snprintf(why, cap, "cannot start the check (%s)", strerror(errno)); return false; }
     av[0] = exe_path;
     for (int i = 1; i < argc; i++) av[i] = (char *) saved_argv[i];
     av[argc] = (char *) "--check-config";
     pid_t pid = fork();
-    if (pid == 0) { execv(exe_path, av); fprintf(stderr, "restart: cannot run %s: %s\n", exe_path, strerror(errno)); _exit(127); }
-    free(av);
-    if (pid < 0) { perror("restart: fork"); return false; }
-    int st = 0;
-    for (int i = 0; i < 300; i++) {                       /* 15 s */
-        pid_t w = waitpid(pid, &st, WNOHANG);
-        if (w == pid) return WIFEXITED(st) && WEXITSTATUS(st) == 0;
-        if (w < 0 && errno != EINTR) return false;
-        struct timespec ts = { 0, 50 * 1000000L };
-        nanosleep(&ts, NULL);
+    if (pid == 0) {
+        dup2(pfd[1], 1); close(pfd[0]); close(pfd[1]);
+        execv(exe_path, av);
+        fprintf(stderr, "restart: cannot run %s: %s\n", exe_path, strerror(errno)); _exit(127);
     }
-    kill(pid, SIGKILL); waitpid(pid, &st, 0);
-    return false;
+    free(av);
+    close(pfd[1]);
+    if (pid < 0) { close(pfd[0]); snprintf(why, cap, "fork: %s", strerror(errno)); return false; }
+    fcntl(pfd[0], F_SETFL, fcntl(pfd[0], F_GETFL) | O_NONBLOCK);
+    char out[2048]; size_t on = 0;
+    int st = 0; bool done = false;
+    for (int i = 0; i < 300 && !done; i++) {              /* 15 s */
+        ssize_t r;
+        while (on < sizeof out - 1 && (r = read(pfd[0], out + on, sizeof out - 1 - on)) > 0) on += (size_t) r;
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) done = true;
+        else if (w < 0 && errno != EINTR) break;
+        else { struct timespec ts = { 0, 50 * 1000000L }; nanosleep(&ts, NULL); }
+    }
+    ssize_t r;
+    while (done && on < sizeof out - 1 && (r = read(pfd[0], out + on, sizeof out - 1 - on)) > 0) on += (size_t) r;
+    close(pfd[0]);
+    out[on] = '\0';
+    if (!done) { kill(pid, SIGKILL); waitpid(pid, &st, 0); snprintf(why, cap, "the new binary's check did not finish in 15 s"); return false; }
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+        snprintf(why, cap, "the new binary or config does not start (check exit %d; its message is above)", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+        return false;
+    }
+    unsigned w = 0, rmin = 0, ra = 0, rb = 0, ww = 0;
+    server_handover_formats(&w, &rmin);
+    const char *line = strstr(out, "handover-format:");
+    if (!line || sscanf(line, "handover-format: writes=%u reads=%u-%u", &ww, &ra, &rb) != 3) {
+        snprintf(why, cap, "the new binary does not report a handover format (older than the live handover): restarting into it would close every connection");
+        return false;
+    }
+    if (w < ra || w > rb) {
+        snprintf(why, cap, "the new binary reads handover format %u-%u, this one writes %u: restarting would close every connection", ra, rb, w);
+        return false;
+    }
+    return true;
 }
 
 static void restart_begin(void) {
     if (ng_atomic_load(&terminating)) return;
     fprintf(stderr, "restart: SIGUSR2, checking %s with this config\n", exe_path);
-    if (!restart_preflight()) {
-        fprintf(stderr, "restart: refused, the new binary or config does not start; still serving\n");
+    char why[300];
+    if (!restart_preflight(why, sizeof why)) {
+        fprintf(stderr, "restart: refused, %s; still serving\n", why);
+        status_refusals++;
+        snprintf(status_refusal, sizeof status_refusal, "%s", why);
+        status_write("serving");
         return;
     }
+    status_write("restarting");
     ng_atomic_store(&restart_armed, true);
     if (!server_stop_for_restart()) {
         ng_atomic_store(&restart_armed, false);
         fprintf(stderr, "restart: not running or already stopping\n");
+        status_write("serving");
         return;
     }
     fprintf(stderr, "restart: connections handed over, committed, exec next\n");
@@ -482,13 +572,30 @@ int main(int argc, const char **argv) {
     over_url = service_url && *service_url ? service_url : NULL;
     over_pow = min_pow; over_lower = lower_limit; over_upper = upper_limit;
     if (!read_config(&cfg) || !apply_startup() || !apply_policy(&cfg.policy) || !server_tls_check(&cfg)) return 1;
-    if (check_config) { fprintf(stderr, "config ok: %s\n", config_path); return 0; }   /* the restart preflight */
+    if (check_config) {                    /* the restart preflight (and ./nob upgrade) */
+        unsigned hw, hmin;
+        server_handover_formats(&hw, &hmin);
+        const char *t = getenv("NG_TEST_HANDOVER_READS");   /* tests: pretend to read another range, "A-B" */
+        unsigned ta, tb;
+        if (t && sscanf(t, "%u-%u", &ta, &tb) == 2) { hmin = ta; hw = tb; }
+        fprintf(stderr, "config ok: %s\n", config_path);
+        printf("handover-format: writes=%u reads=%u-%u\n", hw, hmin, hw);
+        return 0;
+    }
     if (!ng_config_publish(&cfg)) return 1;
 
     saved_argv = (const char *const *) argv;
     { ssize_t n = readlink("/proc/self/exe", exe_path, sizeof exe_path - 1);
-      if (n <= 0) n = (ssize_t) snprintf(exe_path, sizeof exe_path, "%s", argv[0]); else exe_path[n] = '\0'; }
+      if (n <= 0) n = (ssize_t) snprintf(exe_path, sizeof exe_path, "%s", argv[0]); else exe_path[n] = '\0';
+      /* The file was replaced while this image runs (mv/rename over it, or
+       * ./nob upgrade): Linux reports "path (deleted)". The restart execs
+       * the new file at that path. */
+      static const char gone[] = " (deleted)";
+      size_t gl = sizeof gone - 1, el = strlen(exe_path);
+      if (el > gl && !strcmp(exe_path + el - gl, gone)) exe_path[el - gl] = '\0'; }
     signal(SIGUSR2, sigusr2_handler);
+    status_init(db_path ? db_path : "./nostrogotho.sqlite");
+    server_set_ready_hook(status_ready);
 
     /* Every thread started from here on inherits SIGINT/SIGTERM blocked;
      * ngws_server_run unblocks them in this thread once its loop threads
@@ -512,6 +619,9 @@ int main(int argc, const char **argv) {
     if (result && ng_atomic_load(&restart_armed) && !ng_atomic_load(&terminating)) {
         /* the database is closed and no other thread runs: become the new binary */
         if (server_handover_env()) {
+            char rs[32];
+            snprintf(rs, sizeof rs, "%ld", status_restarts + 1);
+            setenv("NG_RESTARTS", rs, 1);
             fprintf(stderr, "restart: exec %s\n", exe_path);
             execv(exe_path, (char *const *) saved_argv);
             fprintf(stderr, "restart: exec %s failed: %s\n", exe_path, strerror(errno));

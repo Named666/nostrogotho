@@ -362,6 +362,11 @@ static bool on_save(ngws_socket_t *ws, unsigned char **buf, size_t *len, size_t 
     return relay_core_conn_save(&c->base, buf, len, cap);
 }
 
+void server_handover_formats(unsigned *writes, unsigned *rmin) { *writes = NGWS_HANDOVER_VERSION; *rmin = NGWS_HANDOVER_READS_MIN; }
+static void (*ready_hook)(unsigned);
+void server_set_ready_hook(void (*fn)(unsigned restored)) { ready_hook = fn; }
+static void on_restored(unsigned n) { if (ready_hook) ready_hook(n); }
+
 static bool on_restore(ngws_socket_t *ws, const void *data, size_t len) {
     const unsigned char *d = (const unsigned char *) data;
     ng_conn_t *c = len >= 17 && d[0] <= 16 ? conn_new(ws) : NULL;
@@ -634,7 +639,7 @@ bool server_run(int port) {
         cfg.restore = handover_buf = handover_from_env(&cfg.restore_len);   /* before inherit_from_env clears NG_LISTEN_PID */
         cfg.n_inherit = inherit_from_env(); cfg.inherit_fds = inherited_fds;
         cfg.stop_grace_ms = (unsigned) env_int("NG_STOP_GRACE_MS", 1000);   /* clients get this long to answer Close(1001) */
-        cfg.on_save = on_save; cfg.on_restore = on_restore;
+        cfg.on_save = on_save; cfg.on_restore = on_restore; cfg.on_restored = on_restored;
         ngws_server_t *created = ngws_server_create(&cfg);
         if (created && tls) {
             fprintf(stderr, "tls: serving wss:// and https:// (%s); plain ws:// only from loopback%s\n", ngws_tls_creds_describe(tls),
@@ -705,10 +710,20 @@ bool server_stop_for_restart(void) {
     pthread_mutex_lock(&stop_mu);
     nip_plugins_stop();
     pthread_mutex_unlock(&stop_mu);
+    /* Quiesce: stop accepting (the kernel queues connects) but keep serving
+     * every established connection while the TLS handshakes, HTTP requests
+     * awaiting a reply and closing sockets in flight finish. Nobody is
+     * paused by this wait; the bound only decides when a straggler is
+     * given up on. */
+    if (!ngws_server_quiesce(s)) return false;
+    long wait_ms = env_int("NG_RESTART_WAIT_MS", 5000), waited_q = 0;
+    for (; !ngws_server_quiet(s) && waited_q < wait_ms; waited_q += 2) sleep_ms(2);
+    if (waited_q >= wait_ms) fprintf(stderr, "restart: %d handshake(s) / request(s) still in flight after %ld ms: they will be closed\n", ngws_server_inflight(s), wait_ms);
+    else if (waited_q) fprintf(stderr, "restart: handshakes and requests in flight finished in %ld ms (connections kept serving)\n", waited_q);
     if (!ngws_server_freeze(s)) return false;
     pthread_mutex_lock(&stop_mu);
     long grace = env_int("NG_STOP_GRACE_MS", 1000);
-    fprintf(stderr, "restart: freezing connections (handshakes and HTTP get %ld ms)\n", grace);
+    fprintf(stderr, "restart: freezing connections (stragglers get %ld ms)\n", grace);
     for (long t = 0; !ngws_server_frozen(s) && t < grace + 2000; t += 2) sleep_ms(2);
     segment_import_stop();
     acquire_stop();

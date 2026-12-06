@@ -48,6 +48,17 @@ typedef struct {
     const char *body;   size_t body_len;       /* Content-Length bytes (max_http_body), else NULL / 0 */
 } ngws_http_req_t;
 
+/* The live-restart handover format (docs/TLS.md, "Live handover"): this
+ * build writes NGWS_HANDOVER_VERSION and reads NGWS_HANDOVER_READS_MIN
+ * through NGWS_HANDOVER_VERSION. The version covers the whole blob,
+ * including the application's per-connection state (relay_core, the NIP
+ * plugins): bump it when any of those encodings changes, keep a reader
+ * for the old one and lower READS_MIN, or leave READS_MIN at the new
+ * version (the preflight then refuses to restart into an older binary and
+ * keeps serving). */
+#define NGWS_HANDOVER_VERSION   1u
+#define NGWS_HANDOVER_READS_MIN 1u
+
 typedef struct {
     /* WebSocket callbacks (loop thread). */
     void (*on_open)(ngws_socket_t *ws, const ngws_http_req_t *req);
@@ -93,6 +104,9 @@ typedef struct {
      * first bytes. false: it is answered "426 Upgrade Required" (use
      * wss:// or https://) and closed, whatever it sent. NULL: accept. */
     bool (*plain_ok)(const char *peer);
+    /* Live restart, in the new image: called once, on the last loop to
+     * finish, after every saved socket was adopted (n of them). */
+    void (*on_restored)(unsigned n);
     unsigned stop_grace_ms;      /* stop: wait this long (default 1000) for clients to answer our Close(1001) */
     int skip_utf8_check;        /* 1: don't validate TEXT payloads as UTF-8 (RFC 6455 8.1 requires it) */
 
@@ -152,6 +166,15 @@ bool ngws_server_stop_handover(ngws_server_t *srv);
  *   4. ngws_server_handover_data: those bytes (owned by srv), for the next
  *      image's cfg.restore. A version mismatch there closes the fds. */
 bool ngws_server_freeze(ngws_server_t *srv);
+/* Before ngws_server_freeze: stop accepting (the kernel queues connects)
+ * but keep serving every established connection as usual, while the TLS
+ * handshakes, HTTP requests awaiting a reply and closing sockets that are
+ * in flight finish. ngws_server_quiet turns true when none is left (the
+ * caller bounds the wait and freezes anyway); ngws_server_inflight is how
+ * many were left at the last look. False if already stopping. */
+bool ngws_server_quiesce(ngws_server_t *srv);
+bool ngws_server_quiet(ngws_server_t *srv);
+int ngws_server_inflight(ngws_server_t *srv);
 bool ngws_server_frozen(ngws_server_t *srv);
 void ngws_server_handover(ngws_server_t *srv);
 const void *ngws_server_handover_data(ngws_server_t *srv, size_t *len);

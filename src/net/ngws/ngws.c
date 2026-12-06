@@ -357,6 +357,7 @@ static void wakeup_cb(struct us_loop_t *ul) {
     l->head = l->tail = NULL;
     pthread_mutex_unlock(&l->mu);
     while (t) { ngws_task_t *n = t->next; t->run(t, l); t = n; }
+    if (ng_atomic_load(&l->srv->quiescing) && !l->quiescing) nx_loop_quiesce(l);
     if (ng_atomic_load(&l->srv->freezing) && !l->frozen) nx_loop_freeze(l);
     if (ng_atomic_load(&l->srv->stopping)) loop_stop_listening(l);
 }
@@ -383,7 +384,9 @@ static void *loop_thread(void *arg) {
      * first listeners already accept) skipped them in ngws_server_stop:
      * stopping was stored before it read the not-yet-set loop pointer, so it
      * is visible here. Without this check those loops never exited. */
-    if (l->srv->restore_ok) { nx_loop_restore(l); nx_restore_barrier(l); }   /* live restart: the previous image's connections */
+    if (l->srv->restore_ok) nx_loop_restore(l);   /* live restart: the previous image's connections */
+    nx_restore_barrier(l);                         /* every loop restored (or had nothing): cfg.on_restored */
+    if (ng_atomic_load(&l->srv->quiescing)) nx_loop_quiesce(l);
     if (ng_atomic_load(&l->srv->freezing)) nx_loop_freeze(l);
     if (ng_atomic_load(&l->srv->stopping)) loop_stop_listening(l);
     us_loop_run(l->loop);
