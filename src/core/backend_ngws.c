@@ -1,6 +1,6 @@
 /* ============================================================================
- * Relay transport: ngws (uSockets + in-tree RFC 6455, pure C, no TLS: put
- * nginx/haproxy in front for wss://). This file is the orchestration layer:
+ * Relay transport: ngws (uSockets + in-tree RFC 6455, pure C; TLS 1.2 on the
+ * vendored BearSSL when tls_cert_file is set, else plain behind a proxy). This file is the orchestration layer:
  * thread setup/teardown, the ngws callbacks of the I/O loops, admission and
  * inline load shedding. The other backend modules:
  *
@@ -467,9 +467,43 @@ static int inherit_from_env(void) {
     return n;
 }
 
+/* ------------------------------------------------------------------ TLS --
+ * The relay serves wss:// and https:// itself when tls_cert_file and
+ * tls_key_file are set (ngws_tls.c); a connection's first byte picks TLS
+ * or plain on the same port. Reloaded on SIGHUP and when either file
+ * changes (main.c), for new handshakes. */
+static ngws_tls_creds_t *tls_load(const ng_config_t *c, bool *ok) {
+    *ok = true;
+    if (!c->tls_cert_file[0] && !c->tls_key_file[0]) return NULL;
+    char err[512];
+    ngws_tls_creds_t *t = ngws_tls_creds_load(c->tls_cert_file, c->tls_key_file, err, sizeof err);
+    if (!t) { fprintf(stderr, "tls: %s\n", err); *ok = false; }
+    return t;
+}
+
+bool server_tls_check(const ng_config_t *c) {
+    bool ok;
+    ngws_tls_creds_release(tls_load(c, &ok));
+    return ok;
+}
+
+void server_tls_reload(const ng_config_t *c) {
+    ngws_server_t *s = __atomic_load_n(&srv, __ATOMIC_ACQUIRE);
+    if (!s) return;
+    bool ok;
+    ngws_tls_creds_t *t = tls_load(c, &ok);
+    if (!ok) { fprintf(stderr, "tls: reload failed, the running certificate stays\n"); return; }
+    if (t) fprintf(stderr, "tls: reloaded %s (%s)\n", c->tls_cert_file, ngws_tls_creds_describe(t));
+    else fprintf(stderr, "tls: not configured any more, new connections are plain only\n");
+    ngws_server_set_tls(s, t);
+}
+
 bool server_run(int port) {
     if (!relay_core_storage() || port < 0 || port > 65535) return false;
     opt = *ng_cfg();
+    bool tls_ok;
+    ngws_tls_creds_t *tls = tls_load(&opt, &tls_ok);
+    if (!tls_ok) return false;
     long ncpu = usable_cpus();
     int n_loops = env_int("NG_IO_THREADS", opt.io_threads ? opt.io_threads : IO_THREADS_AUTO(ncpu));
     int n_workers = env_int("NG_WORKERS", opt.workers ? opt.workers : (int) ncpu);
@@ -511,7 +545,12 @@ bool server_run(int port) {
         cfg.on_listen = on_listen;
         cfg.n_inherit = inherit_from_env(); cfg.inherit_fds = inherited_fds;
         cfg.stop_grace_ms = (unsigned) env_int("NG_STOP_GRACE_MS", 1000);   /* clients get this long to answer Close(1001) */
-        __atomic_store_n(&srv, ngws_server_create(&cfg), __ATOMIC_RELEASE);   /* the restart watcher reads it from its own thread */
+        ngws_server_t *created = ngws_server_create(&cfg);
+        if (created && tls) {
+            fprintf(stderr, "tls: serving wss:// and https:// (%s), plain ws:// on the same port\n", ngws_tls_creds_describe(tls));
+            ngws_server_set_tls(created, tls); tls = NULL;
+        }
+        __atomic_store_n(&srv, created, __ATOMIC_RELEASE);   /* the restart watcher reads it from its own thread */
         if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }
         /* after srv exists: workers admit acquired EVENTs against its backlog */
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
@@ -544,6 +583,7 @@ bool server_run(int port) {
     }
     relay_core_shutdown();
     ngb_outbox_pool_drain();
+    ngws_tls_creds_release(tls);                 /* not handed to a server */
     return ok;
 }
 

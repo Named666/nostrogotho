@@ -386,6 +386,8 @@ static const cfg_key_t keys[] = {
     { "stats_log_secs",     K_INT,     0, 86400,                       F(stats_log_secs) },
     { "metrics",            K_INT,     0, 1,                           F(metrics) },
     { "config_reload",      K_INT,     0, 1,                           F(config_reload) },
+    { "tls_cert_file",      K_STR,     0, sizeof(((ng_config_t *) 0)->tls_cert_file), F(tls_cert_file) },
+    { "tls_key_file",       K_STR,     0, sizeof(((ng_config_t *) 0)->tls_key_file),  F(tls_key_file) },
     { "max_message_length", K_SIZE,    (size_t) 64 << 10, (size_t) 64 << 20,  F(limits.max_message_length) },
     { "max_event_size",     K_SIZE,    (size_t) 4 << 10,  (size_t) 4 << 20,   F(limits.max_event_size) },
     { "max_content_length", K_SIZE,    1,                 (size_t) 4 << 20,   F(limits.max_content_length) },

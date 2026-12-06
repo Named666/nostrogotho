@@ -16,6 +16,7 @@
 #define NGWS_INTERNAL_H_
 
 #include "ngws.h"
+#include "ngws_tls.h"
 
 #include <pthread.h>
 #include <stdbool.h>
@@ -67,7 +68,9 @@ typedef struct sockx {
     uint32_t qhead, qtail;                     /* this iteration's iovec queue (node idx+1) */
     uint32_t qbytes;
     nx_io_t *io;                               /* buffers; &nx_io_empty while it has none */
+    struct nx_tls *tls;                        /* TLS state (ngws_tls.c); NULL: plain TCP */
 } sockx_t;
+typedef struct nx_tls nx_tls_t;
 
 #define USER_OFF ((sizeof(sockx_t) + 7) & ~(size_t) 7)
 
@@ -97,6 +100,7 @@ struct ngws_loop {
     defer_t *defer; uint32_t n_defer, cap_defer;
     pool_item_t *msg_pool; int n_msg_pool;
     int64_t busy_ms;                    /* last iteration that queued output */
+    unsigned char *tls_buf;             /* TLS: records sealed for one write (NX_TLS_SCRATCH) */
     void *user;
 };
 
@@ -112,6 +116,9 @@ struct ngws_server {
     ng_atomic_ullong closed_conn_limit, closed_total_limit;
     bool uncork;                        /* flush a socket at the end of its on_data */
     bool trim;                          /* idle loops may call malloc_trim (glibc malloc in use) */
+    pthread_mutex_t tls_mu;             /* guards tls (swapped by ngws_server_set_tls) */
+    ngws_tls_creds_t *tls;              /* credentials for new handshakes; NULL: no TLS */
+    ng_atomic_bool tls_on;              /* tls != NULL, read without the lock */
 };
 
 /* us_socket_ext(0, s) is s + 1 (non-TLS); the context extension holds the loop. */
@@ -155,5 +162,11 @@ void nx_http_later_detach(sockx_t *x);
 
 /* ngws.c: the loop's list of open WebSockets */
 void nx_read_off(sockx_t *x);
+/* ngws.c: bytes of the HTTP / WebSocket stream (plain TCP, or opened TLS records) */
+void nx_plain_input(sockx_t *x, unsigned char *data, size_t length);
+/* ngws_send.c: FIN after the output (close_notify first on TLS) */
+void nx_shutdown(sockx_t *x);
+
+#define NX_TLS_SCRATCH (4 * (NX_TLS_MAX_PLAIN + NX_TLS_MAX_OVER))
 
 #endif /* NGWS_INTERNAL_H_ */

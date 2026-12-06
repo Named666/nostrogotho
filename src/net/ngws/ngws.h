@@ -93,6 +93,23 @@ typedef struct {
 } ngws_config_t;
 
 ngws_server_t *ngws_server_create(const ngws_config_t *cfg);
+
+/* --- TLS (ngws_tls.c, vendored BearSSL; docs/TLS.md) ----------------------
+ * With credentials installed, a connection whose first byte is a TLS
+ * handshake record (0x16) is served over TLS 1.2 (wss:// / https://);
+ * any other first byte is plain HTTP / ws:// on the same port. */
+typedef struct ngws_tls_creds ngws_tls_creds_t;
+/* Load a PEM certificate chain (leaf first, then intermediates) and a PEM
+ * private key (RSA or EC: "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE
+ * KEY"; not encrypted). Checks that the key is the leaf's. NULL on error,
+ * with a message in err. The result holds one reference. */
+ngws_tls_creds_t *ngws_tls_creds_load(const char *cert_file, const char *key_file, char *err, size_t errlen);
+void ngws_tls_creds_release(ngws_tls_creds_t *c);
+const char *ngws_tls_creds_describe(const ngws_tls_creds_t *c);   /* "EC P-256, chain of 2 certificates" */
+/* Credentials for new handshakes from now on (any thread; takes over the
+ * caller's reference; NULL: no TLS for new connections). Connections past
+ * their handshake do not use them, so a swap affects only new handshakes. */
+void ngws_server_set_tls(ngws_server_t *srv, ngws_tls_creds_t *c);
 /* Runs all loops; blocks until ngws_server_stop(). Returns false if listen failed. */
 bool ngws_server_run(ngws_server_t *srv);
 void ngws_server_stop(ngws_server_t *srv);     /* thread-safe */

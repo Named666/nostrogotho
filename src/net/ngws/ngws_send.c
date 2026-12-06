@@ -129,12 +129,13 @@ void nx_loop_trim(ngws_loop_t *l, bool busy) {
 #endif
     int64_t now = (int64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
     if (busy) { l->busy_ms = now; return; }
-    if (now - l->busy_ms < 1000 || !(l->arena || l->nodes || l->dirty.v || l->defer)) return;
+    if (now - l->busy_ms < 1000 || !(l->arena || l->nodes || l->dirty.v || l->defer || l->tls_buf)) return;
     while (l->arena) { arena_chunk_t *c = l->arena; l->arena = c->next; free(c); }
     l->arena_cur = NULL;
     free(l->nodes); l->nodes = NULL; l->cap_nodes = 0;
     free(l->dirty.v); l->dirty.v = NULL; l->dirty.cap = 0;
     free(l->defer); l->defer = NULL; l->cap_defer = 0;
+    free(l->tls_buf); l->tls_buf = NULL;
 #ifdef __GLIBC__
     if (l->srv->trim) malloc_trim(0);   /* freed heap pages are otherwise still resident */
 #endif
@@ -211,7 +212,7 @@ void nx_out_release(sockx_t *x) {
 
 /* Reserve n writable bytes for this socket's output. NULL = limit/oom (socket terminated). */
 char *nx_out_reserve(sockx_t *x, size_t n) {
-    if (x->io->olen > x->io->ooff) {                       /* backlog: keep order */
+    if (x->io->olen > x->io->ooff && !x->tls) {            /* backlog: keep order (TLS: the backlog is sealed records; queue, sealed at flush) */
         if (!obuf_room(x, n)) goto fail;
         char *p = x->io->obuf + x->io->olen; x->io->olen += (uint32_t) n;
         return p;
@@ -235,10 +236,99 @@ fail:
     return NULL;
 }
 
+void nx_shutdown(sockx_t *x) {
+    if (x->tls) nx_tls_close_notify(x);
+    us_socket_shutdown(0, S(x));
+}
+
+/* TLS: seal queued nodes from (*j, *off) into records in buf (at most cap
+ * bytes, records of up to 16 KiB plaintext). Returns the bytes produced. */
+static size_t tls_seal_some(sockx_t *x, ngws_loop_t *l, uint32_t *j, size_t *off, unsigned char *buf, size_t cap) {
+    size_t used = 0, ov = nx_tls_overhead(x);
+    while (*j && used + ov < cap) {
+        unsigned char *rec = buf + used, *p = nx_tls_payload(x, rec);
+        size_t room = cap - used - ov, n = 0;
+        if (room > NX_TLS_MAX_PLAIN) room = NX_TLS_MAX_PLAIN;
+        while (*j && n < room) {
+            const ionode_t *nd = &l->nodes[*j - 1];
+            size_t k = nd->len - *off;
+            if (k > room - n) k = room - n;
+            memcpy(p + n, (const char *) nd->p + *off, k); n += k; *off += k;
+            if (*off == nd->len) { *j = nd->next; *off = 0; }
+        }
+        if (!n) break;
+        used += nx_tls_seal(x, rec, n);
+    }
+    return used;
+}
+
+/* nx_flush for a TLS socket. The backlog (obuf) holds sealed records: a
+ * record's sequence number is spent when it is sealed, so it must go out
+ * before anything sealed later. Queued nodes are sealed into the loop's
+ * scratch buffer and sent; what the kernel does not take, and every node
+ * after it, is sealed into the backlog (nodes live only for this
+ * iteration). */
+static bool tls_flush(sockx_t *x) {
+    struct us_socket_t *s = S(x);
+    ngws_loop_t *l = LOOP(x);
+    if (nx_tls_handshaking(x)) {                        /* nothing can be sealed yet */
+        if (x->qhead) { x->qhead = x->qtail = 0; x->qbytes = 0; ngws_terminate((ngws_socket_t *) s); return false; }
+        return true;
+    }
+    while (x->io->ooff < x->io->olen) {                 /* backlog first */
+        size_t n = x->io->olen - x->io->ooff;
+        int w = us_socket_write(0, s, x->io->obuf + x->io->ooff, n > 0x40000000 ? 0x40000000 : (int) n, 0);
+        if (w <= 0) break;
+        x->io->ooff += (uint32_t) w;
+        if ((size_t) w < n) break;
+    }
+    bool blocked = x->io->ooff < x->io->olen, armed = blocked;   /* us_socket_write armed the writable poll */
+    if (!blocked && x->io->obuf) {
+        nx_out_release(x);
+        if (x->state == ST_WS && SRV(x)->cfg.on_drain) SRV(x)->cfg.on_drain((ngws_socket_t *) s);
+    }
+    if (x->qhead) {
+        if (!l->tls_buf && !(l->tls_buf = (unsigned char *) malloc(NX_TLS_SCRATCH))) {
+            x->qhead = x->qtail = 0; x->qbytes = 0; ngws_terminate((ngws_socket_t *) s); return false;
+        }
+        int fd = (int) (intptr_t) us_socket_get_native_handle(0, s);
+        uint32_t j = x->qhead; size_t off = 0;
+        while (j) {
+            size_t n = tls_seal_some(x, l, &j, &off, l->tls_buf, NX_TLS_SCRATCH);
+            if (!n) break;
+            size_t done = 0;
+            if (!blocked) {
+                ssize_t w = us_socket_is_closed(0, s) || us_socket_is_shut_down(0, s) ? -1 : send(fd, l->tls_buf, n, MSG_NOSIGNAL);
+                if (w == (ssize_t) n) continue;
+                if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+                    x->qhead = x->qtail = 0; x->qbytes = 0; ngws_terminate((ngws_socket_t *) s); return false;
+                }
+                done = w > 0 ? (size_t) w : 0;
+                blocked = true;
+            }
+            if (!backlog_append(x, l->tls_buf + done, n - done)) {
+                x->qhead = x->qtail = 0; x->qbytes = 0; ngws_terminate((ngws_socket_t *) s); return false;
+            }
+        }
+        x->qhead = x->qtail = 0; x->qbytes = 0;
+    }
+    if (blocked) {
+        if (!armed) {                                   /* let uSockets arm the writable poll */
+            int w2 = us_socket_write(0, s, x->io->obuf + x->io->ooff, (int) (x->io->olen - x->io->ooff), 0);
+            if (w2 > 0) x->io->ooff += (uint32_t) w2;
+            if (x->io->ooff == x->io->olen) { nx_out_release(x); blocked = false; }
+        }
+        if (blocked) return false;
+    }
+    if (x->shutdown_after_flush && !us_socket_is_closed(0, s)) nx_shutdown(x);
+    return true;
+}
+
 /* Write pending output. Returns true if everything was flushed. */
 bool nx_flush(sockx_t *x) {
     struct us_socket_t *s = S(x);
     ngws_loop_t *l = LOOP(x);
+    if (x->tls) return tls_flush(x);
     while (x->io->ooff < x->io->olen) {                     /* backlog first */
         size_t n = x->io->olen - x->io->ooff;
         int w = us_socket_write(0, s, x->io->obuf + x->io->ooff, n > 0x40000000 ? 0x40000000 : (int) n, 0);
@@ -292,7 +382,7 @@ bool nx_flush(sockx_t *x) {
         }
         x->qhead = x->qtail = 0; x->qbytes = 0;
     }
-    if (x->shutdown_after_flush && !us_socket_is_closed(0, s)) us_socket_shutdown(0, s);
+    if (x->shutdown_after_flush && !us_socket_is_closed(0, s)) nx_shutdown(x);
     return true;
 }
 
@@ -329,7 +419,7 @@ static int send_direct(sockx_t *x, int op, const void *data, size_t len) {
 }
 
 int nx_queue_frame(sockx_t *x, int op, const void *data, size_t len) {
-    if (len >= DIRECT_MIN && !x->qhead && x->io->olen == x->io->ooff && !us_socket_is_closed(0, S(x)) &&
+    if (len >= DIRECT_MIN && !x->tls && !x->qhead && x->io->olen == x->io->ooff && !us_socket_is_closed(0, S(x)) &&
         !us_socket_is_shut_down(0, S(x)))
         return send_direct(x, op, data, len);
     char *p = nx_out_reserve(x, len + ngws_frame_overhead(len));
@@ -360,7 +450,7 @@ int ngws_send_shared(ngws_socket_t *ws, const void *frame, size_t len) {
     struct us_socket_t *s = (struct us_socket_t *) ws;
     sockx_t *x = X(s);
     if (x->state != ST_WS) return NGWS_SEND_DROPPED;
-    if (x->io->olen > x->io->ooff) {
+    if (x->io->olen > x->io->ooff && !x->tls) {
         if (!backlog_append(x, frame, len)) { ngws_terminate(ws); return NGWS_SEND_DROPPED; }
         nx_dirty_add(x);
     } else {
@@ -385,7 +475,7 @@ void ngws_loop_defer(ngws_loop_t *l, void (*fn)(void *), void *arg) {
 void nx_close_after_flush(sockx_t *x) {
     x->state = ST_CLOSING;
     x->shutdown_after_flush = 1;
-    if (x->io->olen == x->io->ooff && !x->qbytes) { if (!us_socket_is_closed(0, S(x))) us_socket_shutdown(0, S(x)); }
+    if (x->io->olen == x->io->ooff && !x->qbytes) { if (!us_socket_is_closed(0, S(x))) nx_shutdown(x); }
     else nx_dirty_add(x);
     us_socket_timeout(0, S(x), 8);      /* don't wait forever for the peer's FIN */
 }

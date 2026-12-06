@@ -117,7 +117,7 @@ static void pgo_flags(Cmd *cmd)
 
 #define US THIRD_PARTY_FOLDER"usockets/src/"
 #define NGWS_SOURCES SRC_FOLDER"net/ngws/ngws.c", SRC_FOLDER"net/ngws/ngws_handshake.c", SRC_FOLDER"net/ngws/ngws_frame.c", \
-                     SRC_FOLDER"net/ngws/ngws_send.c", SRC_FOLDER"net/ws_proto.c"
+                     SRC_FOLDER"net/ngws/ngws_send.c", SRC_FOLDER"net/ngws/ngws_tls.c", SRC_FOLDER"net/ws_proto.c"
 
 #define CORE_SOURCES \
     SRC_FOLDER"core/main.c", SRC_FOLDER"util/ng_config.c", SRC_FOLDER"core/relay_core.c", SRC_FOLDER"core/relay_conn.c", SRC_FOLDER"util/relay_body.c", \
@@ -234,7 +234,7 @@ static bool project_objects(const char *dir, bool pgo, const char *const *srcs, 
 
 #define COUNT(a) (sizeof(a) / sizeof((a)[0]))
 
-/* BearSSL (TLS client for wss:// upstreams): its ~280 TUs compiled once per
+/* BearSSL (TLS client for wss:// upstreams, TLS server in ngws_tls.c): its ~280 TUs compiled once per
  * variant (rebuilt only when a source is newer than its object) into a
  * static archive, so the link keeps only what the client profile uses. */
 #include "bearssl_sources.h"
@@ -300,7 +300,7 @@ int main(void)
     const char *pgodir = nob_temp_sprintf(BUILD_FOLDER"obj%s_pgo", suffix);
     static const char *const core_sources[] = { CORE_SOURCES, NGWS_SOURCES };
 
-    /* build/main: the relay (ngws on uSockets, pure C, no TLS).
+    /* build/main: the relay (ngws on uSockets, pure C, TLS on BearSSL).
      * NG_TOOLS_ONLY=1 skips it (fast rebuilds of the bench tools). */
     const char *tools_only = getenv("NG_TOOLS_ONLY");
     if (!(tools_only && strcmp(tools_only, "1") == 0)) {
@@ -322,6 +322,7 @@ int main(void)
     objs.count = 0;
     if (!project_objects(pgodir, true, bench_sources, COUNT(bench_sources), &objs)) return 1;
     if (!vendor_objects(pgodir, US_VENDOR, COUNT(US_VENDOR), true, &objs)) return 1;
+    if (!bearssl_lib(objdir, &objs)) return 1;     /* ngws_tls.c */
     link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngws_bench_server%s", suffix));
     pgo_flags(&cmd);
     nob_da_append_many(&cmd, objs.items, objs.count);

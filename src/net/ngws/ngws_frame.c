@@ -166,7 +166,8 @@ void nx_ws_feed(sockx_t *x, unsigned char *data, size_t len) {
     }
 }
 
-void nx_free_inputs(sockx_t *x) {
+void nx_free_inputs(sockx_t *x) {          /* the socket is closed */
+    nx_tls_free(x);
     msg_reset(x);
     if (!nx_io_private(x)) return;
     free(x->io->rbuf); x->io->rbuf = NULL; x->io->rlen = x->io->rcap = 0;

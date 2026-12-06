@@ -223,6 +223,7 @@ static void reload_config(void) {
         fprintf(stderr, "config reload: %s rejected, the running config stays\n", config_path);
         return;
     }
+    server_tls_reload(&next);           /* certificate files may change without the config (renewal) */
     const ng_config_t *cur = ng_cfg();
     if (!next.info.self[0]) memcpy(next.info.self, cur->info.self, sizeof next.info.self); /* from the key */
     bool restart = ng_config_keep_startup(&next, cur);
@@ -245,9 +246,26 @@ static bool same_file(const struct stat *a, const struct stat *b) {
            a->st_size == b->st_size && a->st_ino == b->st_ino;
 }
 
+/* The certificate and key files (TLS): a renewal (certbot, acme.sh)
+ * replaces them in place; a change of either reloads them. */
+static bool tls_files_changed(struct stat *last) {
+    const ng_config_t *c = ng_cfg();
+    const char *f[2] = { c->tls_cert_file, c->tls_key_file };
+    bool changed = false;
+    for (int i = 0; i < 2; i++) {
+        struct stat st;
+        if (!f[i][0]) continue;
+        if (stat(f[i], &st) != 0) memset(&st, 0, sizeof st);
+        if (!same_file(&st, &last[i])) { changed = last[i].st_ino != 0 || last[i].st_size != 0 || last[i].st_mtim.tv_sec != 0; last[i] = st; }
+    }
+    return changed;
+}
+
 static void *config_watch(void *arg) {
     (void) arg;
-    struct stat last;
+    struct stat last, tls_last[2];
+    memset(tls_last, 0, sizeof tls_last);
+    tls_files_changed(tls_last);                     /* the state at startup */
     bool had = stat(config_path, &last) == 0;
     const bool poll = ng_cfg()->config_reload != 0;
     for (unsigned tick = 1; !ng_atomic_load(&watch_stop); tick++) {
@@ -262,6 +280,7 @@ static void *config_watch(void *arg) {
             if (has) last = st;
         }
         if (hup || changed) reload_config();
+        else if (poll && tick % 10 == 5 && tls_files_changed(tls_last)) server_tls_reload(ng_cfg());
         if (ng_atomic_exchange(&restart_requested, false)) restart_begin();
     }
     return NULL;
@@ -461,7 +480,7 @@ int main(int argc, const char **argv) {
 
     over_url = service_url && *service_url ? service_url : NULL;
     over_pow = min_pow; over_lower = lower_limit; over_upper = upper_limit;
-    if (!read_config(&cfg) || !apply_startup() || !apply_policy(&cfg.policy)) return 1;
+    if (!read_config(&cfg) || !apply_startup() || !apply_policy(&cfg.policy) || !server_tls_check(&cfg)) return 1;
     if (check_config) { fprintf(stderr, "config ok: %s\n", config_path); return 0; }   /* the restart preflight */
     if (!ng_config_publish(&cfg)) return 1;
 

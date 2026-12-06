@@ -232,6 +232,8 @@ typedef struct {
     int stats_log_secs;         /* stats_log_secs: log a live "stats:" line every N s (0 = off) */
     int metrics;                /* metrics: 1 = serve Prometheus text at GET /metrics (default 0) */
     int config_reload;          /* config_reload: 1 = re-read the file when it changes (default); SIGHUP always */
+    char tls_cert_file[512];    /* tls_cert_file: PEM chain (leaf first) for wss:// / https:// ("" = no TLS) */
+    char tls_key_file[512];     /* tls_key_file: PEM private key of the leaf (RSA or EC, unencrypted) */
     ng_limits_t limits;         /* protocol limits (see ng_limits_t) */
     ng_relay_info_t info;       /* identity and policy (see ng_relay_info_t) */
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */

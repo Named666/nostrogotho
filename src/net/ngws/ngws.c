@@ -120,26 +120,25 @@ void ngws_loop_foreach_ws(ngws_loop_t *l, void (*fn)(ngws_socket_t *ws, void *ar
     }
 }
 
-static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length) {
-    sockx_t *x = X(s);
-    if (length <= 0 || x->state == ST_CLOSED || x->state == ST_HTTP_WAIT) return s;
+/* Bytes of the HTTP / WebSocket stream: straight from TCP, or the
+ * plaintext of opened TLS records (ngws_tls.c), possibly several calls per
+ * read. */
+void nx_plain_input(sockx_t *x, unsigned char *data, size_t length) {
+    struct us_socket_t *s = S(x);
+    if (!length || x->state == ST_CLOSED || x->state == ST_HTTP_WAIT) return;
     if (x->state == ST_CLOSING) {
-        if (x->drain) nx_drain_input(x, (unsigned char *) data, (size_t) length);
-        return s;
+        if (x->drain) nx_drain_input(x, data, length);
+        return;
     }
-    x->in_data = 1;
     if (x->state == ST_HTTP) {
-        const char *b = data; size_t n = (size_t) length;
-        if (!nx_io_own(x)) { x->in_data = 0; return us_socket_close(0, s, 0, NULL); }
-        {
-            if (x->io->rlen + n > x->io->rcap) {        /* header block: bounded by MAX_HTTP_HEADER */
-                size_t nc = ng_grow_cap(x->io->rcap, x->io->rlen + n, 1024);
-                unsigned char *nb = (unsigned char *) realloc(x->io->rbuf, nc);
-                if (!nb) { x->in_data = 0; return us_socket_close(0, s, 0, NULL); }
-                x->io->rbuf = nb; x->io->rcap = (uint32_t) nc;
-            }
-            memcpy(x->io->rbuf + x->io->rlen, b, n); x->io->rlen += (uint32_t) n;
+        if (!nx_io_own(x)) { us_socket_close(0, s, 0, NULL); return; }
+        if (x->io->rlen + length > x->io->rcap) {        /* header block: bounded by MAX_HTTP_HEADER */
+            size_t nc = ng_grow_cap(x->io->rcap, x->io->rlen + length, 1024);
+            unsigned char *nb = (unsigned char *) realloc(x->io->rbuf, nc);
+            if (!nb) { us_socket_close(0, s, 0, NULL); return; }
+            x->io->rbuf = nb; x->io->rcap = (uint32_t) nc;
         }
+        memcpy(x->io->rbuf + x->io->rlen, data, length); x->io->rlen += (uint32_t) length;
         long used = nx_handle_http(x, (const char *) x->io->rbuf, x->io->rlen);
         if (used > 0 && !us_socket_is_closed(0, s) && x->state == ST_WS) {
             size_t rest = x->io->rlen - (size_t) used;
@@ -152,8 +151,22 @@ static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length
     } else {
         x->ping_sent = 0;
         if (SRV(x)->cfg.idle_timeout) us_socket_timeout(0, s, SRV(x)->cfg.idle_timeout);
-        nx_ws_feed(x, (unsigned char *) data, (size_t) length);
+        nx_ws_feed(x, data, length);
     }
+}
+
+static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length) {
+    sockx_t *x = X(s);
+    if (length <= 0 || x->state == ST_CLOSED) return s;
+    /* TLS: chosen by the first byte of a connection (a handshake record),
+     * while credentials are installed; anything else is plain HTTP */
+    if (!x->tls && x->state == ST_HTTP && !x->io->rlen && (unsigned char) data[0] == 0x16 &&
+        ng_atomic_load_explicit(&SRV(x)->tls_on, NG_MO_RELAXED)) {
+        if (!nx_tls_start(x)) return us_socket_close(0, s, 0, NULL);
+    }
+    x->in_data = 1;
+    if (x->tls) nx_tls_input(x, (unsigned char *) data, (size_t) length);
+    else nx_plain_input(x, (unsigned char *) data, (size_t) length);
     x->in_data = 0;
     if (us_socket_is_closed(0, s)) { nx_free_inputs(x); return s; }
     /* Uncork: replies produced while handling this read go out now instead
@@ -166,6 +179,13 @@ static struct us_socket_t *on_data(struct us_socket_t *s, char *data, int length
 
 static struct us_socket_t *on_writable(struct us_socket_t *s) {
     sockx_t *x = X(s);
+    if (x->tls && nx_tls_handshaking(x)) {
+        x->in_data = 1;
+        bool done = nx_tls_writable(x);
+        x->in_data = 0;
+        if (us_socket_is_closed(0, s)) { nx_free_inputs(x); return s; }
+        if (!done) return s;
+    }
     bool had = x->io->olen > x->io->ooff || x->qbytes;
     if (nx_flush(x)) {
         nx_dirty_del(x);
@@ -353,6 +373,7 @@ ngws_server_t *ngws_server_create(const ngws_config_t *cfg) {
     ngws_server_t *srv = (ngws_server_t *) calloc(1, sizeof(*srv));
     if (!srv) return NULL;
     srv->cfg = *cfg;
+    pthread_mutex_init(&srv->tls_mu, NULL);
 #ifdef __GLIBC__
     /* Large frames / backlogs (64 KiB .. max_payload) would otherwise be
      * mmap'd and munmap'd per message by glibc (threshold 128 KiB), paying
