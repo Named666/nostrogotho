@@ -248,7 +248,12 @@ while len(Um.seen) < len(big) and time.monotonic() - t0 < 120:
     peak = max(peak, rss_kb(G)); time.sleep(0.1)
 dt = time.monotonic() - t0
 check("backlog of 20000 x 1 KB caught up", len(Um.seen) == len(big), f"{len(Um.seen)} in {dt:.1f}s")
-check("memory bounded during catch-up (+< 24 MB RSS)", peak - rss0 < 24 * 1024, f"rss {rss0} -> peak {peak} kB")
+# TSan (and ASan, less so) inflate RSS by tens of MB; the window cap above
+# already bounds what is in flight. A tight 24 MB bound is for a normal build.
+tsan = any("libtsan" in l or "libclang_rt.tsan" in l for l in open(f"/proc/{G.p.pid}/maps"))
+bound = 128 * 1024 if tsan else 24 * 1024
+check("memory bounded during catch-up (+< %d MB RSS%s)" % (bound // 1024, ", TSan" if tsan else ""),
+      peak - rss0 < bound, f"rss {rss0} -> peak {peak} kB")
 G.stop()
 
 # ---- 9. a seq handed out again (replaceable update) --------------------------
