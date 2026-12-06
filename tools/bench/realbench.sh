@@ -16,6 +16,8 @@
 #          wal_f_ev = WAL pages appended per stored event (nostrogotho only)
 # Env: PORT (7471) L (ngload binary) RB_RAW (append the live mix's full ngload line) RB_SUBS RB_RATE RB_SECS RB_BROWSE RB_HOLD
 #      RB_CONF: extra config lines for nostrogotho, ';'-separated ("search=0;x=1")
+#      RB_TLS_CHAIN + RB_TLS_KEY: the relay serves wss:// (tls_cert_file/tls_key_file)
+#      and every load phase connects over TLS (ngload -T RB_TLS_CHAIN: its first certificate)
 cd "$(dirname "$0")/../.."
 BIN=$1; W=$2; LABEL=${3:-$(basename "$BIN")}
 PORT=${PORT:-7471}; L=${L:-$PWD/build/ngload}; STRFRY=${STRFRY:-/tmp/strfry/strfry}
@@ -29,7 +31,7 @@ start() {
     sed -e "s#^db = .*#db = \"$D/db/\"#" -e "s#port = 7447#port = $PORT#" /workspace/bench/xrelay/strfry.conf > "$D/strfry.conf"
     taskset -c 0-3 $STRFRY --config "$D/strfry.conf" relay > "$D/relay.log" 2>&1 & P=$!
   else
-    printf 'metrics = 1\n' > "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
+    printf 'metrics = 1\n' > "$D/ng.conf"; [ -z "$RB_TLS_CHAIN" ] || printf 'tls_cert_file = %s\ntls_key_file = %s\n' "$RB_TLS_CHAIN" "$RB_TLS_KEY" >> "$D/ng.conf"; [ -z "$RB_CONF" ] || tr ';' '\n' <<< "$RB_CONF" >> "$D/ng.conf"
     taskset -c 0-3 $BIN --port $PORT --db "$D/db/ng.sqlite" --config "$D/ng.conf" > "$D/relay.log" 2>&1 & P=$!
   fi
   for i in $(seq 120); do (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null && return 0; sleep 0.25; done
@@ -37,7 +39,7 @@ start() {
 }
 kv() { grep -oE " $1=[0-9.e+-]+" <<< "$2" | head -1 | cut -d= -f2; }
 metric() { curl -s "http://127.0.0.1:$PORT/metrics" | awk -v k="$1" '$1 == k { print $2 }'; }
-load() { taskset -c 4-7 $L -p $PORT -t 4 -q "$@" 2>/dev/null | head -1; }
+load() { taskset -c 4-7 $L -p $PORT -t 4 -q ${RB_TLS_CHAIN:+-T "$RB_TLS_CHAIN"} "$@" 2>/dev/null | head -1; }
 
 start
 o=$(load -c 64 -P 16 -d 60 -f $W/preload.txt -x $P nostr-pub)

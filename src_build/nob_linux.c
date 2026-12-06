@@ -333,6 +333,7 @@ int main(void)
     static const char *const ngload_sources[] = { "tools/ngload.c" };
     objs.count = 0;
     if (!project_objects(objdir, false, ngload_sources, 1, &objs)) return 1;
+    if (!bearssl_lib(objdir, &objs)) return 1;     /* -T: wss:// */
     link_start(&cmd, nob_temp_sprintf(BUILD_FOLDER"ngload%s", suffix));
     nob_da_append_many(&cmd, objs.items, objs.count);
     nob_cmd_append(&cmd, "-lpthread", "-lm");

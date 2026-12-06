@@ -31,6 +31,9 @@
  *   -m msg bytes (64)  -P pipeline (1)  -n publishers (1)  -R rate (0)
  *   -f events file  -x server pid (RSS/CPU sampling)  -w warmup s (1)
  *   -k connect batch per thread (256)  -q quiet
+ *   -T cert.pem  wss://: TLS 1.2 (BearSSL), the server must present this
+ *                certificate's key (no chain check); full handshake per
+ *                connection (no resumption), so churn measures handshakes
  * Output: one "key=value ..." summary line. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -54,6 +57,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include "bearssl.h"
 
 enum { M_HOLD, M_ECHO, M_BCAST, M_NPUB, M_NFAN, M_CHURN, M_REAL };
 enum { C_CONNECTING, C_HANDSHAKE, C_OPEN, C_DEAD };
@@ -116,6 +120,7 @@ typedef struct {
     uint64_t sent[256]; unsigned sh, st;  /* nostr-pub / nostr-real publishers: send times, OKs arrive in order */
     int gi; uint64_t conn_start_ns;      /* churn */
     int line, pend_eose; uint64_t bundle_ns, browse_ns; bool in_storm;   /* nostr-real */
+    struct ngl_tls *tls;                 /* -T: the TLS engine (kept across churn reconnects) */
 } conn_t;
 
 typedef struct {
@@ -171,7 +176,125 @@ static void kill_conn(thr_t *t, conn_t *c) {
     close(c->fd); c->state = C_DEAD;
 }
 
+/* ------------------------------------------------------------- TLS (-T) -- */
+static const char *tls_cert;
+static br_x509_pkey tls_pk;              /* the server's key (from -T) */
+static unsigned char tls_q[160];
+typedef struct ngl_tls {
+    br_ssl_client_context sc;
+    br_x509_minimal_context xm;          /* required by init_full; replaced by kk */
+    br_x509_knownkey_context kk;
+    unsigned char buf[BR_SSL_BUFSIZE_BIDI];
+} ngl_tls_t;
+
+typedef struct { unsigned char *p; size_t n, cap; } dbuf_t;
+static void dbuf_push(void *ctx, const void *d, size_t n) {
+    dbuf_t *b = ctx;
+    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2; b->p = realloc(b->p, b->cap); }
+    memcpy(b->p + b->n, d, n); b->n += n;
+}
+static void x509_push(void *ctx, const void *d, size_t n) { br_x509_decoder_push(ctx, d, n); }
+/* The first certificate of a PEM file -> tls_pk (EC or RSA). */
+static bool tls_load_key(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return false;
+    static char pem[65536]; size_t n = fread(pem, 1, sizeof pem, f); fclose(f);
+    br_pem_decoder_context pc; br_pem_decoder_init(&pc);
+    dbuf_t der = {0}; bool in = false, done = false;
+    for (size_t off = 0; off < n && !done;) {
+        off += br_pem_decoder_push(&pc, pem + off, n - off);
+        switch (br_pem_decoder_event(&pc)) {
+        case BR_PEM_BEGIN_OBJ: in = !strcmp(br_pem_decoder_name(&pc), "CERTIFICATE"); br_pem_decoder_setdest(&pc, in ? dbuf_push : NULL, &der); break;
+        case BR_PEM_END_OBJ: if (in && der.n) done = true; break;
+        case BR_PEM_ERROR: free(der.p); return false;
+        default: break;
+        }
+    }
+    if (!done) { free(der.p); return false; }
+    static br_x509_decoder_context xd;
+    br_x509_decoder_init(&xd, NULL, NULL);
+    x509_push(&xd, der.p, der.n); free(der.p);
+    br_x509_pkey *pk = br_x509_decoder_get_pkey(&xd);
+    if (!pk) return false;
+    tls_pk = *pk;
+    if (pk->key_type == BR_KEYTYPE_EC) {
+        if (pk->key.ec.qlen > sizeof tls_q) return false;
+        memcpy(tls_q, pk->key.ec.q, pk->key.ec.qlen); tls_pk.key.ec.q = tls_q;
+    } else {
+        static unsigned char nb[1024], eb[16];
+        if (pk->key.rsa.nlen > sizeof nb || pk->key.rsa.elen > sizeof eb) return false;
+        memcpy(nb, pk->key.rsa.n, pk->key.rsa.nlen); memcpy(eb, pk->key.rsa.e, pk->key.rsa.elen);
+        tls_pk.key.rsa.n = nb; tls_pk.key.rsa.e = eb;
+    }
+    return true;
+}
+
+static bool tls_begin(conn_t *c) {
+    if (!c->tls && !(c->tls = malloc(sizeof *c->tls))) return false;
+    ngl_tls_t *s = c->tls;
+    br_ssl_client_init_full(&s->sc, &s->xm, NULL, 0);
+    if (tls_pk.key_type == BR_KEYTYPE_EC) br_x509_knownkey_init_ec(&s->kk, &tls_pk.key.ec, BR_KEYTYPE_KEYX | BR_KEYTYPE_SIGN);
+    else br_x509_knownkey_init_rsa(&s->kk, &tls_pk.key.rsa, BR_KEYTYPE_KEYX | BR_KEYTYPE_SIGN);
+    br_ssl_engine_set_x509(&s->sc.eng, &s->kk.vtable);
+    br_ssl_engine_set_versions(&s->sc.eng, BR_TLS12, BR_TLS12);
+    br_ssl_engine_set_buffer(&s->sc.eng, s->buf, sizeof s->buf, 1);
+    return br_ssl_client_reset(&s->sc, "localhost", 0) != 0;
+}
+
+static void kill_conn(thr_t *t, conn_t *c);
+/* Move bytes: wb -> engine -> socket, socket -> engine -> rb. */
+static void tls_pump(thr_t *t, conn_t *c) {
+    br_ssl_engine_context *e = &c->tls->sc.eng;
+    for (;;) {
+        unsigned st = br_ssl_engine_current_state(e);
+        if (st & BR_SSL_CLOSED) { kill_conn(t, c); return; }
+        if (st & BR_SSL_SENDREC) {
+            size_t len; unsigned char *b = br_ssl_engine_sendrec_buf(e, &len);
+            ssize_t w = send(c->fd, b, len, MSG_NOSIGNAL);
+            if (w < 0) { if (errno == EAGAIN) { set_out(t, c, true); return; } kill_conn(t, c); return; }
+            br_ssl_engine_sendrec_ack(e, (size_t) w);
+            continue;
+        }
+        if ((st & BR_SSL_RECVAPP)) {
+            size_t len; unsigned char *b = br_ssl_engine_recvapp_buf(e, &len);
+            if (c->rcap - c->rlen < len) { while (c->rcap - c->rlen < len) c->rcap = c->rcap ? c->rcap * 2 : 4096; c->rb = realloc(c->rb, c->rcap); }
+            memcpy(c->rb + c->rlen, b, len); c->rlen += len;
+            br_ssl_engine_recvapp_ack(e, len);
+            continue;
+        }
+        if ((st & BR_SSL_SENDAPP) && c->woff < c->wlen) {
+            size_t len; unsigned char *b = br_ssl_engine_sendapp_buf(e, &len);
+            size_t k = c->wlen - c->woff < len ? c->wlen - c->woff : len;
+            memcpy(b, c->wb + c->woff, k); br_ssl_engine_sendapp_ack(e, k);
+            c->woff += k;
+            if (c->woff == c->wlen) { c->woff = c->wlen = 0; br_ssl_engine_flush(e, 0); }
+            continue;
+        }
+        if (st & BR_SSL_RECVREC) {
+            size_t len; unsigned char *b = br_ssl_engine_recvrec_buf(e, &len);
+            ssize_t r = recv(c->fd, b, len, 0);
+            if (r == 0) { kill_conn(t, c); return; }
+            if (r < 0) { if (errno == EAGAIN) break; kill_conn(t, c); return; }
+            br_ssl_engine_recvrec_ack(e, (size_t) r);
+            continue;
+        }
+        break;
+    }
+    if (c->want_out && !(br_ssl_engine_current_state(e) & BR_SSL_SENDREC)) set_out(t, c, false);
+}
+
+static void parse_rb(thr_t *t, conn_t *c);
+static void tls_io(thr_t *t, conn_t *c) {
+    for (int i = 0; i < 64 && (c->state == C_HANDSHAKE || c->state == C_OPEN); i++) {   /* churn: parse_rb may recycle it */
+        size_t before = c->rlen;
+        tls_pump(t, c);
+        if (c->state == C_DEAD || c->rlen == before) return;
+        parse_rb(t, c);
+    }
+}
+
 static void do_write(thr_t *t, conn_t *c) {
+    if (c->tls && c->state != C_CONNECTING) { tls_io(t, c); return; }
     while (c->woff < c->wlen) {
         ssize_t w = send(c->fd, c->wb + c->woff, c->wlen - c->woff, MSG_NOSIGNAL);
         if (w < 0) { if (errno == EAGAIN) { set_out(t, c, true); return; } kill_conn(t, c); return; }
@@ -376,6 +499,7 @@ static void on_message(thr_t *t, conn_t *c, int op, uint8_t *p, size_t n) {
 }
 
 static void do_read(thr_t *t, conn_t *c) {
+    if (c->tls) { tls_io(t, c); return; }
     for (;;) {
         if (c->rcap - c->rlen < 2048) { c->rcap = c->rcap ? c->rcap * 2 : 4096; c->rb = realloc(c->rb, c->rcap); }
         ssize_t r = recv(c->fd, c->rb + c->rlen, c->rcap - c->rlen, 0);
@@ -384,6 +508,10 @@ static void do_read(thr_t *t, conn_t *c) {
         c->rlen += (size_t) r;
         if ((size_t) r < c->rcap - c->rlen) break;
     }
+    parse_rb(t, c);
+}
+
+static void parse_rb(thr_t *t, conn_t *c) {
     size_t off = 0;
     if (c->state == C_HANDSHAKE) {
         uint8_t *e = memmem(c->rb, c->rlen, "\r\n\r\n", 4);
@@ -410,7 +538,7 @@ static void do_read(thr_t *t, conn_t *c) {
     }
     if (off) { memmove(c->rb, c->rb + off, c->rlen - off); c->rlen -= off; }
     if (c->rcap > 262144 && c->rlen < 4096) { c->rcap = 4096; c->rb = realloc(c->rb, c->rcap); }
-    if (c->wlen > c->woff) do_write(t, c);
+    if (c->wlen > c->woff && !c->tls) do_write(t, c);      /* TLS: tls_io pumps it next */
     /* At scale retaining two 4 KiB handshake buffers per idle client
      * exhausts the generator before the server. Reallocate on ping only. */
     if (mode == M_HOLD && !c->rlen) { free(c->rb); c->rb = NULL; c->rcap = 0; }
@@ -460,6 +588,7 @@ static void handshake_send(thr_t *t, conn_t *c) {
     int n = snprintf(req, sizeof(req), "GET / HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                      "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", host, port);
     c->state = C_HANDSHAKE;
+    if (tls_cert && !tls_begin(c)) { kill_conn(t, c); return; }
     wb_append(c, req, (size_t) n);
     do_write(t, c);
 }
@@ -625,7 +754,7 @@ static void load_scenario(void) {
 int main(int argc, char **argv) {
     nthreads = (int) sysconf(_SC_NPROCESSORS_ONLN) / 2; if (nthreads < 1) nthreads = 1;
     int opt; nsrc = -1;
-    while ((opt = getopt(argc, argv, "H:p:c:t:i:d:m:P:n:R:f:x:w:k:qS:B:b:X:")) != -1) {
+    while ((opt = getopt(argc, argv, "H:p:c:t:i:d:m:P:n:R:f:x:w:k:qS:B:b:X:T:")) != -1) {
         switch (opt) {
         case 'H': host = optarg; break; case 'p': port = atoi(optarg); break;
         case 'c': nconns = atoi(optarg); break; case 't': nthreads = atoi(optarg); break;
@@ -637,9 +766,11 @@ int main(int argc, char **argv) {
         case 'q': quiet = 1; break;
         case 'S': scenfile = optarg; break; case 'B': browsefile = optarg; break;
         case 'b': browse_rate = atof(optarg); break; case 'X': stormspec = optarg; break;
+        case 'T': tls_cert = optarg; break;
         default: fprintf(stderr, "see source header for usage\n"); return 2;
         }
     }
+    if (tls_cert && !tls_load_key(tls_cert)) { fprintf(stderr, "ngload: no certificate in %s\n", tls_cert); return 2; }
     if (optind >= argc) { fprintf(stderr, "mode required\n"); return 2; }
     const char *ms = argv[optind];
     mode = !strcmp(ms, "hold") ? M_HOLD : !strcmp(ms, "echo") ? M_ECHO : !strcmp(ms, "bcast") ? M_BCAST :
