@@ -57,6 +57,7 @@ def stored(r, ids):
     w = WS(r.port)
     ids = list(ids)
     for i in range(0, len(ids), 100):
+        if i and i % 5000 == 0: w.close(); w = WS(r.port)     # 50 REQs per connection (REQ rate limit)
         evs, end = w.req(f"c{i}", {"ids": ids[i:i + 100]}, timeout=20)
         got |= {e["id"] for e in evs}
     w.close()

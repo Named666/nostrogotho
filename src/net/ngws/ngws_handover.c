@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HO_VERSION 1u
@@ -286,7 +287,25 @@ void nx_loop_restore(ngws_loop_t *l) {
         got++;
     }
     if (got) fprintf(stderr, "ngws: loop %d restored %u connection(s)\n", l->idx, got);
-    us_wakeup_loop(l->loop);                     /* the first iteration hands their jobs over (loop_post) */
+    /* Hand the restored connections' jobs (their subscriptions) to the
+     * workers now, not at the first loop_post: see nx_restore_barrier. */
+    for (uint32_t i = 0; i < l->n_defer; i++) l->defer[i].fn(l->defer[i].arg);
+    l->n_defer = 0;
+}
+
+/* No loop reads a socket until every loop has restored and queued its
+ * connections' subscriptions. Broadcasts reach each worker after the jobs
+ * already in its queue, so an event read on one loop is never matched
+ * before a subscription restored on another loop is registered (a live
+ * event published right after the restart reaches every restored
+ * subscriber). Bounded: a loop that never arrives costs 5 s, not a hang. */
+void nx_restore_barrier(ngws_loop_t *l) {
+    ngws_server_t *srv = l->srv;
+    ng_atomic_fetch_add(&srv->n_restored, 1);
+    for (int i = 0; i < 5000 && ng_atomic_load(&srv->n_restored) < srv->n_loops; i++) {
+        struct timespec ts = { 0, 1000000L };
+        nanosleep(&ts, NULL);
+    }
 }
 
 /* ngws_server_run, before the loops start: an unreadable handover (another

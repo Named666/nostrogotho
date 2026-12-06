@@ -127,6 +127,7 @@ struct ngws_server {
     ng_atomic_bool freezing;            /* live restart: ngws_server_freeze ran */
     ng_atomic_int n_settled;            /* loops with only WebSockets left */
     unsigned char *ho_data; size_t ho_len;   /* ngws_server_handover_data */
+    ng_atomic_int n_restored;                   /* loops past nx_loop_restore (nx_restore_barrier) */
     bool restore_ok;                    /* cfg.restore is readable: the loops adopt its sockets */
 };
 
@@ -188,6 +189,7 @@ const unsigned char *nx_get(nx_rbuf_t *r, size_t n);
 void nx_loop_freeze(ngws_loop_t *l);               /* loop thread, once freezing is set */
 void nx_loop_freeze_check(ngws_loop_t *l);         /* loop_post while frozen */
 void nx_freeze_sock(sockx_t *x);                   /* stop reading it (WebSocket / idle HTTP) while frozen */
+void nx_restore_barrier(ngws_loop_t *l);
 void nx_loop_restore(ngws_loop_t *l);              /* loop thread, before serving */
 bool nx_handover_check(ngws_server_t *srv);        /* cfg.restore readable (else its fds are closed) */
 /* ngws.c: close the listeners (keeping copies for the successor) */

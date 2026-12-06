@@ -262,6 +262,7 @@ for rnd, delay in enumerate([0.0, 0.05, 0.2, 0.6]):
     q = ws(r.port); got = set()
     al = list(acked)
     for i in range(0, len(al), 100):
+        if i and i % 5000 == 0: q.close(); q = ws(r.port)     # 50 REQs per connection (REQ rate limit)
         evs, _ = q.req(f"c{i}", {"ids": al[i:i + 100]}, timeout=20); got |= {e["id"] for e in evs}
     q.close()
     check(f"E SIGKILL {delay:.2f}s into a live handover: recovered, all {len(acked)} OK'd events present", len(got) == len(acked), f"{len(got)}")

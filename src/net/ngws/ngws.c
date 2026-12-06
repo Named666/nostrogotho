@@ -370,7 +370,7 @@ static void *loop_thread(void *arg) {
      * first listeners already accept) skipped them in ngws_server_stop:
      * stopping was stored before it read the not-yet-set loop pointer, so it
      * is visible here. Without this check those loops never exited. */
-    if (l->srv->restore_ok) nx_loop_restore(l);   /* live restart: the previous image's WebSockets */
+    if (l->srv->restore_ok) { nx_loop_restore(l); nx_restore_barrier(l); }   /* live restart: the previous image's connections */
     if (ng_atomic_load(&l->srv->freezing)) nx_loop_freeze(l);
     if (ng_atomic_load(&l->srv->stopping)) loop_stop_listening(l);
     us_loop_run(l->loop);
