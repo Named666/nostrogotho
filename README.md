@@ -2,7 +2,7 @@
 
 `nostrogotho` is a C99 Nostr relay with SQLite persistence. It uses its own
 in-tree multithreaded WebSocket server, ngws (`src/ngws`, pure C on vendored
-uSockets, epoll, no TLS — put nginx in front), and bundled libsecp256k1 for
+uSockets, epoll, TLS 1.2 on vendored BearSSL; nginx is optional), and bundled libsecp256k1 for
 Schnorr signature verification. The build targets Linux with GCC. See
 [BENCHMARKS.md](BENCHMARKS.md).
 
@@ -40,9 +40,12 @@ cc -o nob nob.c && ./nob            # build/main (+ ngload, ngws_bench_server)
 **Default database:** `./nostrogotho.sqlite`
 
 The relay serves `wss://` itself when `tls_cert_file` and `tls_key_file` are
-set (TLS 1.2 on the vendored BearSSL; plain `ws://` on the same port), or sits
-behind nginx; set `relay_url` to the public `wss://` address. `kill -USR2`
-restarts it into a new binary without closing any connection. A native Windows build of the
+set (TLS 1.2 on the vendored BearSSL, one port), or sits
+behind nginx; set `relay_url` to the public `wss://` address. Plain `ws://` is
+accepted from loopback only (`plain_allow_from` for a proxy elsewhere).
+`./nob upgrade` builds, checks and swaps the running relay's binary and
+`kill -USR2` restarts it into a new binary, both without closing any
+connection. A native Windows build of the
 relay is not supported (use WSL2); see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
 for TLS, systemd, nginx, backup, reload and upgrades, and
 [docs/TLS.md](docs/TLS.md) for the design.

@@ -224,11 +224,15 @@ ngws_handover.c; one process the whole time):
 
 ```
 SIGUSR2 -> handler sets a flag
-watcher: preflight child "exe --check-config <same args>"           (fail: log, keep serving)
+watcher: preflight child "exe --check-config <same args>": starts, config and TLS ok, and
+         prints "handover-format: writes=W reads=A-B" with A <= ours <= B
+         (fail: log "restart: refused, <why>", keep serving, nothing closes)
  plugins nip_plugins_stop (NIP-05 verifier) while clients are still served
- freeze  ngws_server_freeze: loops stop accepting (listeners kept), pause reading
-         every socket; non-portable ones (TLS handshake, closing, NIP-86 reply
-         pending) get NG_STOP_GRACE_MS, then are closed
+ quiesce ngws_server_quiesce: loops stop accepting (listeners kept) but keep serving
+         every established socket; wait (NG_RESTART_WAIT_MS, 5 s) until no TLS
+         handshake / pending HTTP reply / closing output is in flight
+ freeze  ngws_server_freeze: pause reading every socket; stragglers get
+         NG_STOP_GRACE_MS, then are closed (closing sockets are flushed, not a loss)
  commit  segment import, acquire_stop (force-
          persists each settled push cursor as a writer job), projector stop;
          ngb_workers_idle(); writer stops (last COMMIT + OKs, those cursor jobs);
@@ -265,7 +269,7 @@ What was cut, and why (details in TLS.md §7):
 | serialising BearSSL's handshake engine | not its API; handshakes take milliseconds, so the freeze waits for them |
 | subscription structures in binary form | the REQ text is portable and the parser already tested; restored REQs are live only (no replay, no EOSE) |
 | carrying rate-limit buckets, query cache, NIP-77 sessions | memory only; they start empty, NIP-77 clients get NEG-ERR and restart the sync |
-| rollback to the old binary after the exec | the preflight catches the realistic failures; a failure after the exec is an ordinary crash restart (systemd) |
+| rollback to the old binary after the exec (`./nob upgrade` does restore the old file when the relay refuses, before any exec) | the preflight catches the realistic failures; a failure after the exec is an ordinary crash restart (systemd) |
 | a config key for the grace period | `NG_STOP_GRACE_MS`, like the other `NG_*` knobs |
 
 systemd socket activation (`LISTEN_PID`/`LISTEN_FDS`) uses the same adoption

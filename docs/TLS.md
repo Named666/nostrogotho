@@ -10,9 +10,11 @@ Code: `src/net/ngws/ngws_tls.c` (server TLS), `src/net/ngws/ngws_handover.c`
 (freeze, save, restore), `relay_core_conn_save` / `relay_core_on_restore`
 (subscriptions, plugin state), `server_stop_for_restart` and
 `server_handover_env` in `src/core/backend_ngws.c`. Tests:
-tests/test_tls.py, tests/test_zdr_live.py, tests/test_zdr.py,
-tests/test_zdr_services.py (a push mirror and the NIP-05 verifier busy
-across two restarts).
+tests/test_tls.py, tests/test_plain_policy.py, tests/test_zdr_live.py,
+tests/test_zdr.py, tests/test_zdr_services.py (a push mirror and the NIP-05
+verifier busy across two restarts), tests/test_zdr_quiet.py (restarts and
+reloads that close nothing, refused binaries), tests/test_nob_upgrade.py
+(`./nob upgrade` end to end). `./nob upgrade`: `src_build/nob_upgrade.c`.
 
 ## 1. Requirements, questioned
 
@@ -22,14 +24,39 @@ across two restarts).
 | "full TLS" | TLS 1.2, ECDHE + AEAD only | every Nostr client, browser and library speaks TLS 1.2 with these suites; BearSSL has no TLS 1.3. CBC, static RSA, SHA-1 MACs, renegotiation, resumption: cut (attack surface, state to carry) |
 | "migrate live WebSocket state without disconnecting clients" | every portable connection survives `exec` in the same process; no Close frame | the kernel socket survives `execve` by itself; only user-space state has to be written down |
 | "seamless restarts" | the pause is the commit plus the exec plus the database open; no connect refused, no OK lost or sent twice | see §5 for the numbers |
-| "using nob.h technology" | see §6: read as nob's go-rebuild-yourself pattern (rebuild, then execv yourself with the same argv); no nob.h code is linked into the relay | flagged as an interpretation |
+| "hot reloading shouldn't kill any connections" | in the normal case a restart, a reload and a certificate renewal close none: in-flight handshakes and requests are waited out before the freeze; a binary that cannot read the handover is refused before anything stops | §3, §4b |
+| "using nob.h technology" | §6: nob's go-rebuild-yourself pattern, and `./nob upgrade`, which builds, checks, swaps the binary atomically and restarts the running relay (confirmed by the owner); no nob.h code is linked into the relay | |
+| "do not accept plain ws:// from clients (except localhost)" | non-loopback plain peers get `426 Upgrade Required`; loopback keeps working; `plain_allow_from` lists proxies elsewhere (default none) | §2 |
+| "TLS 1.2 is OK for now" | unchanged | |
 
 ## 2. TLS design
 
 **Same port, first byte.** A connection whose first byte is 0x16 (a TLS
-handshake record) is TLS; anything else is plain HTTP/WebSocket. Plain
-`ws://` keeps working behind a proxy and for local tools, with no second
-listener and no knob.
+handshake record) is TLS; anything else is plain HTTP/WebSocket, with no
+second listener.
+
+**Who may speak plain.** Only loopback (`127.0.0.1`, `::1`, including
+v4-mapped `::ffff:127.x`) and the peers in `plain_allow_from` (default
+empty). Any other peer's plain connection gets, at its first bytes,
+`HTTP/1.1 426 Upgrade Required` with a one-line body and is closed: the
+same for a WebSocket upgrade, NIP-11, NIP-86 and junk, and `/metrics` is
+loopback-only (403) on top. Reasons for the form: a TCP close alone looks
+like a network fault to a client that said `ws://`; the 426 tells it (and
+whoever reads the log of the client or a `curl`) to use `wss://`, costs
+nothing, and one check at the first bytes covers every endpoint, so no
+route can forget it. The check uses the TCP peer, never
+`X-Forwarded-For` (forgeable). `trusted_proxies` (default loopback) is
+unchanged: it only decides whose forwarded address is believed, so nginx on
+127.0.0.1 keeps working, its client addresses intact, and a plain
+connection from loopback with a forged XFF can only claim an address for
+rate limits, as before. **No certificate:** the relay still starts (it binds
+all addresses, loopback and proxy setups need it, and the refusal already
+protects a mistaken start), and logs one line, `tls: no certificate
+(tls_cert_file / tls_key_file not set): plain ws:// is served to loopback only ...`. Refusing to start was considered and
+rejected: it would break development, tests and the nginx-on-loopback
+setup for no gain over the 426. `plain_allow_from` exists because Docker's
+bridge gateway, a proxy on another host, and a private LAN are real; it is
+off by default and is the only knob (no "allow all plain" switch).
 
 **µSockets' own TLS is not used.** µSockets (vendored) has an OpenSSL/
 WolfSSL/BoringSSL layer compiled in with `LIBUS_USE_OPENSSL`; it has no
@@ -56,8 +83,8 @@ The second phase is the point: it is plain data, so it can be written
 into the handover buffer and read back by the next image. BearSSL's
 engine itself is not serialisable (internal pointers, function tables,
 a buffer layout that is not part of its API), so a connection in the
-middle of a handshake cannot be handed over; it finishes or is closed
-(§4).
+middle of a handshake cannot be handed over; the restart waits for it to
+finish before it freezes (§3), so in the normal case none is closed.
 
 Memory: a handshake costs about 33 KiB for its few milliseconds; an
 established TLS connection costs about 1.3 KiB more than a plain one
@@ -70,7 +97,11 @@ ECDHE-ECDSA-AES256-GCM-SHA384. Curves: X25519, P-256, P-384 (BearSSL's
 defaults). Certificates: RSA (2048+) or EC (P-256/P-384), PEM chain with
 the leaf first.
 
-**Certificates: loading and reload.** `tls_cert_file` / `tls_key_file`.
+**Certificates: loading and reload.** `tls_cert_file` (the PEM chain, leaf
+first: certbot's `fullchain.pem`, nginx's `ssl_certificate`) and
+`tls_key_file` (`privkey.pem`, nginx's `ssl_certificate_key`), in
+`nostrogotho.conf`. Required to serve the public over wss/https; not
+needed with a proxy on loopback.
 The pair is checked at startup (chain parses, key decodes, the key's
 public part matches the leaf), in the restart preflight, and on every
 reload. Reload happens on SIGHUP and when either file changes (stat
@@ -94,12 +125,18 @@ an incoming close_notify or alert closes the connection.
 **Order** (one process, the watcher thread drives it):
 
 ```
-SIGUSR2 -> watcher: preflight child "exe --check-config <same args>" (fail: log, keep serving)
+SIGUSR2 -> watcher: preflight child "exe --check-config <same args>": must start, accept the
+          config and TLS files, and print "handover-format: writes=W reads=A-B" with A <= our
+          version <= B (fail: log "restart: refused, <why>", keep serving; nothing froze)
  plugins  plugin threads stop while clients are still served (the NIP-05 verifier
           finishes a lookup in flight)
- freeze   every loop: stop accepting (listeners stay open), pause reading every socket;
-          wait for non-portable sockets (TLS handshake, closing, NIP-86 reply pending)
-          up to NG_STOP_GRACE_MS, then close them
+ quiesce  every loop: stop accepting (listeners stay open: connects queue in the kernel),
+          keep serving every established connection; a 5 ms timer counts what is in
+          flight (TLS handshakes, HTTP requests waiting for a reply, sockets closing with
+          output left). Wait until it is zero, at most NG_RESTART_WAIT_MS (5 s)
+ freeze   every loop: pause reading every socket; still-not-portable sockets get
+          NG_STOP_GRACE_MS (1 s), then are closed. Sockets already closing are not waited
+          for: they are flushed and closed at save (not a loss)
  commit   stop segment import, acquire (mirror pushers hand their settled cursors to
           the writer), projector; wait until the workers are idle
           (no queued job, no query in flight); stop the writer (last COMMIT, last OKs);
@@ -114,14 +151,17 @@ SIGUSR2 -> watcher: preflight child "exe --check-config <same args>" (fail: log,
 ```
 
 **Portable connection:** a WebSocket (any state of its framing), or an HTTP
-connection that is idle or between requests, TLS or not, with no handshake
-in progress and no close begun.
+connection that is idle or between requests (a partly received request
+included), TLS or not, with no handshake in progress, no reply pending and
+no close begun.
 
-**What crosses the exec, per connection** (format NGHO v1):
+**Status file and counters.** The relay keeps `<database>.status` (§3b).
+
+**What crosses the exec, per connection** (format NGHO, version 1):
 
 ```
-header   "NGHO" u32 version u32 n_fds u32 fd[n]          (version-independent: an unknown
-                                                         version closes the fds and serves)
+header   "NGHO" u32 version u32 n_fds u32 fd[n]          (layout of the header never changes: an
+                                                         unreadable version closes the fds and serves)
 record   u32 len, then
          u32 fd, u32 loop (restored on loop % n_loops), u8 flags (TLS, PING sent, HTTP),
          u8 message opcode, u32+bytes unparsed input, u32+bytes partial message,
@@ -132,6 +172,19 @@ app blob u8 ip_len, ip[16] (the client address, X-Forwarded-For resolved),
          u16 n_plugins { u8 name_len, name, u16 len, data }   (NIP-42: challenge, pubkeys, limits)
          u32 n_subs { u32 len, the REQ as received }
 ```
+
+**Versioning (§3b).** Each build has `NGWS_HANDOVER_VERSION` (what it writes)
+and `NGWS_HANDOVER_READS_MIN` (the oldest it can read). The version is bumped
+whenever a record's layout changes, with the reader keeping the old layout
+as long as it wants to support upgrading from it. The preflight asks the
+**new** binary (`--check-config` prints `handover-format: writes=W
+reads=A-B`) and refuses unless the running image's version is in A..B, so a
+binary that cannot read what this one writes is never exec'd into: the relay
+keeps serving, no client is closed. A binary that prints no such line
+predates the format and is refused too. The check at the receiving end
+(`nx_handover_check`, before anything is adopted) stays as the second
+line: on an unreadable version it closes the inherited connections and
+serves, which is now only reachable by exec'ing around the preflight.
 
 Subscriptions are carried as the REQ text and parsed again: the in-memory
 filter structures (interned tags, index pointers) are not portable, the
@@ -150,20 +203,87 @@ skipped; `accept_query` policy and `max_subscriptions` still apply.
 | no live event lost | the workers stop only after delivering the writer's last broadcasts; restored subscriptions are registered before the new image's writer accepts its first event on that connection |
 | a crash anywhere recovers | SIGKILL during the handover: the sockets die with the process, the next start replays the WAL (test_zdr_live E: four kill points + `--check-db`) |
 
+## 3b. Status file and `./nob upgrade`
+
+The relay writes `<database>.status` (write to `.tmp`, `rename`: a reader
+never sees half a file) at the first start, when it is serving again after a
+restart, when a restart begins, and when one is refused:
+
+```
+pid=1234  state=serving|restarting  exe=/opt/ng/main  exe_mtime=...  started=...
+restarts=2       counter, +1 per live restart (carried across exec in NG_RESTARTS)
+restored=8       connections adopted from the previous image by the last restart
+handover_writes=1  handover_reads=1-1
+refusals=0  refusal=<the last reason>
+```
+
+`serving` is written from the server's `on_restored` hook: it fires once
+when every I/O loop is up and has adopted the previous image's connections
+(zero of them on a first start), so "the new image reports it is serving
+with its connections restored" is exactly `state=serving` and `restarts`
+one higher. `./nob upgrade` (`src_build/nob_upgrade.c`, pure C on nob.h,
+POSIX only; `nob.c` builds the relay to a temporary path with
+`NG_MAIN_OUT`, then runs it) is a client of this file and of `/proc/<pid>`:
+
+```
+build -> check (new binary's --check-config with the relay's argv, cwd and environ;
+               its handover-format against the status file's) -> rename over the exe
+      -> SIGUSR2 -> poll the status file: restarts+1 and serving = UPGRADED;
+                                           refusals+1 = REFUSED, old binary put back
+```
+
+The relay does its own check again after the signal (the file may have
+changed between), so a refusal at either stage leaves the old relay serving.
+Why a status file and not the log, /metrics or a health check: it works
+with the relay's stderr going anywhere (journald, a container), needs no
+open port or credentials (`/metrics` is loopback-only and optional), and
+the counter survives the exec, which a version string would not for an
+identical rebuild. Why `restarts` rather than comparing pids: the pid does
+not change. A `(deleted)` exe (the file was replaced by rename while the
+relay ran) is handled: the restart execs the new file at the same path.
+
 ## 4. Cases at the edges
 
 | case | what happens |
 |---|---|
 | half a WebSocket frame, a fragmented message | the bytes so far are saved (unparsed input, partial message); the rest arrives at the new image |
 | half a TLS record | the partial record is saved; decrypted when complete |
-| TLS handshake in progress | the freeze waits up to `NG_STOP_GRACE_MS` for it to finish (then it is handed over); still unfinished after that: closed |
-| HTTP request waiting for a NIP-86 reply (`ST_HTTP_WAIT`) | the writer's last commit answers it during the freeze; if not, closed after the grace |
+| TLS handshake in progress | the restart waits (quiesce, up to `NG_RESTART_WAIT_MS`, nobody paused) for it to finish and it is then a normal connection that is handed over; unfinished at the bound (+ the freeze grace): closed, and only that one (test_zdr_quiet C) |
+| HTTP request waiting for a NIP-86 reply (`ST_HTTP_WAIT`) | the writer answers it during the quiesce; unanswered at the bound: closed (test_zdr_quiet A: 48 writes racing a restart, all answered) |
+| HTTP request half sent (headers or body) | handed over with the bytes received so far; the client's remaining bytes complete it in the new image (test_zdr_quiet A) |
+| socket already closing | flushed and closed (not counted as a loss) |
 | connection that sent nothing yet | handed over (plain HTTP waiting for its first bytes) |
 | slow reader with megabytes unsent | the unsent output (sealed records for TLS) is handed over and sent in order (test_zdr_live B: 12 MB) |
-| NIP-77 session | dropped: the next NEG-MSG gets `NEG-ERR "closed: no open sync session with this id"` |
+| NIP-77 session | not carried: a session is a snapshot of up to `sync_max_items` (default 500,000) 40-byte items, far more than the per-connection plugin blob is meant to hold (and the other side would have to re-snapshot a moved database). The next NEG-MSG gets `NEG-ERR "closed: no open sync session with this id"` on the same connection and the client restarts the sync (test_zdr_quiet F). NIP-77 is off by default |
 | rate-limit buckets, query cache | start empty |
-| new binary without this format | `nx_handover_check` refuses the version and closes the fds; the relay serves |
+| new binary without this format, or one that cannot read it | refused at the preflight (§3): nothing closes, the relay keeps serving (test_zdr_quiet D); the receiver-side check is a second line |
+| config reload, certificate renewal | no connection closed (SIGHUP and the file watch; new handshakes use the new credentials; test_zdr_quiet B) |
 | SIGTERM during the handover | cancels the exec and shuts down |
+
+## 4b. What can still close a connection
+
+The audit of every path that closes a connection around a restart or reload,
+and what the normal case does. "Normal" means a healthy new binary and no
+client stalled in the middle of something.
+
+| event | closes | why / what bounds it |
+|---|---|---|
+| SIGUSR2, normal | none | quiesce waits out handshakes and requests; sockets are saved and restored (test_zdr_quiet A, test_zdr_live A, test_nob_upgrade D) |
+| SIGHUP, config change, certificate renewal or file change | none | nothing in the reload path touches sockets; in-flight handshakes finish with the credentials they started with, later ones use the new pair (test_zdr_quiet B). Only NIP-86 `blockip` / banned IP lists sweep their address's connections, by design |
+| handshake mid-flight at SIGUSR2 | none | waited out, then a normal connection |
+| handshake that never finishes | that one connection, after `NG_RESTART_WAIT_MS` + `NG_STOP_GRACE_MS` | BearSSL's engine cannot be saved; an attacker cannot stall a restart longer than the bound (test_zdr_quiet C) |
+| HTTP request waiting for the writer (NIP-86) | none; if no reply by the bound, that connection | the writer answers during the quiesce (it is still running) |
+| half-sent HTTP request or WebSocket frame | none | the bytes are saved |
+| socket already closing | it was going to be closed | flushed and closed at save, never counted as a loss |
+| NIP-77 session | no connection; the session | NEG-ERR on the next NEG-MSG, §4 |
+| new binary cannot read the handover format / prints none / does not start / rejects the config | none | refused at the preflight, relay keeps serving, the reason is logged and in the status file (test_zdr_quiet D) |
+| old-format blob reaching a new binary anyway (exec'd around the preflight) | all inherited connections | `nx_handover_check` refuses it before adopting anything; the relay serves new connections |
+| one connection's state cannot be restored | that connection | logged, the others are unaffected |
+| exec fails or the new binary fails after exec (a database it refuses) | all | the process exits; an ordinary restart, `Restart=on-failure`. The preflight makes this rare |
+| SIGKILL, OOM kill, crash, power loss | all | durability: every OK'd event is in the WAL (test_zdr_live E) |
+| SIGTERM / SIGINT | all, with a Close frame | the restart is cancelled; this is a shutdown |
+| `--port` or bind address changed at the restart | not handled | listeners are not handed over for a changed port (the new image binds it itself and logs so); change it with a normal restart |
+| the pause (~0.3 s) exceeding someone's timeout | that client or proxy closes | nginx `proxy_read_timeout` 60 s and WebSocket ping timeouts are far above it |
 
 ## 5. Measurements
 
@@ -213,16 +333,20 @@ signal, from the relay's log):
 
 | clients | events/s | dropped | deliveries | freeze begins | exec | all restored | max publish→delivery (baseline without restart) |
 |---|---|---|---|---|---|---|---|
-| 1,000 wss | 1,000 | 0 | 11.99 M (12,032 OK'd x 1,000) | +0.11 s | +0.40 s | +0.42 s | 507 ms (94 ms) |
-| 1,000 ws | 1,000 | 0 | 11.97 M | +0.10 s | +0.39 s | +0.40 s | 369 ms |
-| 5,000 wss | 100 | 0 | 6.06 M (1,212 OK'd x 5,000) | +0.12 s | +0.35 s | +0.37 s | 308 ms (161 ms) |
-| 5,000 ws | 100 | 0 | 6.03 M | +0.14 s | +0.38 s | +0.39 s | 328 ms |
+| 1,000 wss | 1,000 | 0 | 11.98 M (12,032 OK'd x 1,000) | +0.12 s | +0.41 s | +0.43 s | 451 ms (94 ms) |
+| 1,000 ws | 1,000 | 0 | 11.97 M (12,016 OK'd) | +0.11 s | +0.39 s | +0.40 s | 386 ms |
+| 5,000 wss | 100 | 0 | 6.02 M (1,204 OK'd x 5,000) | +0.14 s | +0.37 s | +0.39 s | 307 ms (161 ms) |
+| 5,000 ws | 100 | 0 | 6.01 M (1,204 OK'd) | +0.12 s | +0.37 s | +0.38 s | 304 ms |
+
+(Re-measured 2026-12-06 after the quiesce phase: "freeze begins" now
+includes the quiesce, which found nothing in flight and took 2-6 ms; the
+client-visible pause is freeze-begins to all-restored, about 0.3 s, as before.)
 
 No connection dropped; every OK'd event reached every subscriber (the
 small shortfall is the same as without a restart: events published in the
 last milliseconds of the run). The pause is about 0.3 s, of which ~0.1 s
 is the watcher's tick and the preflight child, before any client is
-touched. It grows with the database open and memidx load (this database
+touched (after the quiesce phase that is the watcher's tick, the child and 2-6 ms of quiesce). It grows with the database open and memidx load (this database
 was small), and with the output the workers still have to deliver when
 the relay is overloaded (5,000 subscribers at 1,000 ev/s, 5 M
 deliveries/s, past the box's capacity: the freeze took 1.6 s, still no
@@ -240,11 +364,16 @@ live restart is that pattern applied to the relay: `./nob` rebuilds
 with its own argv, carrying its listeners and now its live connections.
 No nob.h code is linked into the relay (nob.h is a build-time library).
 
-**Flag:** if "nob.h technology" meant something else, likely candidates
-are a `./nob upgrade` (or `./nob restart`) subcommand that builds and then
-signals the running relay, or nob's single-header style for a new module.
-The first is a few lines in `src_build/` and was not built without
-confirmation.
+**`./nob upgrade`** (the owner's follow-on, built): the same technique
+applied to deploying. `./nob upgrade` builds the relay to a temporary file,
+checks it against the running relay's own config and handover format,
+renames it over the running binary, sends SIGUSR2 and waits for the new
+image to report itself serving with its connections restored (§3b,
+DEPLOYMENT.md "`./nob upgrade`"). A refused upgrade leaves the old relay
+serving and the old binary in place. It is a few hundred lines of C in
+`src_build/nob_upgrade.c` using nob.h's logging and build helpers; on
+Windows it reports that it needs POSIX signals (the relay does not build
+there either).
 
 ## 7. What was cut (5-step: question, delete, simplify, speed up, automate)
 
@@ -262,7 +391,9 @@ confirmation.
 | kTLS | would put the record state in the kernel socket (it takes exactly `{key, iv, salt, rec_seq}`); a later speed-up, not needed for correctness |
 | replaying stored events for restored REQs | the client already has them; a live-only restore sends no duplicates and no extra EOSE |
 | carrying rate-limit buckets and the query cache | memory only; a restart resets them, like a config reload of limits |
-| a separate plain/TLS port and a "TLS only" knob | the first byte decides; a firewall does the rest |
+| a separate plain/TLS port, and a "TLS only" knob | the first byte decides; non-loopback plain is refused with a 426 and `plain_allow_from` is the only exception (§2) |
+| carrying NIP-77 sessions | a snapshot of up to 500,000 items does not belong in the per-connection blob; NEG-ERR and the client restarts the sync |
+| refusing to start without a certificate | breaks development, tests and nginx-on-loopback; the 426 already protects |
 
 ## 8. Prior art
 
@@ -291,10 +422,11 @@ their documentation as surveyed for ARCHITECTURE §5.1 (2026-12-05).
 ## 9. Open decisions
 
 - TLS 1.2 only (TLS 1.3 needs a proxy or a new library).
-- Plain `ws://` on the same port, with no knob to refuse it.
+- Plain `ws://` only from loopback and `plain_allow_from` (default none).
 - About 33 KiB per handshake in progress; ~1.3 KiB extra per TLS connection.
 - No session resumption.
 - Rate limits and the query cache reset on restart; NIP-77 sessions drop.
-- `NG_STOP_GRACE_MS` (1 s) bounds how long the freeze waits for
-  handshakes and pending NIP-86 replies.
+- `NG_RESTART_WAIT_MS` (5 s) bounds the quiesce (nobody paused);
+  `NG_STOP_GRACE_MS` (1 s) bounds the freeze's wait for stragglers.
+- The relay starts without a certificate (loopback only, logged).
 - kTLS as a future speed-up.
