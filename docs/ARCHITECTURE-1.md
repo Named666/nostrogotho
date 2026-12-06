@@ -654,7 +654,8 @@ acquisition client dials wss:// directly (Round D).
 - [x] The loopback nginx proxy (docs/ACQUIRE-TLS-PROXY.md) stays as an
       optional route (TLS 1.3-only upstreams, client certificates).
 - Client-facing TLS still terminates at a reverse proxy (hard requirement);
-  the relay has no server-side TLS.
+  the relay has no server-side TLS. (Superseded 2026-12-06: the relay serves
+  wss:// itself, docs/TLS.md.)
 
 ### Phase C — Discovery/index integration
 

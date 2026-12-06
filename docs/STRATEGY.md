@@ -87,7 +87,7 @@ parseable NIP-11 document. Supported NIPs are advertised, not tested.
 | **Sync / backfill** | [F] 87% of strfry relays advertise NIP-77 negentropy. strfry router and stream setups are common. | NIP-77 server (off by default); acquire (pull, cursors, NIP-77 repair); push mirroring with a durable per-upstream cursor (`mirror`, branch `mirror1`). |
 | **Migration risk** | [S] An operator will not switch unless the switch can be undone in one command. | `--export/--import` in strfry JSONL format, both directions (done) |
 | **Paid relays** | [F] only 3% require payment, but nostream relays are half paid (17/36) | NIP-43 membership; no payment flow |
-| **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary, config hot reload (SIGHUP / file change, `config_reload = 1`, tests/test_reload.py), zero-downtime restart (SIGUSR2, 2026-12-05, branch `zdr1`: listening sockets survive, clients get 1001 and reconnect; docs/DEPLOYMENT.md). |
+| **Ops** | [S] upgrades, metrics, Docker, config reload | Docker, /metrics, one static binary, config hot reload (SIGHUP / file change, `config_reload = 1`, tests/test_reload.py), TLS in the relay (wss:// on vendored BearSSL, nginx optional, certificate reload on file change, 2026-12-06, branch `tls1`), live restart (SIGUSR2: every connection, TLS included, crosses the exec with its subscriptions; no disconnect, ~0.4 s pause; docs/TLS.md, docs/DEPLOYMENT.md). |
 
 ## 3. The wedge
 
@@ -165,7 +165,7 @@ already unhappy. In order:
 | 5 | ~~config hot reload~~ **done** (`config_reload = 1`; tests/test_reload.py) | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
 | 6 | cost-based per-IP query budget (FAIRNESS.md future) | turns fair into fair and cheap for the operator | S–M | NAT false positives; needs evidence first |
 | 7 | idle memory per connection 605 → ~300 B | the one benchmark strfry wins | M | |
-| 8 | zero-downtime restart (binary upgrade, startup-only settings) | strfry has it (two processes, REUSEPORT), nginx and haproxy have it; an operator on a public relay expects upgrades without a blip | done (2026-12-05) | re-exec in place keeps one SQLite writer; clients reconnect (nginx in front already makes them); cuts and invariants in ARCHITECTURE §5.1 |
+| 8 | zero-downtime restart (binary upgrade, startup-only settings) | strfry has it (two processes, REUSEPORT), nginx and haproxy have it; an operator on a public relay expects upgrades without a blip | done (2026-12-05; live connections 2026-12-06) | re-exec in place keeps one SQLite writer; open connections and their subscriptions are handed to the new image, none is closed; cuts and invariants in ARCHITECTURE §5.1 and TLS.md |
 | ✔ | NIP-86 management API | 32% advertise it; needed for the khatru/haven segment | M | **done** 2026-12-05 (branch `nip86`, local): all 32 methods, NIP-98 auth, durable before reply |
 | ? | permessage-deflate | mobile bandwidth | M–L | **owner decision** (no new deps) |
 

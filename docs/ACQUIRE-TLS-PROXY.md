@@ -12,9 +12,9 @@ upstream: BearSSL speaks TLS 1.0-1.2, so a TLS 1.3-only relay needs it, as
 does one that wants a client certificate or another TLS policy nginx offers.
 Use one nginx `server` (one local port) per upstream.
 
-(Client-facing TLS is a different matter: wss:// clients always reach the
-relay through a TLS-terminating reverse proxy; the relay has no server-side
-TLS.)
+(Client-facing TLS is a different matter: the relay serves wss:// itself
+when `tls_cert_file` is set, or sits behind a TLS-terminating proxy;
+DEPLOYMENT.md "TLS".)
 
 ## nginx (1.19+; `/etc/nginx/conf.d/nostrogotho-acquire.conf`)
 

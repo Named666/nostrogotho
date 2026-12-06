@@ -42,22 +42,63 @@ It is only the seed used when `acquire = 1` or `acquire_repair_secs > 0`
 and `acquire_relays` is empty; it does not turn either of those on.
 An explicit `acquire_relays` list replaces it (the two are not merged).
 
-## TLS and reverse proxy
+## TLS (wss://) without a proxy
 
-The relay speaks plain `ws://`; terminate TLS in a reverse proxy and pass
-the WebSocket upgrade through. The matching nginx site (proxy timeouts,
+The relay serves `wss://` and `https://` (NIP-11, NIP-86, `/metrics`) itself
+with the vendored BearSSL. Give it a PEM certificate chain (leaf first) and
+its key (RSA or EC P-256/P-384):
+
+```ini
+tls_cert_file = /etc/letsencrypt/live/relay.example.com/fullchain.pem
+tls_key_file  = /etc/letsencrypt/live/relay.example.com/privkey.pem
+```
+
+- **One port, both protocols.** The first byte of a connection picks TLS
+  (a handshake record, 0x16) or plain HTTP, so `ws://` keeps working on the
+  same port (a proxy in front, local tools, the tests). There is no knob to
+  refuse plain; firewall the port if that matters.
+- **TLS 1.2 only**, ECDHE with AES-128-GCM, AES-256-GCM or
+  ChaCha20-Poly1305 (ECDSA or RSA certificates). Every Nostr client and
+  browser in use speaks it. No session resumption (each connect is a full
+  handshake) and no renegotiation. For TLS 1.3, keep a proxy in front (next
+  section). Design, limits and measurements: [TLS.md](TLS.md).
+- **Prefer an EC certificate**: about 1,400 handshakes/s per core against
+  600 for RSA-2048 (TLS.md §5).
+- **Checked at startup.** A missing file, a key that does not match the
+  leaf, or a chain that does not parse stops the relay with `tls: ...`.
+- **Renewal.** The relay re-reads both files when either changes (checked
+  every second, with `config_reload`) and on SIGHUP. New handshakes use the
+  new certificate; open connections keep theirs. A bad pair is refused and
+  the running certificate stays (`tls: reload failed`). certbot or acme.sh
+  need only write the files: no deploy hook, no restart. The relay does
+  not speak ACME itself: run certbot with `--standalone` on port 80, a
+  webroot served by anything on port 80, or DNS-01.
+- **Port 443.** Run as an unprivileged user with
+  `AmbientCapabilities=CAP_NET_BIND_SERVICE` in the unit, or let systemd own
+  the socket (socket activation, below).
+- The key file should be readable by the relay user only (`chmod 600`).
+
+## Reverse proxy (optional)
+
+A proxy is no longer required. Keep one for TLS 1.3, for several services
+on one address, or for an existing setup: terminate TLS there and pass the
+WebSocket upgrade through to plain `ws://`. The live restart (below) keeps
+the proxy's connections to the relay too. The matching nginx site (proxy timeouts,
 `proxy_buffering off`, forwarded headers) is in `nostrogotho.conf` under
 `trusted_proxies`. Make sure clients cannot reach the relay port directly
 from an address listed in `trusted_proxies`. Large deployments: see
 SCALING.md (file descriptor and proxy-tuple limits).
 
-### NIP-86 management API behind nginx
+### NIP-86 management API (and behind nginx)
 
 The operator how-to (config, nginx, WatchTower, Norma, kind lists, kind 10084)
 is [NIP-86.md](NIP-86.md). The management API (NOSTR_COMPATABILITY.md "NIP-86") is served on the same
 URL as the WebSocket and NIP-11: an HTTP `POST` with
 `Content-Type: application/nostr+json+rpc`. The `location /` block above
-already carries it. Check four things:
+already carries it. When the relay serves TLS itself there is no proxy:
+the POST arrives over `https://` on the relay's port, and the first
+two points below are about nginx only (the client address is then the TCP peer). Behind
+nginx, check four things:
 
 - **Body and headers.** nginx forwards the request body and the
   `Authorization` header by default. Do not add `proxy_request_buffering off`:
@@ -160,7 +201,7 @@ metrics = 1
 ## Shutdown and restart
 
 SIGTERM or SIGINT stops intake and closes sessions (a Close frame, 1001, so
-clients see a clean close); events already OK'd are
+clients see a clean close; a TLS session also gets close_notify); events already OK'd are
 committed (db_sync = full), so a restart loses nothing that was
 acknowledged (tests/test_durability.py also covers SIGKILL). To restart
 without refusing connections, see the next section. Example
@@ -179,9 +220,12 @@ WorkingDirectory=/var/lib/nostrogotho
 
 ## Restart without dropping clients
 
-SIGUSR2 restarts the relay in place (Linux, like the relay itself), for a new binary or for settings that
-are read once at startup (storage, threads, budgets), without a refused
-connection and without losing an acknowledged event:
+SIGUSR2 restarts the relay in place (Linux, like the relay itself), for a
+new binary or for settings that are read once at startup (storage,
+threads, budgets). Open connections are **not closed**: each one, with its
+TLS keys, its partly received and unsent WebSocket data, its subscriptions
+and its NIP-42 login, is handed to the new image in the same process.
+Clients see a pause, not a disconnect; no Close frame is sent.
 
 ```sh
 install -m 755 new-main /opt/nostrogotho/build/main.new && mv /opt/nostrogotho/build/main.new /opt/nostrogotho/build/main
@@ -193,64 +237,81 @@ which the kernel refuses.) What happens, in order, in the one process:
 
 1. **Check.** The relay runs the binary now at its path with your arguments
    and `--check-config` (a child process: the config parses, the settings
-   validate). If that fails the log says `restart: refused ...` and the
-   relay keeps serving; nothing changed.
-2. **Stop intake.** It stops accepting but keeps the listening sockets open:
-   the kernel keeps completing connections and queues them (the listen
-   backlog, `net.core.somaxconn`, 4096 by default), so a connect during the restart is not refused, it waits.
-3. **Close clients.** Every WebSocket gets a Close frame (1001, "going
-   away") and up to `NG_STOP_GRACE_MS` (default 1000) to answer; whoever has
-   not answered is cut. Clients reconnect, through nginx as usual, and
-   resubscribe.
-4. **Commit and close.** Plugin stop hooks run first (the NIP-05 verifier
-   joins and prints its counters). The acquire/mirror thread stops and
-   hands each settled push cursor to the writer as a job. The writer
-   commits those cursors and whatever else it has queued, the workers
-   drain and the database connection is closed (SQLite folds the WAL into
-   the file when the last connection closes). Nothing is acknowledged after this point.
-5. **Exec.** The same pid executes the binary, passing the listening sockets
-   in `NG_LISTEN_FDS`. The new image opens the database (migrating the
-   schema if needed), adopts the sockets, and serves the queued
-   connections. The log shows `restart: exec ...`, then `adopted N inherited
-   listening socket(s)` and the usual `listening on :PORT` line.
+   validate, the TLS files load). If that fails the log says
+   `restart: refused ...` and the relay keeps serving; nothing changed.
+2. **Freeze.** It stops accepting but keeps the listening sockets open (the
+   kernel queues new connections in the listen backlog,
+   `net.core.somaxconn`, 4096 by default: a connect during the restart
+   waits, it is not refused). Every connection stops reading. A connection
+   in the middle of a TLS handshake, closing, or waiting for a NIP-86 reply
+   gets up to `NG_STOP_GRACE_MS` (default 1000) to finish; log
+   `restart: freezing connections`.
+3. **Commit.** Plugin stop hooks run first (the NIP-05 verifier joins and
+   prints its counters). Background jobs stop: the acquire/mirror thread
+   hands each settled push cursor to the writer as a job. The queued
+   queries finish, the writer commits the cursors and whatever else it has
+   and sends those OKs, and the workers deliver the last events to the
+   connections' output.
+4. **Save.** Each I/O loop writes its connections into one buffer (format in
+   [TLS.md](TLS.md), "Live handover") and keeps their sockets open across
+   exec; log `ngws: handover: loop N saved M connection(s)`. The database
+   is closed. Nothing is acknowledged after this point.
+5. **Exec.** The same pid executes the binary, with the listening sockets in
+   `NG_LISTEN_FDS` and the saved connections in a memfd (`NG_HANDOVER_FD`).
+   The new image opens the database, adopts the listeners, restores every
+   connection on its loop (`ngws: loop N restored M connection(s)`) and
+   re-registers its subscriptions, then serves. Unsent output is sent,
+   half-received frames and TLS records complete as the client's bytes
+   arrive.
 
-The gap clients see is steps 3 to 5. Measured on an idle relay with an
-empty database: 0.36 s from the signal to the new `listening on` line, and
-the first 0.1 to 0.2 s of that (the watcher's 100 ms tick and the check)
-happen before any client is touched. It grows with the database open and
-memidx snapshot load, and by up to the grace period if a client does not
-answer the Close. There is never more than
+The pause clients see is steps 2 to 5. Measured with 1,000 wss://
+subscribers and 1,000 events/s: the restored connections serve again
+0.42 s after the signal, the first ~0.1 s of it (the watcher's tick and the
+check) before any client is touched; no connection dropped and every
+event reached every subscriber (docs/TLS.md §5). It grows with the
+database open and memidx load and by up to the grace period if a TLS
+handshake does not finish. There is never more than
 one process, so never more than one SQLite writer: the new image takes the
 database only after the old one closed it (and a second relay started by
 hand on the same file is refused: `database ... is in use by another
 process`, an flock on the database file).
 
-nginx needs nothing special: `proxy_connect_timeout` and
-`proxy_read_timeout` (the usual 60 s) are longer than the gap. A WebSocket
-client sees a clean close (1001) and reconnects.
+nginx needs nothing special: the proxy-to-relay connections are handed over
+like any other, and `proxy_read_timeout` (the usual 60 s) is longer than
+the pause.
 
 **What is not hitless**
 
-- Events a client sent but the relay had not yet acknowledged when the Close
-  went out get no OK; the client resends after reconnecting (the duplicate
-  check makes that safe, an OK'd event is never lost or stored twice).
-  tests/test_zdr.py publishes through three restarts and checks this.
-- Subscriptions, rate-limit buckets, the query cache and the NIP-86 replay
-  window are in memory and start empty (expected: a retry of the same
-  NIP-98 event is processed again, not served from the cache). Clients
-  resubscribe themselves. tests/test_nip86.py.
-- A NIP-86 request whose reply was still pending is cut; a client retries.
+- A restored subscription is live only: it does not replay stored events
+  or send EOSE again (the client already had both). An event stored during
+  the pause is delivered after it, like any live event.
+- Rate-limit buckets, the query cache and the NIP-86 replay window start
+  empty (a retry of the same NIP-98 event is processed again, not served
+  from the cache; tests/test_nip86.py). NIP-77 (negentropy) sessions are dropped (the client gets
+  `NEG-ERR "closed: no open sync session with this id"` on its next
+  message and starts over).
+- Connections still in a TLS handshake, closing, or waiting for a NIP-86
+  reply after the grace period are closed (clients retry).
+- If the new binary is older and does not know the handover format, or
+  restores fail, those connections are closed; the relay serves anyway.
 - The NIP-05 verifier thread is stopped and started again; verification
-  records are durable. tests/test_nip05.py.
+  records are durable (tests/test_nip05.py). Mirror pushers reconnect to
+  their upstreams from the persisted cursor (tests/test_mirror.py).
 - Changing `--port` (or the bind address) is not handed over: the new
   image binds the port itself and the log says so.
 - If the new binary passes the check but fails after the exec (a database
-  it refuses, for instance), the process exits non-zero: that is an
-  ordinary restart from here, and systemd's `Restart=on-failure` brings it
-  back. Take a `--backup` before an upgrade, as always. A SIGKILL at any
-  point of the handover is the crash case: the next start recovers from the
-  WAL (tests/test_zdr.py kills at seven points).
+  it refuses, for instance), the process exits non-zero and its
+  connections are gone: that is an ordinary restart from here, and
+  systemd's `Restart=on-failure` brings it back. Take a `--backup` before
+  an upgrade, as always. A SIGKILL at any point of the handover is the
+  crash case: the next start recovers from the WAL (tests/test_zdr.py and
+  tests/test_zdr_live.py kill at several points).
 - SIGTERM or SIGINT during a restart cancels the exec and shuts down.
+
+tests/test_zdr_live.py restarts three times under ws and wss subscribers
+and publishers (every event OK'd once, every subscriber gets every event),
+with 12 MB unsent to slow readers, half frames, half TLS records and a TLS
+handshake spanning the restart.
 
 **systemd socket activation** also works, and makes even a crash restart
 hitless for new connections, because systemd, not the relay, owns the

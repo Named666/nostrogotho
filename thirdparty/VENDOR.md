@@ -46,8 +46,10 @@ Pinned to the exact commits the previous (dangling, no .gitmodules) gitlinks poi
   only when a source changes) and links the archive, so only the client
   profile actually referenced ends up in build/main. `nob_win.c` builds the
   same archive for Windows (MSVC cl/lib, or a GCC-compatible $CC/$AR).
-- Used only by the acquirer (outbound wss:// client). Client-facing TLS stays
-  at the reverse proxy (nginx); there is no server-side TLS.
+- Used by the acquirer (outbound wss:// client) and by the relay's own
+  server-side TLS (src/net/ngws/ngws_tls.c: the server handshake engine,
+  then AES-CTR/GHASH and ChaCha20/Poly1305 primitives for the record layer;
+  docs/TLS.md), and by tools/ngload `-T`.
 - Update: replace src/ and inc/, regenerate bearssl_sources.h
   (`find thirdparty/bearssl/src -name '*.c' | sort`), update the hash above.
 

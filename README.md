@@ -39,10 +39,13 @@ cc -o nob nob.c && ./nob            # build/main (+ ngload, ngws_bench_server)
 **Default listener:** `0.0.0.0:7447` (`--port 0` binds any free port and logs it).
 **Default database:** `./nostrogotho.sqlite`
 
-The relay speaks plain `ws://`; put nginx (or another TLS proxy) in front and
-set `relay_url` to the public `wss://` address. A native Windows build of the
+The relay serves `wss://` itself when `tls_cert_file` and `tls_key_file` are
+set (TLS 1.2 on the vendored BearSSL; plain `ws://` on the same port), or sits
+behind nginx; set `relay_url` to the public `wss://` address. `kill -USR2`
+restarts it into a new binary without closing any connection. A native Windows build of the
 relay is not supported (use WSL2); see [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-for systemd, nginx, backup, reload and upgrades.
+for TLS, systemd, nginx, backup, reload and upgrades, and
+[docs/TLS.md](docs/TLS.md) for the design.
 
 ## Configuration
 

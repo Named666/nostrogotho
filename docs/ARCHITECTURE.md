@@ -60,7 +60,8 @@ build.
 
 - **core** holds the protocol state machine, the backend threads (`ngb_*`), and
   the services that drive the core: `acquire`, `projector` and `segment`.
-- **net** holds the WebSocket server and protocol, and the TLS client.
+- **net** holds the WebSocket server and protocol, its server-side TLS, the
+  live-restart handover, and the TLS client.
 
 `tools/depgraph.py --check` reports any edge that goes upward. There are none now.
 
@@ -87,6 +88,8 @@ build.
 | **net** (`src/net`) | | | |
 | ws_proto | RFC 6455 pure functions: accept key, frame header, unmask, UTF-8 check | – | bytes → frames |
 | ngws/* | WebSocket server on uSockets: handshake, framing, backpressure, idle shedding, malloc tuning | I/O loop threads; per-socket `sockx_t` + lazily owned `nx_io_t` buffers | socket bytes ↔ messages |
+| ngws/ngws_tls | server TLS 1.2 (BearSSL): handshake engine per new TLS connection, then our own AEAD record layer over plain-data keys; credentials and reload | per TLS socket `nx_tls` (33 KiB during the handshake, ~1.3 KiB after) | ciphertext ↔ socket bytes |
+| ngws/ngws_handover | live restart: freeze the loops, save each socket (fd, buffers, TLS record state, app blob) into one buffer, restore it in the next image | the handover buffer; per-loop freeze state | sockets → NGHO blob → sockets |
 | **storage** (`src/storage`) | | | |
 | storage.h, storage_sqlite | storage context, schema, pragmas, prepared statements, change generations, WAL hook / checkpoint policy | the SQLite connections (writer + per-thread readers), gen counters | – |
 | storage_write | the one insert/delete path: event + tag rows, replaceable admission, deletions, tombstones, expiry purge | writer-thread scratch | `event_t` → rows |
@@ -206,77 +209,75 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 
 ### 5.1 Restart handover (SIGUSR2)
 
-Requirement, questioned first: "restart without dropping clients" is not
-"keep every connection alive". nginx terminates TLS and re-opens upstream
-connections, and every Nostr client already reconnects and resubscribes, so
-the relay never has to carry a WebSocket across a restart. What must not be
-lost is (a) the listening socket, so that no connect is refused, and (b)
-every event the relay acknowledged. Everything else was cut.
+Requirement: restart (new binary, startup-only settings) without closing a
+single client connection and without losing or duplicating an acknowledged
+event. The first version (2026-12-05) kept only the listening sockets and
+closed every WebSocket with 1001, on the reasoning that nginx terminated TLS
+and clients reconnect. The owner then asked for the relay to terminate TLS
+itself and to carry live WebSocket state across the restart; with TLS in
+the relay, a reconnect is a full handshake per client, so carrying the
+connection is also the cheaper path. Design, formats, measurements and prior
+art: [TLS.md](TLS.md).
 
-Sequence (main.c `restart_begin`, backend_ngws.c, ngws.c; one process the
-whole time):
+Sequence (main.c `restart_begin`, backend_ngws.c `server_stop_for_restart`,
+ngws_handover.c; one process the whole time):
 
 ```
 SIGUSR2 -> handler sets a flag
-watcher thread: preflight child "exe --check-config <same args>"   (fail: log, keep serving)
-              -> server_stop_for_restart: loops dup() each listening fd, close their copies,
-                 queue Close(1001) on every WebSocket, 1 s grace timer
-loops end -> nip_plugins_stop (NIP-05 verifier) -> acquire_stop
-             (force-persist each settled push cursor as a writer job)
-          -> writer drains those jobs + commits -> workers drain
-          -> relay_core_shutdown
-          -> storage deinit (connection closed, flock released) -> cleanup()
-main: setenv NG_LISTEN_PID/NG_LISTEN_FDS, execv(exe_path, argv)       (same pid)
-new image: flock the database, open, migrate, adopt the fds (usockets
-           us_socket_context_listen_fd, spread over its loops), serve
+watcher: preflight child "exe --check-config <same args>"           (fail: log, keep serving)
+ freeze  ngws_server_freeze: loops stop accepting (listeners kept), pause reading
+         every socket; non-portable ones (TLS handshake, closing, NIP-86 reply
+         pending) get NG_STOP_GRACE_MS, then are closed
+ commit  nip_plugins_stop (NIP-05 verifier), segment import, acquire_stop (force-
+         persists each settled push cursor as a writer job), projector stop;
+         ngb_workers_idle(); writer stops (last COMMIT + OKs, those cursor jobs);
+         workers stop (last broadcasts into the outboxes)
+ save    ngws_server_handover: each loop flushes, saves every socket, dups its fd
+         without CLOEXEC, closes the µSockets object; loops exit
+ exec    storage closed; blob -> memfd; NG_HANDOVER_FD + NG_LISTEN_FDS; execv (same pid)
+ restore new image: database, listeners, then each loop restores its sockets and
+         queues their J_RESTORE jobs; no loop runs until all have (nx_restore_barrier)
 ```
 
 Invariants:
 
 | invariant | how it holds |
 |---|---|
-| exactly one SQLite writer | one process: the old image closes the database before the exec, the new one opens it after. flock on the database file turns a second relay into an error instead of two writers. |
-| OK only after a durable commit | untouched: synchronous = FULL, the writer commits before `done(durable)` sends OK. A restart only adds a point after which no OK is sent. |
-| listening never refused | the kernel keeps the sockets: a `dup` survives the loops' close and the exec, so connections complete their handshake and queue in the accept backlog until the new image accepts. SO_REUSEPORT with two processes (strfry) was rejected: closing a listener resets the connections still queued on it. |
-| a crash anywhere recovers | SIGKILL before the exec: sockets die with the process, the next start replays the WAL (tests/test_zdr.py B kills at seven points). After the exec it is the same as any crash. |
-| SIGTERM wins | `terminating` is checked before the exec. |
+| exactly one SQLite writer | one process: the writer stops and the database closes before the exec, the new image opens it after. flock on the database file turns a second relay into an error. |
+| OK only after a durable commit | untouched: synchronous = FULL, the writer commits before `done(durable)`; its last OKs are in the output buffers that cross the exec |
+| every publish OK'd exactly once | reading is paused at the freeze: an EVENT is either fully processed (committed, OK queued) before the save or still in the kernel receive queue, read by the new image |
+| no live event missed | workers stop after the writer's last broadcast; in the new image every restored subscription is queued on its worker before any loop reads a socket, and broadcasts reach a worker after the jobs already in its queue |
+| listening never refused | the listening fds are kept (no CLOEXEC); the kernel queues connects in the backlog until the new image accepts |
+| a crash anywhere recovers | SIGKILL during the handover: the sockets die with the process, the next start replays the WAL (test_zdr B: seven points, test_zdr_live E: four) |
+| SIGTERM wins | `terminating` is checked before the exec |
 | mirror push cursors survive the exec | `acquire_stop` force-persists each settled cursor; the writer commits it before the database closes. tests/test_mirror.py (SIGUSR2). |
 | NIP-05 verifier stops and starts | plugin `stop` runs before the writer; `start` runs in the new image; records are in the `mgmt` table. tests/test_nip05.py. |
 | NIP-86 replay ring starts empty | in memory, as expected; lists and bans are durable. tests/test_nip86.py. |
 
-What was cut, and why:
+What was cut, and why (details in TLS.md §7):
 
 | cut | reason |
 |---|---|
-| migrating live WebSocket state (subscriptions, buffers) to the new image | nginx reconnects anyway; serialising per-connection state is the complicated trick the owner ruled out, and clients already resubscribe |
-| two overlapping relay processes (strfry, nginx USR2 workers) | would need two SQLite writers, or a handover protocol between them; one process makes the invariant structural |
-| fd passing over a unix socket (SCM_RIGHTS, haproxy) | only needed when the successor is a different process; exec in place inherits the fds with `execve` itself, no protocol and no second process to coordinate |
-| waiting for connections to end (strfry/haproxy soft-stop) | a relay's connections are hours long; 1001 plus reconnect bounds the restart at about a second |
-| a "drain in-flight events, then close" phase | the client resends an un-OK'd event after reconnecting and the duplicate guard makes that safe; it would add a read-pause state to every connection for a smaller blip. Open item, not needed for correctness |
-| rollback to the old binary after the exec | the preflight catches the realistic failures (binary, config); a failure after the point of no return is an ordinary crash restart (systemd) |
+| two overlapping relay processes (strfry, nginx, Envoy, Facebook) | two SQLite writers, or a writer handover protocol; one process makes the invariant structural |
+| fd passing over a unix socket (SCM_RIGHTS, haproxy) | only needed between two processes; `execve` keeps fds without CLOEXEC |
+| TCP_REPAIR (CRIU) | the same kernel socket survives exec; nothing to repair |
+| serialising BearSSL's handshake engine | not its API; handshakes take milliseconds, so the freeze waits for them |
+| subscription structures in binary form | the REQ text is portable and the parser already tested; restored REQs are live only (no replay, no EOSE) |
+| carrying rate-limit buckets, query cache, NIP-77 sessions | memory only; they start empty, NIP-77 clients get NEG-ERR and restart the sync |
+| rollback to the old binary after the exec | the preflight catches the realistic failures; a failure after the exec is an ordinary crash restart (systemd) |
 | a config key for the grace period | `NG_STOP_GRACE_MS`, like the other `NG_*` knobs |
 
-Prior art (surveyed 2026-12-05): strfry runs a second process on the same
-port (SO_REUSEPORT) and sends the old one SIGUSR1 to stop accepting and exit
-when its last connection closes (README "Zero Downtime Restarts"); LMDB lets
-both processes write, SQLite should not. nginx's binary upgrade (USR2) forks
-a new master that inherits the listening sockets through the `NGINX`
-environment variable and the old workers finish their requests; the
-inherited-fds-in-the-environment idea is the one taken here. HAProxy's
-seamless reload passes the listeners to the new process over a unix socket
-with SCM_RIGHTS (`-x`, `expose-fd listeners`) and soft-stops the old one.
-nostr-rs-relay has graceful shutdown on SIGINT/SIGTERM only (config changes
-need a restart). khatru is a Go library and leaves this to the operator
-(`http.Server.Shutdown`, or a systemd socket); not verified beyond that.
-
 systemd socket activation (`LISTEN_PID`/`LISTEN_FDS`) uses the same adoption
-code and covers the crash case too.
+code and covers the crash case for new connections.
 
-Tests: tests/test_zdr.py (publish under load across three restarts, probe
-connects, 1001 closes, database holders, second-relay refusal, SIGKILL at
-seven points, rejected preflight, loop-count changes both ways, systemd
-socket activation including a client queued before the relay existed, and
-SIGTERM mid-handover).
+Tests: tests/test_zdr_live.py (ws and wss subscribers and publishers across
+three restarts, 12 MB unsent to slow readers, half frames, half TLS records,
+fragmented messages, a TLS handshake spanning the freeze, NIP-42 and
+X-Forwarded-For carried over, SIGKILL at four points); tests/test_zdr.py
+(probe connects, database holders, second-relay refusal, SIGKILL at seven
+points, rejected preflight, loop-count changes both ways, systemd socket
+activation, SIGTERM mid-handover, a socket that holds the freeze until the
+grace period).
 
 ## 6. Change log of this map
 
