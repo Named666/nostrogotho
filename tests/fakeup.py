@@ -1,7 +1,12 @@
 """A tiny in-process upstream relay for acquisition tests: answers REQ from
 a fixed event list by authors / kinds / since / until / limit, then EOSE;
-records every client message. Unmasked server frames, thread per socket."""
-import base64, hashlib, json, socket, struct, threading, time
+records every client message. Unmasked server frames, thread per socket.
+For push mirroring it also takes EVENTs: verdict(event) -> (ok, message)
+answers them (None: no answer at all), got lists the ones answered OK true
+or duplicate; auth_required sends a NIP-42 challenge on connect and refuses
+EVENTs with "auth-required:" until a valid AUTH (kind 22242 for this URL
+and challenge, id and signature checked) arrives."""
+import base64, hashlib, json, os, socket, struct, threading, time
 
 GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
@@ -43,6 +48,10 @@ class Upstream:
         self.events = list(events); self.msgs = []; self.conns = 0; self.tls = tls
         self.live = []; self.tls_errors = []
         self.mute = set()          # sub ids this upstream never answers (a hung source)
+        self.got = []; self.seen = set(); self.answers = []      # push: accepted events / ids / (id, ok, msg)
+        self.verdict = None        # push: event -> (ok, msg) or None (no OK); default accept
+        self.auth_required = False; self.authed = []             # NIP-42: pubkeys that authenticated
+        self.lock = threading.Lock()
         self.delay = {}            # sub id -> seconds to wait before answering (a slow source)
         if tls:
             self.ls = socket.socket(socket.AF_INET6); self.ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -84,11 +93,30 @@ class Upstream:
             c.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
                       b"Sec-WebSocket-Accept: " + acc + b"\r\n\r\n")
             buf = [h.split(b"\r\n\r\n", 1)[1]]
+            challenge = os.urandom(8).hex(); authed = not self.auth_required
+            if self.auth_required: c.sendall(sframe(json.dumps(["AUTH", challenge]).encode()))
             for op, p in read_frames(c, buf):
                 if op == 8: return
                 if op == 9: c.sendall(sframe(p, 10)); continue
                 if op != 1: continue
                 m = json.loads(p); self.msgs.append(m)
+                if m[0] == "AUTH" and len(m) > 1 and isinstance(m[1], dict):
+                    ok = self.auth_ok(m[1], challenge)
+                    if ok: authed = True; self.authed.append(m[1]["pubkey"])
+                    c.sendall(sframe(json.dumps(["OK", m[1].get("id", ""), ok, "" if ok else "invalid: bad auth"]).encode()))
+                    continue
+                if m[0] == "EVENT" and len(m) > 1 and isinstance(m[1], dict):
+                    e = m[1]
+                    if not authed: v = (False, "auth-required: we only accept events from authenticated relays")
+                    elif not event_ok(e): v = (False, "invalid: bad id or signature")
+                    else: v = self.verdict(e) if self.verdict else (True, "")
+                    if v is None: continue
+                    with self.lock:
+                        if v[0] and e["id"] in self.seen: v = (True, "duplicate: have it")
+                        if v[0] and e["id"] not in self.seen: self.seen.add(e["id"]); self.got.append(e); self.events.append(e)
+                        self.answers.append((e["id"], v[0], v[1]))
+                    c.sendall(sframe(json.dumps(["OK", e["id"], v[0], v[1]]).encode()))
+                    continue
                 if m[0] != "REQ" or m[1] in self.mute: continue
                 if m[1] in self.delay: time.sleep(self.delay[m[1]])
                 out = []
@@ -103,11 +131,29 @@ class Upstream:
             if c in self.live: self.live.remove(c)
             c.close()
 
+    def auth_ok(self, e, challenge):
+        tags = {t[0]: t[1] for t in e.get("tags", []) if len(t) >= 2}
+        return (e.get("kind") == 22242 and tags.get("challenge") == challenge and
+                tags.get("relay", "").rstrip("/") == self.url.rstrip("/") and abs(e.get("created_at", 0) - time.time()) < 600 and
+                event_ok(e))
+
     def stop(self):
         try: self.ls.shutdown(socket.SHUT_RDWR)          # wakes accept(): no more connections
         except OSError: pass
         try: self.ls.close()
         except OSError: pass
+
+
+def event_ok(e):
+    """NIP-01 id and BIP-340 signature (coincurve)."""
+    try:
+        ser = json.dumps([0, e["pubkey"], e["created_at"], e["kind"], e["tags"], e["content"]],
+                         separators=(",", ":"), ensure_ascii=False)
+        if hashlib.sha256(ser.encode()).hexdigest() != e["id"]: return False
+        from coincurve import PublicKeyXOnly
+        return PublicKeyXOnly(bytes.fromhex(e["pubkey"])).verify(bytes.fromhex(e["sig"]), bytes.fromhex(e["id"]))
+    except (KeyError, ValueError, TypeError, ImportError):
+        return False
 
 
 def test_ca(d):

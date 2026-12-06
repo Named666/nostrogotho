@@ -8,6 +8,7 @@
 #include <string.h>
 #include <time.h>
 
+#include "acquire.h"
 #include "dedupe.h"
 #include "ngb_conn.h"
 #include "ngb_outbox.h"
@@ -240,6 +241,7 @@ static void writer_finish(wjob_t **batch, nip01_process_result_t *results, int n
     static relay_bcast_t *emitted[256];
     size_t m = relay_core_take_emits(emitted, sizeof(emitted) / sizeof(emitted[0]));
     if (m) ngb_workers_broadcast(emitted, (int) m);
+    if (k || m) acquire_push_notify();          /* new rows for push mirrors (after the COMMIT) */
     ngb_outbox_flush_and_unref();
 }
 

@@ -396,7 +396,7 @@ int main(int argc, const char **argv) {
 
     if (!ng_config_publish(&cfg)) { cleanup(); return 1; }   /* with relay_self from the key */
     relay_core_configure(&storage_ctx);
-    if (!acquire_prepare(&cfg.acquire)) { cleanup(); return 1; }
+    if (!acquire_prepare(&cfg.acquire, cfg.mirror)) { cleanup(); return 1; }
     watch_start();
     const bool result = server_run(port);
     cleanup();

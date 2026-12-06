@@ -789,6 +789,7 @@ static bool storage_init_sqlite3(const char *dsn) {
     }
     if (!exec_or_close("COMMIT;")) return false;
     if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    ngdb_seq_init((int64_t) max_seq());
     if (!ngdb_proj_schema(ngdb_proj_on)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag
      * conditions are JSON checks); storage_read.c drives tag filters from
@@ -1019,6 +1020,7 @@ static bool storage_commit_sqlite3(void) {
         commit_full = ngdb_conn && (sqlite3_errcode(ngdb_conn) & 0xff) == SQLITE_FULL;
         return false;
     }
+    ngdb_seq_commit();
     if (db_mem_on) {
         mt_apply();
         memidx_maintain(65536);
@@ -1041,6 +1043,7 @@ static bool storage_idle_sqlite3(void) {
 }
 static bool storage_rollback_sqlite3(void) {
     ngdb_fts_reset();
+    ngdb_seq_rollback();
     /* COMMIT failed (e.g. SQLITE_BUSY/IOERR/FULL): the transaction may still be
      * open; roll it back so the writer starts the next batch cleanly. */
     if (!ngdb_conn || sqlite3_get_autocommit(ngdb_conn)) return true;
@@ -1074,6 +1077,7 @@ void storage_context_init_sqlite3(storage_context_t *ctx) {
     ctx->send_records = ngdb_send_records;
     ctx->count_hll = ngdb_count_hll;
     ctx->scan_records = ngdb_scan_records;
+    ctx->scan_seq = ngdb_scan_seq;
     ctx->read_begin = ngdb_read_begin;
     ctx->read_end = ngdb_read_end;
     ctx->put_seq = ngdb_put_seq;

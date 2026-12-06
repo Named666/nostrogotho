@@ -173,6 +173,29 @@ ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays);
  * such entry or it does not fit. */
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
 
+/* Mirroring (docs/ARCHITECTURE.md "Mirroring"): one upstream per `mirror`
+ * line, "<ws(s)://url> [push|pull|both] [auth] [from=now|from=start]
+ * [<filter JSON object>]" (the filter runs to the end of the line). push
+ * (default): forward the stored events matching the filter, in commit
+ * order, with a durable per-upstream cursor; pull: subscribe with the
+ * filter like acquire; both: the two. auth: answer the upstream's NIP-42
+ * challenge with the relay key (relay_secret_key_file). from=start: a new
+ * push upstream also gets everything already stored (default: only what is
+ * stored after it was first configured). */
+#define NG_MIRROR_MAX 16
+#define NG_MIRROR_LINE 512
+typedef struct {
+    char url[NG_ACQ_MAX_URL + 1];
+    bool push, pull, auth, from_start;
+    char filter[480];           /* the filter object, "" = every event */
+} ng_mirror_t;
+/* Parse one mirror entry (pure). NG_OK, NG_E_INVALID (syntax) or NG_E_RANGE
+ * (a part too long). */
+ng_status_t ng_mirror_parse(const char *line, ng_mirror_t *out);
+/* The i-th entry of the mirror list (0-based); false past the end. */
+bool ng_mirror_get(const char *list, int i, ng_mirror_t *out);
+int ng_mirror_count(const char *list);
+
 #define NG_SOFTWARE_URL "https://github.com/Named666/nostrogotho"
 #define NG_VERSION      "0.2.0"
 
@@ -197,6 +220,7 @@ typedef struct {
     ng_policy_t policy;         /* rate limits and bans (see ng_policy_t) */
     ng_acquire_t acquire;       /* upstream acquisition (see ng_acquire_t) */
     int projections;            /* projections: social projections without acquire (1); acquire = 1 implies on */
+    char mirror[NG_MIRROR_MAX * NG_MIRROR_LINE]; /* mirror (repeatable): entries separated by '\n' */
 } ng_config_t;
 
 /* The running configuration: one immutable snapshot. ng_config_publish()

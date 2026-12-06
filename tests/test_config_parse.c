@@ -18,6 +18,42 @@ static void test_parse_line(void) {
     strcpy(b, "novalue\n"); CHECK(ng_config_parse_line(b, &k, &v) == NG_E_INVALID);
     strcpy(b, " = v"); CHECK(ng_config_parse_line(b, &k, &v) == NG_E_INVALID);
     strcpy(b, "a = b = c"); CHECK(ng_config_parse_line(b, &k, &v) == NG_OK && !strcmp(k, "a") && !strcmp(v, "b = c"));
+    /* '#' is a comment only at the start or after white space */
+    strcpy(b, "f = {\"#t\":[\"x\"]} # c"); CHECK(ng_config_parse_line(b, &k, &v) == NG_OK && !strcmp(v, "{\"#t\":[\"x\"]}"));
+    strcpy(b, "n = relay#2"); CHECK(ng_config_parse_line(b, &k, &v) == NG_OK && !strcmp(v, "relay#2"));
+    strcpy(b, "n = v\t#c"); CHECK(ng_config_parse_line(b, &k, &v) == NG_OK && !strcmp(v, "v"));
+    strcpy(b, "#k = v"); CHECK(ng_config_parse_line(b, &k, &v) == NG_E_AGAIN);
+}
+
+static void test_mirror(void) {
+    ng_mirror_t m;
+    CHECK(ng_mirror_parse("wss://r.example.com", &m) == NG_OK && m.push && !m.pull && !m.auth && !m.from_start &&
+          !strcmp(m.url, "wss://r.example.com") && !m.filter[0]);
+    CHECK(ng_mirror_parse(" ws://h:7447/x  both auth from=start {\"kinds\":[1], \"#t\":[\"a b\"]} ", &m) == NG_OK &&
+          m.push && m.pull && m.auth && m.from_start && !strcmp(m.url, "ws://h:7447/x") &&
+          !strcmp(m.filter, "{\"kinds\":[1], \"#t\":[\"a b\"]}"));
+    CHECK(ng_mirror_parse("ws://h pull", &m) == NG_OK && !m.push && m.pull);
+    CHECK(ng_mirror_parse("ws://h push from=now", &m) == NG_OK && m.push && !m.pull && !m.from_start);
+    CHECK(ng_mirror_parse("http://h", &m) == NG_E_INVALID);
+    CHECK(ng_mirror_parse("ws://", &m) == NG_E_INVALID);
+    CHECK(ng_mirror_parse("", &m) == NG_E_INVALID);
+    CHECK(ng_mirror_parse("{\"kinds\":[1]}", &m) == NG_E_INVALID);       /* no URL */
+    CHECK(ng_mirror_parse("ws://h push pull", &m) == NG_E_INVALID);       /* one direction */
+    CHECK(ng_mirror_parse("ws://h sideways", &m) == NG_E_INVALID);
+    CHECK(ng_mirror_parse("ws://h {\"kinds\":[1]", &m) == NG_E_INVALID);  /* unbalanced */
+    CHECK(ng_mirror_parse("ws://h {\"kinds\":[1]} x", &m) == NG_E_INVALID);
+    ng_config_t c; ng_config_defaults(&c);
+    CHECK(!c.mirror[0] && ng_mirror_count(c.mirror) == 0);
+    CHECK(ng_config_set(&c, "mirror", "ws://a") == NG_OK);
+    CHECK(ng_config_set(&c, "mirror", "wss://b.example both {\"authors\":[\"ab\"]}") == NG_OK);
+    CHECK(ng_config_set(&c, "mirror", "bad") == NG_E_INVALID && ng_mirror_count(c.mirror) == 2);
+    CHECK(ng_mirror_get(c.mirror, 0, &m) && !strcmp(m.url, "ws://a") && m.push && !m.pull);
+    CHECK(ng_mirror_get(c.mirror, 1, &m) && !strcmp(m.url, "wss://b.example") && m.pull && !strcmp(m.filter, "{\"authors\":[\"ab\"]}"));
+    CHECK(!ng_mirror_get(c.mirror, 2, &m));
+    for (int i = 2; i < NG_MIRROR_MAX; i++) CHECK(ng_config_set(&c, "mirror", "ws://more") == NG_OK);
+    CHECK(ng_config_set(&c, "mirror", "ws://one-too-many") == NG_E_RANGE && ng_mirror_count(c.mirror) == NG_MIRROR_MAX);
+    ng_config_t d; ng_config_defaults(&d);
+    CHECK(ng_config_keep_startup(&d, &c) && !strcmp(d.mirror, c.mirror));   /* a restart setting */
 }
 
 static void test_parse_size(void) {
@@ -264,6 +300,7 @@ int main(void) {
     test_keys();
     test_load();
     test_limits_and_info();
+    test_mirror();
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("test_config_parse: all passed\n");
     return 0;

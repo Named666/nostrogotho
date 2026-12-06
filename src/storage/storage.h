@@ -72,6 +72,10 @@ typedef struct { const char *list, *key, *value; } storage_mgmt_op_t;
 
 typedef void (*send_records_callback_t)(const char *json_event, const event_t *event);
 
+/* scan_seq row: ev borrows the row (valid during the call); from_relay: the
+ * relay asked about supplied this event (event_source). false stops. */
+typedef bool (*storage_seq_cb)(int64_t seq, const event_t *ev, bool from_relay, void *arg);
+
 /* ============================================================================
  * Storage Context Structure
  * ============================================================================ */
@@ -329,6 +333,12 @@ typedef struct storage_context {
     ng_status_t (*scan_records)(const filter_t *filter, size_t cap,
                                 send_records_callback_t sender, bool *over);
 
+    /* Mirroring (reader threads): the stored events with seq > after, in
+     * seq order, at most max, each to cb (relay_id > 0: with whether that
+     * relay supplied it). One statement: its snapshot ends when the scan
+     * returns. Rows passed to cb, -1 on a database error. */
+    int (*scan_seq)(int64_t after, int max, int64_t relay_id, storage_seq_cb cb, void *arg);
+
     /* Exactly-once history/live handoff (relay_core). read_begin (reader
      * threads): open one read snapshot for a whole REQ and report the
      * highest event seq visible in it (*seq; 0 = empty); every query until
@@ -495,6 +505,13 @@ bool storage_commit_full(void);
 /* Commits on the writer connection and the WAL pages they appended
  * (metrics: wal_frames_total / db_commits_total). */
 void storage_wal_stats(unsigned long long *commits, unsigned long long *frames);
+
+/* Mirroring (core/acquire.c push upstreams; any thread). storage_seq_head:
+ * the newest event seq committed. storage_seq_reused_take: the lowest seq
+ * committed again since the last call (SQLite hands out max + 1, so a
+ * deleted newest row's seq comes back; 0 = none). One consumer. */
+int64_t storage_seq_head(void);
+int64_t storage_seq_reused_take(void);
 
 /* COUNTs answered from a projection (storage_read.c fast paths). */
 unsigned long long storage_projection_fast_reads(void);

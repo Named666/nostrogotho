@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Push mirroring (config `mirror`, docs/ARCHITECTURE.md "Mirroring"),
+end to end against local relays only (nostrogotho instances, the in-process
+fake upstream, strfry when STRFRY / /tmp/strfry/strfry exists):
+real-time push; SIGKILL + restart resumes from the durable cursor with no
+loss; an upstream down then up catches up; OK false variants (rate-limited
+and error retried, blocked and invalid skipped and counted, duplicate);
+filters (authors / kinds / #t); NIP-70 protected and ephemeral events never
+pushed; A <-> B push loops stay bounded; an AUTH-required upstream with and
+without `auth`; a large backlog catch-up with a bounded window and bounded
+memory; a seq the database hands out again (replaceable update) is still
+pushed; pull lines; /metrics; config errors."""
+import json, os, re, signal, sqlite3, subprocess, sys, tempfile, time
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from ngtest import Key, WS, Relay, check, free_port, summary, until
+from fakeup import Upstream
+
+FAST = "acquire_reconnect_min_ms = 100\nacquire_reconnect_max_ms = 800\nmetrics = 1\n"
+k1, k2 = Key(), Key()
+
+
+def publish(relay, evs):
+    """Pipelined EVENTs -> the OKs that came back true."""
+    w = WS(relay.port); ok = 0
+    for i in range(0, len(evs), 200):
+        chunk = evs[i:i + 200]
+        w.send(*[["EVENT", e] for e in chunk])
+        want = {e["id"] for e in chunk}
+        while want:
+            m = w.recv(20)
+            if m is None: break
+            if m[0] == "OK" and m[1] in want: want.discard(m[1]); ok += bool(m[2])
+    w.close()
+    return ok
+
+
+def ids_on(relay, flt=None):
+    w = WS(relay.port); out = set(); until_ = None
+    while True:
+        f = dict(flt or {}, limit=500)
+        if until_ is not None: f["until"] = until_
+        evs, _ = w.req("q", f, timeout=10)
+        out |= {e["id"] for e in evs}
+        if len(evs) < 500: break
+        until_ = min(e["created_at"] for e in evs)
+    w.close()
+    return out
+
+
+def metric(relay, name, url):
+    _, body = relay.http("/metrics")
+    m = re.search(r'^nostrogotho_%s\{url="%s/?"\} (\d+)$' % (re.escape(name), re.escape(url)), body.decode(), re.M)
+    return int(m.group(1)) if m else -1
+
+
+def rss_kb(relay):
+    try:
+        for l in open(f"/proc/{relay.p.pid}/status"):
+            if l.startswith("VmRSS:"): return int(l.split()[1])
+    except OSError: pass
+    return -1
+
+
+def evs(key, n, tag, kind=1, tags=None):
+    t = int(time.time())
+    return [key.ev(f"{tag} {i}", kind, tags or [], t - n + i) for i in range(n)]
+
+
+# ---- 1. real-time push to another nostrogotho ------------------------------
+B = Relay("")
+A = Relay(FAST + f"mirror = {B.url} push\n")
+batch = evs(k1, 50, "rt")
+t0 = time.monotonic()
+publish(A, batch)
+got = until(lambda: ids_on(B), 15, ok=lambda s: {e["id"] for e in batch} <= s)
+check("real-time push: every event reaches the upstream", {e["id"] for e in batch} <= got, f"{len(got)}/50")
+print(f"  50 events published and mirrored in {time.monotonic() - t0:.2f}s", flush=True)
+check("metrics: sent / ok per upstream", until(lambda: metric(A, "mirror_ok_total", B.url), 5, ok=lambda v: v >= 50) >= 50
+      and metric(A, "mirror_sent_total", B.url) >= 50 and metric(A, "mirror_connected", B.url) == 1,
+      (metric(A, "mirror_sent_total", B.url), metric(A, "mirror_ok_total", B.url)))
+check("metrics: lag drains to 0", until(lambda: metric(A, "mirror_lag", B.url), 5, ok=lambda v: v == 0) == 0)
+eph = k1.ev("ephemeral", 20001)
+publish(A, [eph])
+time.sleep(0.5)
+check("ephemeral events are not mirrored (never stored)", eph["id"] not in ids_on(B, {"kinds": [20001]}))
+
+# ---- 2. the upstream down, then back up ------------------------------------
+B.stop()
+down = evs(k2, 120, "while down")
+publish(A, down)
+time.sleep(0.5)
+check("upstream down: lag counts the backlog", metric(A, "mirror_lag", B.url) >= 120, metric(A, "mirror_lag", B.url))
+B.start()
+got = until(lambda: ids_on(B), 20, ok=lambda s: {e["id"] for e in down} <= s)
+check("upstream back up: the backlog arrives", {e["id"] for e in down} <= got, f"{len({e['id'] for e in down} & got)}/120")
+check("reconnects counted", metric(A, "mirror_reconnects_total", B.url) >= 1)
+
+# ---- 3. SIGKILL + restart: resume from the durable cursor ------------------
+U = Upstream()
+U.verdict = lambda e: (time.sleep(0.002), (True, ""))[1]          # a little slow: the kill lands mid-stream
+A.stop()
+A2 = Relay(FAST + f"mirror = {U.url} push from=start\n", db=A.db)
+until(lambda: len(U.got), 15, ok=lambda v: v > 20)
+A2.stop(signal.SIGKILL)
+before = len(U.got)
+A2.start()
+want = {e["id"] for e in batch + down}
+until(lambda: len(U.seen), 30, ok=lambda v: v >= len(want))
+check("after SIGKILL + restart: no event lost", want <= U.seen, f"{len(want & U.seen)}/{len(want)} (had {before} at the kill)")
+dups = sum(1 for a in U.answers if a[2].startswith("duplicate"))
+check("resend after the crash bounded by the window (+1 s of cursor)", dups <= 256 + 200, dups)
+log = A2.logtext()
+A2.stop()
+check("from=start uploaded the whole history", len(U.seen) >= len(want))
+check("clean shutdown prints the mirror line", "mirror: " + U.url in A2.logtext() and "cursor=" in A2.logtext())
+
+# ---- 4. OK false variants ---------------------------------------------------
+U2 = Upstream()
+tries = {}
+def verdict(e):
+    n = tries[e["id"]] = tries.get(e["id"], 0) + 1
+    c = e["content"]
+    if c.startswith("rl") and n <= 2: return (False, "rate-limited: slow down")
+    if c.startswith("err") and n <= 1: return (False, "error: database busy")
+    if c.startswith("blocked"): return (False, "blocked: not here")
+    if c.startswith("invalid"): return (False, "invalid: we do not like it")
+    if c.startswith("pow"): return (False, "pow: difficulty 30 needed")
+    return (True, "")
+U2.verdict = verdict
+C = Relay(FAST + f"mirror = {U2.url} push\n")
+t = int(time.time())
+mix = [k1.ev(c, 1, [], t + i) for i, c in enumerate(["rl one", "ok one", "blocked one", "err one", "invalid one",
+                                                     "pow one", "ok two", "rl two", "ok three"])]
+publish(C, mix)
+good = {e["id"] for e in mix if not e["content"].startswith(("blocked", "invalid", "pow"))}
+until(lambda: U2.seen, 20, ok=lambda s: good <= s)
+check("rate-limited / error: retried until accepted", good <= U2.seen, f"{len(good & U2.seen)}/{len(good)}")
+bad = [e["id"] for e in mix if e["content"].startswith(("blocked", "invalid", "pow"))]
+time.sleep(1.5)
+check("blocked / invalid / pow: sent once, never retried", all(tries.get(i) == 1 for i in bad), [tries.get(i) for i in bad])
+check("rejected counted", metric(C, "mirror_rejected_total", U2.url) == 3, metric(C, "mirror_rejected_total", U2.url))
+check("retries counted", metric(C, "mirror_retried_total", U2.url) >= 5, metric(C, "mirror_retried_total", U2.url))
+check("the cursor passes rejected events (lag 0)", until(lambda: metric(C, "mirror_lag", U2.url), 5, ok=lambda v: v == 0) == 0)
+again = mix[1]
+U2.seen.discard(again["id"])     # forget it, then the relay is asked to resend nothing: cursor is past it
+C.stop()
+C.start()
+time.sleep(1)
+check("restart: settled events are not resent", tries.get(again["id"]) == 1, tries.get(again["id"]))
+C.stop()
+
+# ---- 5. filters, protected events --------------------------------------------
+Ua, Ut = Upstream(), Upstream()
+D = Relay(FAST + f"mirror = {Ua.url} push {{\"authors\":[\"{k1.pk}\"],\"kinds\":[1,7]}}\n"
+                 f"mirror = {Ut.url} push {{\"#t\":[\"nostr\"]}}\n")
+t = int(time.time())
+fe = [k1.ev("a1", 1, [], t), k1.ev("a7", 7, [], t), k1.ev("a30023", 30023, [["d", "x"]], t),
+      k2.ev("b1", 1, [], t), k2.ev("tagged", 1, [["t", "nostr"]], t), k1.ev("tagged other", 1, [["t", "zap"]], t)]
+publish(D, fe)
+w = WS(D.port)
+au = w.auth(k1, D.url)
+prot = k1.ev("protected", 1, [["-"]], t)
+pr = w.publish(prot); w.close()
+check("protected event stored on the source (authenticated author)", pr and pr[0] == "OK" and pr[2], (au, pr))
+want_a = {fe[0]["id"], fe[1]["id"], fe[5]["id"]}
+want_t = {fe[4]["id"]}
+until(lambda: Ua.seen, 10, ok=lambda s: want_a <= s)
+until(lambda: Ut.seen, 10, ok=lambda s: want_t <= s)
+time.sleep(0.5)
+check("filter authors + kinds: exactly the matching events", Ua.seen == want_a, (len(Ua.seen), len(want_a)))
+check("filter #t: exactly the tagged event", Ut.seen == want_t, len(Ut.seen))
+check("NIP-70 protected event never pushed", prot["id"] not in Ua.seen and prot["id"] not in Ut.seen)
+check("skipped counted", metric(D, "mirror_skipped_total", Ut.url) >= 5)
+D.stop()
+
+# ---- 6. A <-> B loops --------------------------------------------------------
+P = Relay("")
+Q = Relay(FAST + f"mirror = {P.url} push\n")
+P.stop(); P = Relay(FAST + f"mirror = {Q.url} push\n", db=P.db, port=P.port)
+pe, qe = evs(k1, 30, "on P"), evs(k2, 30, "on Q")
+publish(P, pe); publish(Q, qe)
+allids = {e["id"] for e in pe + qe}
+okp = until(lambda: ids_on(P), 15, ok=lambda s: allids <= s)
+okq = until(lambda: ids_on(Q), 15, ok=lambda s: allids <= s)
+check("push <-> push: both hold the union", allids <= okp and allids <= okq)
+time.sleep(1.5)
+s1 = (metric(P, "mirror_sent_total", Q.url), metric(Q, "mirror_sent_total", P.url))
+time.sleep(1.5)
+s2 = (metric(P, "mirror_sent_total", Q.url), metric(Q, "mirror_sent_total", P.url))
+check("push <-> push: the echo stops (one duplicate per event, no growth)", s1 == s2 and sum(s2) <= 2 * len(allids), (s1, s2))
+dupp = metric(P, "mirror_duplicate_total", Q.url) + metric(Q, "mirror_duplicate_total", P.url)
+check("push <-> push: at most one echo per event", dupp <= len(allids), dupp)
+P.stop(); Q.stop()
+# both <-> both: what came from the peer (provenance) is not pushed back
+R = Relay("")
+S = Relay(FAST + f"mirror = {R.url} both\n")
+R.stop(); R = Relay(FAST + f"mirror = {S.url} both\n", db=R.db, port=R.port)
+re_, se = evs(k1, 30, "on R"), evs(k2, 30, "on S")
+publish(R, re_)
+time.sleep(1)
+publish(S, se)
+allb = {e["id"] for e in re_ + se}
+check("both <-> both: union", allb <= until(lambda: ids_on(R), 15, ok=lambda s: allb <= s) and
+      allb <= until(lambda: ids_on(S), 15, ok=lambda s: allb <= s))
+time.sleep(1.5)
+sk = metric(R, "mirror_skipped_total", S.url) + metric(S, "mirror_skipped_total", R.url)
+check("both <-> both: events pulled from the peer are skipped, not echoed", sk > 0, sk)
+R.stop(); S.stop()
+
+# ---- 7. AUTH-required upstream -----------------------------------------------
+keyf = os.path.join(tempfile.mkdtemp(prefix="ngmir-"), "relay.key")
+rk = Key()
+open(keyf, "w").write(rk.sk.secret.hex() + "\n")
+Uau = Upstream(); Uau.auth_required = True
+E = Relay(FAST + f"relay_secret_key_file = {keyf}\nmirror = {Uau.url} push auth\n")
+ae = evs(k1, 20, "authed")
+publish(E, ae)
+until(lambda: Uau.seen, 15, ok=lambda s: {e["id"] for e in ae} <= s)
+check("AUTH-required upstream: authenticated with the relay key", rk.pk in Uau.authed, Uau.authed)
+check("AUTH-required upstream: every event accepted", {e["id"] for e in ae} <= Uau.seen, len(Uau.seen))
+E.stop()
+Uno = Upstream(); Uno.auth_required = True
+F = Relay(FAST + f"mirror = {Uno.url} push\n")
+publish(F, evs(k1, 5, "no auth"))
+time.sleep(1.5)
+check("without auth: nothing accepted, the cursor holds", not Uno.seen and metric(F, "mirror_lag", Uno.url) >= 5,
+      metric(F, "mirror_lag", Uno.url))
+check("without auth: logged once with the fix", F.logtext().count("requires NIP-42 AUTH") == 1)
+F.stop()
+
+# ---- 8. large backlog: bounded window, bounded memory ------------------------
+G = Relay(FAST)
+big = [k1.ev("x" * 900 + str(i), 1, [], int(time.time()) - 30000 + i) for i in range(20000)]
+nok = publish(G, big)
+check("backlog stored", nok == len(big), nok)
+G.stop()
+Um = Upstream(); Um.verdict = lambda e: None                     # never answers: the window fills
+G = Relay(FAST + f"mirror = {Um.url} push from=start\n", db=G.db)
+n_sent = lambda: sum(1 for m in list(Um.msgs) if m and m[0] == "EVENT")
+until(n_sent, 10, ok=lambda v: v >= 256)
+time.sleep(1)
+check("in flight capped at the window (256)", n_sent() == 256, n_sent())
+rss0 = rss_kb(G)                                                 # started, history indexed, window full
+Um.verdict = None
+Um.drop()                                                        # reconnect: resend from the cursor
+t0 = time.monotonic(); peak = rss0
+while len(Um.seen) < len(big) and time.monotonic() - t0 < 120:
+    peak = max(peak, rss_kb(G)); time.sleep(0.1)
+dt = time.monotonic() - t0
+check("backlog of 20000 x 1 KB caught up", len(Um.seen) == len(big), f"{len(Um.seen)} in {dt:.1f}s")
+check("memory bounded during catch-up (+< 24 MB RSS)", peak - rss0 < 24 * 1024, f"rss {rss0} -> peak {peak} kB")
+G.stop()
+
+# ---- 9. a seq handed out again (replaceable update) --------------------------
+Us = Upstream()
+H = Relay(FAST + f"mirror = {Us.url} push\n")
+t = int(time.time())
+m1 = k2.ev("profile v1", 0, [], t - 10)
+publish(H, [m1])
+until(lambda: Us.seen, 10, ok=lambda s: m1["id"] in s)
+db = sqlite3.connect(f"file:{H.db}?mode=ro", uri=True)
+seq1 = db.execute("SELECT max(seq) FROM event").fetchone()[0]
+m2 = k2.ev("profile v2", 0, [], t - 5)
+publish(H, [m2])
+seq2 = db.execute("SELECT max(seq) FROM event").fetchone()[0]; db.close()
+print(f"  replaceable: newest seq {seq1} -> {seq2} (equal: the seq was handed out again)", flush=True)
+until(lambda: Us.seen, 10, ok=lambda s: m2["id"] in s)
+check("replaceable update (its old row the newest, its seq reused) still pushed", m2["id"] in Us.seen)
+H.stop()
+
+# ---- 10. pull lines ------------------------------------------------------------
+t = int(time.time())
+Up = Upstream([k1.ev("pull 1", 1, [], t - 100), k1.ev("pull 7", 7, [], t - 90), k2.ev("pull k2", 1, [], t - 80)])
+I = Relay(FAST + f"mirror = {Up.url} pull {{\"kinds\":[1]}}\n")
+want = {Up.events[0]["id"], Up.events[2]["id"]}
+got = until(lambda: ids_on(I), 15, ok=lambda s: want <= s)
+check("pull with a filter: the matching events arrive", want <= got and Up.events[1]["id"] not in got, len(got))
+check("pull sends the line's filter", any(m[0] == "REQ" and m[2].get("kinds") == [1] for m in Up.reqs()))
+I.stop()
+
+# ---- 11. strfry as the upstream --------------------------------------------------
+SF = os.environ.get("STRFRY", "/tmp/strfry/strfry")
+if os.path.exists(SF):
+    d = tempfile.mkdtemp(prefix="sfmir-"); os.makedirs(os.path.join(d, "db"))
+    port = free_port()
+    conf = open(os.path.join(os.path.dirname(SF), "strfry.conf")).read().replace('db = "./strfry-db/"', f'db = "{d}/db/"') \
+        .replace("port = 7777", f"port = {port}").replace("nofiles = 524288", "nofiles = 0")
+    open(os.path.join(d, "strfry.conf"), "w").write(conf)
+    sp = subprocess.Popen([SF, "--config=" + os.path.join(d, "strfry.conf"), "relay"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+    try:
+        until(lambda: subprocess.run(["bash", "-c", f"exec 3<>/dev/tcp/127.0.0.1/{port}"], capture_output=True).returncode == 0, 15)
+        url = f"ws://127.0.0.1:{port}"
+        J = Relay(FAST + f"mirror = {url} push\n")
+        se_ = evs(k1, 40, "to strfry")
+        publish(J, se_)
+        class P_: port = 0
+        pp = P_(); pp.port = port
+        got = until(lambda: ids_on(pp), 15, ok=lambda s: {e["id"] for e in se_} <= s)
+        check("real-time push to strfry", {e["id"] for e in se_} <= got, f"{len(got)}/40")
+        J.stop()
+    finally:
+        sp.terminate(); sp.wait()
+else:
+    print("SKIP strfry upstream: no binary", flush=True)
+
+# ---- 12. config errors -------------------------------------------------------------
+def refused(conf):
+    try: r = Relay(conf); r.stop(); return "started"
+    except RuntimeError as e: return str(e).strip().splitlines()[-1]
+msg = refused(f"mirror = {U.url} push auth\n")
+check("auth without a relay key: refused", "no relay key" in msg, msg[-200:])
+msg = refused(f"mirror = {U.url} push\nmirror = {U.url} pull\n")
+check("the same URL twice: refused", "listed twice" in msg, msg[-200:])
+msg = refused(f"acquire = 1\nacquire_relays = {U.url}\nmirror = {U.url} both\n")
+check("pull from an acquire upstream: refused", "also in acquire_relays" in msg, msg[-200:])
+msg = refused(f"mirror = {U.url} push {{\"kinds\":[1],\"limit\":5}}\n")
+check("limit in a mirror filter: refused", "do not apply" in msg, msg[-200:])
+msg = refused("mirror = http://x push\n")
+check("non-ws URL: refused", "started" not in msg, msg[-200:])
+
+for u in (U, U2, Ua, Ut, Uau, Uno, Um, Us, Up): u.stop()
+sys.exit(summary())

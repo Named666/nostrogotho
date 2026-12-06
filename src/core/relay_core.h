@@ -67,6 +67,9 @@ unsigned relay_core_timer_interval(void);
 void relay_core_run_timers(void);
 
 storage_context_t *relay_core_storage(void);
+/* One NIP-01 filter against an event, the live-subscription rules (search
+ * terms included); any thread (mirroring's push filter). */
+bool relay_core_filter_match(const filter_t *filter, const event_t *event);
 
 /* NIP-77 snapshot (the connection's shard thread): parse one filter, apply
  * the REQ rate limit, admission and plugin query policy, then call cb for

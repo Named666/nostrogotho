@@ -499,6 +499,10 @@ static bool matches_filter(const filter_t *filter, const event_t *event, const r
     return matches_filter_skip(filter, event, tags, live, IX_WILD, 0);
 }
 
+bool relay_core_filter_match(const filter_t *filter, const event_t *event) {
+    return matches_filter(filter, event, NULL, true);
+}
+
 static bool plugins_accept_publish(relay_conn_t *connection, const event_t *event,
                                    char *reason, size_t reason_size) {
     for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next) {

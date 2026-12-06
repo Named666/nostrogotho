@@ -843,6 +843,37 @@ ng_status_t ngdb_scan_records(const filter_t *filter, size_t cap, send_records_c
     return st;
 }
 
+/* Mirroring (core/acquire.c push): the events after a seq cursor, in seq
+ * (commit) order, rendered ["EVENT",<event>]; with relay_id, whether that
+ * relay supplied the event (provenance, so a pull peer is not sent its own
+ * events back). One statement on the rowid range. */
+int ngdb_scan_seq(int64_t after, int max, int64_t relay_id, storage_seq_cb cb, void *arg) {
+    if (!ngdb_conn || !cb || max <= 0) return -1;
+    sqlite3_stmt *st = NULL;
+    const char *sql = relay_id > 0
+        ? "SELECT " NGDB_EVENT_COLUMNS ", seq, EXISTS (SELECT 1 FROM event_source s WHERE s.event_id = e.id AND s.relay_id = ?3)"
+          " FROM event e WHERE seq > ?1 ORDER BY seq LIMIT ?2"
+        : "SELECT " NGDB_EVENT_COLUMNS ", seq, 0 FROM event e WHERE seq > ?1 ORDER BY seq LIMIT ?2";
+    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+        fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
+        return -1;
+    }
+    sqlite3_bind_int64(st, 1, (sqlite3_int64) after);
+    sqlite3_bind_int(st, 2, max);
+    if (relay_id > 0) sqlite3_bind_int64(st, 3, (sqlite3_int64) relay_id);
+    int rc, n = 0;
+    while ((rc = sqlite3_step(st)) == SQLITE_ROW) {
+        event_t ev;
+        memset(&ev, 0, sizeof ev);
+        ngdb_row_event(st, &ev);
+        n++;
+        if (!cb((int64_t) sqlite3_column_int64(st, 7), &ev, sqlite3_column_int(st, 8) != 0, arg)) { rc = SQLITE_DONE; break; }
+    }
+    sqlite3_finalize(st);
+    if (rc != SQLITE_DONE) { fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn)); return -1; }
+    return n;
+}
+
 /* NIP-45 HyperLogLog over the pubkeys of the events one filter counts:
  * register = pubkey[offset], value = leading zero bits from byte
  * offset + 1 on, plus one; each register keeps its maximum. */

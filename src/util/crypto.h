@@ -163,7 +163,8 @@ bool check_event(const event_t *ev);
 /* The relay's own signing key (NIP-11 "self"), for relay-generated events.
  * Load once at startup after crypto_init (false: not 64 hex / not a valid
  * secret key). crypto_relay_pubkey: its x-only pubkey hex, NULL if none.
- * crypto_sign_event sets pubkey, id and sig of ev (writer thread). The
+ * crypto_sign_event sets pubkey, id and sig of ev (any thread: the key and
+ * the context are read-only after load). The
  * secret is never printed. */
 bool crypto_relay_key_load(const char *seckey_hex);
 void crypto_relay_key_forget(void);
