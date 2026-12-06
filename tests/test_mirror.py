@@ -345,10 +345,10 @@ os.kill(Z.p.pid, signal.SIGUSR2)
 until(lambda: Z.logtext().count("listening on :") > nlisten, 40)
 log = Z.logtext()
 check("USR2: same pid after the exec", Z.p.pid == pid0 and Z.p.poll() is None, (Z.p.pid, pid0, Z.p.poll()))
-i_cur, i_exec = log.find("mirror: " + Uz.url), log.find("restart: exec")
+needle = "mirror: " + Uz.url + " cursor="
+i_cur, i_exec = log.find(needle), log.find("restart: exec")
 check("USR2: acquire_stop printed the push cursor before the exec",
-      i_cur >= 0 and "cursor=" in log[i_cur:i_cur + 200] and 0 <= i_cur < i_exec,
-      log[max(0, i_cur):i_cur + 200] if i_cur >= 0 else log[-400:])
+      i_cur >= 0 and 0 <= i_cur < i_exec, log[max(0, i_cur):i_cur + 180] if i_cur >= 0 else log[-400:])
 time.sleep(1.0)
 extra = Uz.answers[n_ans:]
 resent = [a for a in extra if a[0] in seen_before]
