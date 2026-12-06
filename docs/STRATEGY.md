@@ -8,6 +8,13 @@ in what order to expand.
 Labels: **[F]** measured or read from a source named here; **[E]** an
 estimate, with how it was made; **[S]** speculation or judgement.
 
+**Owner decisions of 2026-12-05 (t74u), applied below; the analysis is kept:**
+- **Web of trust is now in scope** and no longer just "not a wedge": see
+  docs/WOT.md (a specification, nothing built yet).
+- **Push mirroring (strfry stream and router, haven blastr) is REQUIRED.**
+- **DEFERRED:** strfry-style write-policy plugins ("we may want to handle this
+  differently") and the nostream migration work (a note to track).
+
 ## 1. The landscape [F]
 
 Source: NIP-66 kind-30166 relay-monitor events (12,500 events from
@@ -110,19 +117,23 @@ already unhappy. In order:
     - [F] Fairness: strfry's QueryScheduler time-slices but has no per-connection fairness or cost accounting; see FAIRNESS.md.
     - [F] Disk: 3.4x less.
 - **What to build:**
-  1. The strfry write-policy plugin protocol: JSON lines over stdin/stdout, as used by relay.tools. Already planned P1; estimated effort [E]: M, 2–3 days.
+  1. **DEFERRED (owner, 2026-12-05):** the strfry write-policy plugin protocol: JSON lines over stdin/stdout, as used by relay.tools. Previously planned P1; estimated effort [E]: M, 2–3 days. Analysis kept for when it is revisited; nothing else depends on it (docs/WOT.md §2.4).
   2. A `strfry.conf` → `nostrogotho.conf` translator. It must switch on NIP-77 for migrants, because 87% of strfry relays advertise it and their peers sync against them. NIP-77 stays off by default for new installs, which is the hard constraint.
   3. Import of a strfry export, which is already done.
-  4. Push mirroring ("stream up"). Estimated effort [E]: M. Without it, strfry router setups can't switch.
+  4. **REQUIRED (owner, 2026-12-05):** push mirroring ("stream up", and haven's blastr). Estimated effort [E]: M. Without it, strfry router setups can't switch. It needs its own spec; web of trust can later act as its filter (docs/WOT.md §6.9).
 - **Risk [S]:** strfry operators are the most technical. Benchmarks will be checked; publish only what we can reproduce (BENCHMARKS.md).
 
 ### W3. Catch nostream's end of life (2026-12-31): a small, timely segment [F + S]
+
+**DEFERRED (owner, 2026-12-05):** track this segment, do no migration work for now. The analysis below stays; the 2026-12-31 date is a fact, not a plan.
 
 - [F] 36 relays, half of them paid. A Postgres-to-JSONL path (`psql \copy` of the event JSON, then `--import`) is a documented recipe, not code [E: XS].
 - [S] These operators are about to choose a platform anyway. A migration guide published before 2026-12-31 costs one day.
 - Payment is the gap. We cut it as a feature (see §4); NIP-43 membership plus an external payment hook is the fallback.
 
 ### Not a wedge (now): the khatru family (~27%)
+
+- **Update 2026-12-05 (owner decision; docs/WOT.md):** web of trust is no longer just "not a wedge". [F] On 2026-12-05 the GitHub API shows both haven and wot-relay **archived** (last pushes 2026-11-14), yet they run on 215 and 26 relays; WoT-flavoured software (haven, pyramid, wot-relay, chronicle) is 336 of 1,676 relays (20.0%). A WoT mode is therefore a way to give 241 unmaintained relays a maintained home, and a spam answer for everyone else. The specification is docs/WOT.md; it is a proposal, nothing is built.
 
 - [F] haven and wot-relay are applications with their own product: a personal outbox/inbox relay, WoT filtering and Blossom. Their operators chose the product, not the storage.
 - [S] Replacing khatru would mean rebuilding haven. The cheaper path is to be the best upstream for them:
@@ -147,9 +158,10 @@ already unhappy. In order:
 |---|---|---|---|---|
 | 0 | **Fairness (this task)** | Removes the one-client-stalls-everyone failure. The abuse story is the opening line of every pitch. | done | +1 thread pool; boundary semantics covered by tests |
 | 1 | nostr-rs-relay importer + config translator (W1) | biggest unhappy segment, cheapest migration | S (2–4 d) | their schema versions 0.8–0.10 need fixtures |
-| 2 | nostream migration guide (W3) | hard deadline 2026-12-31 | XS (1 d) | small segment |
-| 3 | strfry plugin protocol + conf translator (W2) | largest segment; plugins are their moderation | M (3–5 d) | IPC off the writer thread, timeouts, fail-open/closed choice |
-| 4 | push mirroring (strfry stream up / router) | unblocks strfry sync topologies | M | |
+| 2 | nostream migration guide (W3) | hard deadline 2026-12-31 | XS (1 d) | small segment. **DEFERRED** by the owner 2026-12-05 (track only) |
+| 3 | strfry plugin protocol + conf translator (W2) | largest segment; plugins are their moderation | M (3–5 d) | IPC off the writer thread, timeouts, fail-open/closed choice. **DEFERRED** by the owner 2026-12-05 (plugin half only; the conf translator is not part of that decision) |
+| 4 | push mirroring (strfry stream up / router; haven blastr) | unblocks strfry sync topologies | M | **REQUIRED** by the owner 2026-12-05; needs its own spec |
+| 4b | **web-of-trust mode** (docs/WOT.md) | 336 relays run WoT software, two of the three big projects are archived | S1 3–4 d, S2 3–4 d, S3 2–3 d [E] | **specified 2026-12-05, not built**; decisions D1–D20 open |
 | 5 | config hot reload | ops parity with strfry, nostream and rnostr | M | swap read-mostly state safely |
 | 6 | cost-based per-IP query budget (FAIRNESS.md future) | turns fair into fair and cheap for the operator | S–M | NAT false positives; needs evidence first |
 | 7 | idle memory per connection 605 → ~300 B | the one benchmark strfry wins | M | |
