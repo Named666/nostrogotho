@@ -72,8 +72,10 @@ def frame(text):
 
 
 class WS:
-    def __init__(self, port, host="127.0.0.1", headers=b""):
-        s = socket.socket(); s.connect((host, port)); s.settimeout(10)
+    def __init__(self, port, host="127.0.0.1", headers=b"", sock=None):
+        s = sock or socket.socket()               # sock: an already connected socket (handshake not yet sent)
+        if not sock: s.connect((host, port))
+        s.settimeout(10)
         s.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" + headers +
                   b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
         buf = b""
@@ -83,6 +85,7 @@ class WS:
             buf += d
         self.s, self.buf, self.closed = s, buf.split(b"\r\n\r\n", 1)[1], False
         self.challenge = None
+        self.close_code = None                    # the status of a server Close frame, once seen
 
     def send(self, *msgs): self.s.sendall(b"".join(frame(json.dumps(m)) for m in msgs))
     def send_raw(self, text): self.s.sendall(frame(text))
@@ -99,7 +102,10 @@ class WS:
                 elif n == 127: n = struct.unpack(">Q", b[2:10])[0] if len(b) >= 10 else -1; o = 10
                 if n >= 0 and len(b) >= o + n:
                     op = b[0] & 15; payload = b[o:o + n]; self.buf = b[o + n:]
-                    if op == 8: self.closed = True; return None
+                    if op == 8:
+                        self.closed = True
+                        self.close_code = struct.unpack(">H", payload[:2])[0] if len(payload) >= 2 else 1005
+                        return None
                     if op == 1:
                         m = json.loads(payload)
                         if m and m[0] == "AUTH":

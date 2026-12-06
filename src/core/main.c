@@ -16,7 +16,11 @@
 #include "segment.h"
 #include "relay_core.h"
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
+#include <errno.h>
+#include <unistd.h>
+#include "platform/ng_atomic.h"
 
 static storage_context_t storage_ctx = {0};
 
@@ -146,9 +150,68 @@ static bool apply_policy(const ng_policy_t *p) {
     return false;
 }
 
+/* ---------------------------------------------------- zero-downtime restart
+ * SIGUSR2 (docs/DEPLOYMENT.md, "Restart without dropping clients"): the
+ * watcher thread (a) checks that the binary at exe_path starts and accepts
+ * this config (--check-config, a child process; on failure the relay keeps
+ * serving), (b) stops intake keeping the listening sockets open, (c) the
+ * normal shutdown path commits and closes the database, and (d) main execs
+ * the same binary in place: same pid, the listening sockets in the
+ * environment. One process, so one SQLite writer, at every moment. SIGTERM
+ * or SIGINT at any point cancels the exec. */
+static const char *const *saved_argv;
+static char exe_path[4096];
+static ng_atomic_bool restart_requested;      /* SIGUSR2 seen (handler) */
+static ng_atomic_bool restart_armed;          /* intake stopped for a restart */
+static ng_atomic_bool terminating;            /* SIGINT / SIGTERM seen */
+
+static void sigusr2_handler(int sig) { (void) sig; ng_atomic_store(&restart_requested, true); }
+
 static void sigint_handler(int sig) {
     (void)sig;
+    ng_atomic_store(&terminating, true);
     server_stop();
+}
+
+/* The preflight: exe_path with the same arguments plus --check-config. */
+static bool restart_preflight(void) {
+    int argc = 0;
+    while (saved_argv[argc]) argc++;
+    char **av = (char **) calloc((size_t) argc + 2, sizeof(*av));
+    if (!av) return false;
+    av[0] = exe_path;
+    for (int i = 1; i < argc; i++) av[i] = (char *) saved_argv[i];
+    av[argc] = (char *) "--check-config";
+    pid_t pid = fork();
+    if (pid == 0) { execv(exe_path, av); fprintf(stderr, "restart: cannot run %s: %s\n", exe_path, strerror(errno)); _exit(127); }
+    free(av);
+    if (pid < 0) { perror("restart: fork"); return false; }
+    int st = 0;
+    for (int i = 0; i < 300; i++) {                       /* 15 s */
+        pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+        if (w < 0 && errno != EINTR) return false;
+        struct timespec ts = { 0, 50 * 1000000L };
+        nanosleep(&ts, NULL);
+    }
+    kill(pid, SIGKILL); waitpid(pid, &st, 0);
+    return false;
+}
+
+static void restart_begin(void) {
+    if (ng_atomic_load(&terminating)) return;
+    fprintf(stderr, "restart: SIGUSR2, checking %s with this config\n", exe_path);
+    if (!restart_preflight()) {
+        fprintf(stderr, "restart: refused, the new binary or config does not start; still serving\n");
+        return;
+    }
+    ng_atomic_store(&restart_armed, true);
+    if (!server_stop_for_restart()) {
+        ng_atomic_store(&restart_armed, false);
+        fprintf(stderr, "restart: not running or already stopping\n");
+        return;
+    }
+    fprintf(stderr, "restart: intake stopped, closing clients (1001), committing, then exec\n");
 }
 
 /* One reload (the watcher thread): an invalid file or policy is rejected
@@ -198,6 +261,7 @@ static void *config_watch(void *arg) {
             if (has) last = st;
         }
         if (hup || changed) reload_config();
+        if (ng_atomic_exchange(&restart_requested, false)) restart_begin();
     }
     return NULL;
 }
@@ -250,7 +314,7 @@ int main(int argc, const char **argv) {
     const char *seg_export = NULL, *seg_verify = NULL, *seg_import = NULL, *seg_shard = NULL, *seg_expect = NULL;
     const char *backup_out = NULL;
     bool export_jsonl = false;
-    bool check_db = false;
+    bool check_db = false, check_config = false;
 
     if ((getenv("MIN_POW_DIFFICULTY") && (!parse_int(getenv("MIN_POW_DIFFICULTY"), &min_pow) || min_pow < 0)) ||
         (getenv("CREATED_AT_LOWER_LIMIT") && (!parse_int(getenv("CREATED_AT_LOWER_LIMIT"), &lower_limit) || lower_limit < 0)) ||
@@ -295,6 +359,8 @@ int main(int argc, const char **argv) {
             export_jsonl = true;
         } else if (strcmp(argv[i], "--check-db") == 0) {
             check_db = true;
+        } else if (strcmp(argv[i], "--check-config") == 0) {
+            check_config = true;
         } else if (strcmp(argv[i], "--shard") == 0 && i + 1 < argc) {
             seg_shard = argv[++i];
         } else if (strcmp(argv[i], "--expect") == 0 && i + 1 < argc) {
@@ -379,7 +445,13 @@ int main(int argc, const char **argv) {
     over_url = service_url && *service_url ? service_url : NULL;
     over_pow = min_pow; over_lower = lower_limit; over_upper = upper_limit;
     if (!read_config(&cfg) || !apply_startup() || !apply_policy(&cfg.policy)) return 1;
+    if (check_config) { fprintf(stderr, "config ok: %s\n", config_path); return 0; }   /* the restart preflight */
     if (!ng_config_publish(&cfg)) return 1;
+
+    saved_argv = (const char *const *) argv;
+    { ssize_t n = readlink("/proc/self/exe", exe_path, sizeof exe_path - 1);
+      if (n <= 0) n = (ssize_t) snprintf(exe_path, sizeof exe_path, "%s", argv[0]); else exe_path[n] = '\0'; }
+    signal(SIGUSR2, sigusr2_handler);
 
     /* Every thread started from here on inherits SIGINT/SIGTERM blocked;
      * ngws_server_run unblocks them in this thread once its loop threads
@@ -400,5 +472,14 @@ int main(int argc, const char **argv) {
     watch_start();
     const bool result = server_run(port);
     cleanup();
+    if (result && ng_atomic_load(&restart_armed) && !ng_atomic_load(&terminating)) {
+        /* the database is closed and no other thread runs: become the new binary */
+        if (server_handover_env()) {
+            fprintf(stderr, "restart: exec %s\n", exe_path);
+            execv(exe_path, (char *const *) saved_argv);
+            fprintf(stderr, "restart: exec %s failed: %s\n", exe_path, strerror(errno));
+        } else fprintf(stderr, "restart: no listening sockets to hand over\n");
+        return 1;
+    }
     return result ? 0 : 1;
 }

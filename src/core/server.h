@@ -14,4 +14,13 @@ bool server_run(int port);
 /* Request that a running relay event loop exits. */
 void server_stop(void);
 
+/* Zero-downtime restart (docs/DEPLOYMENT.md). server_stop_for_restart stops
+ * like server_stop but keeps the listening sockets open (false: already
+ * stopping or not running). After server_run returned from it,
+ * server_handover_env puts those sockets in the environment (NG_LISTEN_PID /
+ * NG_LISTEN_FDS) for the next image; the caller then execs. server_run adopts
+ * such sockets (or systemd's LISTEN_FDS) instead of binding. */
+bool server_stop_for_restart(void);
+bool server_handover_env(void);
+
 #endif /* SERVER_H_ */

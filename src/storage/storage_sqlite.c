@@ -9,6 +9,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#include <errno.h>
+#endif
 
 /* ============================================================================
  * SQLite3 Storage Backend
@@ -678,8 +684,40 @@ static void register_fns(sqlite3 *db) {
     sqlite3_create_function(db, "ng_touch", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_touch, NULL, NULL);
 }
 
+/* One relay per database file: an advisory flock on the file itself, held
+ * from before the first write until deinit (or process exit). SQLite would
+ * serialise two processes, not forbid them; this makes "exactly one writer"
+ * a checked fact, also across a restart (the old process releases it when it
+ * closes the database, the next image takes it). Plain paths only: URIs
+ * ("file:...") and in-memory names are left alone. Linux flock locks do not
+ * interact with SQLite's own fcntl locks. */
+#ifndef _WIN32
+static int db_lock_fd = -1;
+static void db_unlock(void) { if (db_lock_fd >= 0) { close(db_lock_fd); db_lock_fd = -1; } }
+static bool db_lock(const char *path) {
+    db_unlock();
+    if (!path || !*path || strncmp(path, "file:", 5) == 0 || strcmp(path, ":memory:") == 0) return true;
+    int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return true;                       /* SQLite reports the real error */
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        const bool busy = errno == EWOULDBLOCK;
+        if (busy)
+            fprintf(stderr, "database %s is in use by another process (one relay, one writer per database; "
+                            "to restart without downtime send SIGUSR2 to the running relay)\n", path);
+        close(fd);
+        return !busy;
+    }
+    db_lock_fd = fd;
+    return true;
+}
+#else
+static void db_unlock(void) {}
+static bool db_lock(const char *path) { (void) path; return true; }
+#endif
+
 static bool storage_init_sqlite3(const char *dsn) {
     snprintf(db_dsn, sizeof(db_dsn), "%s", dsn ? dsn : "");
+    if (!db_lock(dsn)) return false;
     if (!ngdb_vfs_register()) fprintf(stderr, "warning: WAL write coalescing unavailable\n");
     mem_index_close();                                     /* re-init without deinit */
     if (ngdb_conn) {
@@ -846,6 +884,7 @@ static void storage_deinit_sqlite3(void) {
         sqlite3_close_v2(ngdb_conn);
         ngdb_conn = NULL;
     }
+    db_unlock();
 }
 
 /* ============================================================================

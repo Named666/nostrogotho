@@ -433,6 +433,34 @@ static long usable_cpus(void) {
     return ncpu < 1 ? 1 : ncpu;
 }
 
+/* Listening sockets handed to this process: NG_LISTEN_PID == our pid and
+ * NG_LISTEN_FDS "a,b,c" (a restart of this relay), else systemd socket
+ * activation (LISTEN_PID == our pid, LISTEN_FDS = n, fds 3..). The variables
+ * are removed so nothing downstream sees them. */
+static int inherited_fds[NG_MAX_IO_LOOPS];
+static int inherit_from_env(void) {
+    int n = 0;
+    const char *pid = getenv("NG_LISTEN_PID"), *list = getenv("NG_LISTEN_FDS");
+    const bool own = pid && list;
+    if (!own) { pid = getenv("LISTEN_PID"); list = NULL; }
+    if (pid && atol(pid) == (long) getpid()) {
+        if (own) {
+            for (const char *p = list; *p && n < NG_MAX_IO_LOOPS; ) {
+                char *end;
+                long fd = strtol(p, &end, 10);
+                if (end == p || fd < 3 || fd > 65535) break;
+                inherited_fds[n++] = (int) fd;
+                p = *end == ',' ? end + 1 : end;
+            }
+        } else if (getenv("LISTEN_FDS")) {
+            long c = atol(getenv("LISTEN_FDS"));
+            for (long i = 0; i < c && n < NG_MAX_IO_LOOPS; i++) inherited_fds[n++] = 3 + (int) i;
+        }
+    }
+    unsetenv("NG_LISTEN_PID"); unsetenv("NG_LISTEN_FDS"); unsetenv("LISTEN_PID"); unsetenv("LISTEN_FDS"); unsetenv("LISTEN_FDNAMES");
+    return n;
+}
+
 bool server_run(int port) {
     if (!relay_core_storage() || port < 0 || port > 65535) return false;
     opt = *ng_cfg();
@@ -474,6 +502,8 @@ bool server_run(int port) {
         cfg.on_open = on_open; cfg.on_message = on_message; cfg.on_close = on_close; cfg.on_drain = on_drain;
         cfg.on_http = on_http;
         cfg.on_listen = on_listen;
+        cfg.n_inherit = inherit_from_env(); cfg.inherit_fds = inherited_fds;
+        cfg.stop_grace_ms = (unsigned) env_int("NG_STOP_GRACE_MS", 1000);   /* clients get this long to answer Close(1001) */
         srv = ngws_server_create(&cfg);
         if (srv) { ngb_outbox_set_server(srv); relay_conn_set_body_commit(ngb_outbox_commit_refs); }
         /* after srv exists: workers admit acquired EVENTs against its backlog */
@@ -510,4 +540,18 @@ bool server_run(int port) {
 
 void server_stop(void) {
     if (srv) ngws_server_stop(srv);
+}
+
+bool server_stop_for_restart(void) {
+    return srv && ngws_server_stop_handover(srv);
+}
+
+bool server_handover_env(void) {
+    int fds[NG_MAX_IO_LOOPS], n = srv ? ngws_server_listeners(srv, fds, NG_MAX_IO_LOOPS) : 0;
+    if (n <= 0) return false;
+    char list[NG_MAX_IO_LOOPS * 6 + 1], pid[24];
+    size_t at = 0;
+    for (int i = 0; i < n; i++) at += (size_t) snprintf(list + at, sizeof list - at, "%s%d", i ? "," : "", fds[i]);
+    snprintf(pid, sizeof pid, "%ld", (long) getpid());
+    return setenv("NG_LISTEN_FDS", list, 1) == 0 && setenv("NG_LISTEN_PID", pid, 1) == 0;
 }

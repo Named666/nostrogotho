@@ -42,6 +42,7 @@ static bool glibc_malloc_active(void) {
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 #include "libusockets.h"
 #include "internal/internal.h"          /* LIBUS_SOCKET_READABLE/WRITABLE for read pausing */
@@ -249,6 +250,7 @@ static void shed_sweep(ngws_loop_t *l) {
     free(v);
 }
 
+static void grace_done(ngws_loop_t *l);
 static void loop_pre(struct us_loop_t *ul) { (void) ul; }
 static void loop_post(struct us_loop_t *ul) {
     ngws_loop_t *l = *(ngws_loop_t **) us_loop_ext(ul);
@@ -263,14 +265,48 @@ static void loop_post(struct us_loop_t *ul) {
     if (busy) nx_arena_reset(l);
     l->n_defer = 0;
     nx_loop_trim(l, busy);
+    if (l->grace && !l->ctx->head_sockets) grace_done(l);     /* everyone answered: no need to wait */
 }
 
-/* Close the listener and every socket; the loop then runs out of polls. */
+/* Stop (the loop thread): close the listeners (a handover stop first keeps a
+ * copy of each, so the kernel keeps queuing connections for the successor),
+ * ask every WebSocket to close with 1001 and wait for the answers; what has
+ * not answered after the grace period is closed, then the loop runs out of
+ * polls. A TCP close with no Close frame would show a client 1006. */
+static void grace_done(ngws_loop_t *l) {
+    if (l->grace) { us_timer_close(l->grace); l->grace = NULL; }
+}
+static void grace_cb(struct us_timer_t *t) {
+    ngws_loop_t *l = *(ngws_loop_t **) us_timer_ext(t);
+    us_socket_context_close(0, l->ctx);
+    grace_done(l);
+}
 static void loop_stop_listening(ngws_loop_t *l) {
     if (!l->ctx || l->ctx_closed) return;
-    if (l->ls) { us_listen_socket_close(0, l->ls); l->ls = NULL; }
-    us_socket_context_close(0, l->ctx);
     l->ctx_closed = true;
+    ngws_server_t *srv = l->srv;
+    const bool keep = ng_atomic_load(&srv->handover);
+    for (int i = 0; i < l->n_ls; i++) {
+        if (keep) {
+            int fd = dup(us_poll_fd((struct us_poll_t *) l->ls[i]));      /* not close-on-exec: survives execve */
+            int k = ng_atomic_fetch_add(&srv->n_exp, 1);
+            if (fd >= 0 && k < MAX_LOOPS) srv->exp_fd[k] = fd; else if (fd >= 0) close(fd);
+        }
+        us_listen_socket_close(0, l->ls[i]);
+    }
+    free(l->ls); l->ls = NULL; l->n_ls = 0;
+    unsigned n = 0;
+    for (struct us_socket_t *s = l->ctx->head_sockets, *next; s; s = next, n++) {
+        next = s->next;
+        if (X(s)->state == ST_WS) ngws_close((ngws_socket_t *) s, 1001, "going away");
+    }
+    unsigned ms = srv->cfg.stop_grace_ms ? srv->cfg.stop_grace_ms : 1000;
+    if (n && (l->grace = us_create_timer(l->loop, 0, sizeof(ngws_loop_t *))) != NULL) {
+        *(ngws_loop_t **) us_timer_ext(l->grace) = l;
+        us_timer_set(l->grace, grace_cb, (int) ms, 0);
+    } else {
+        us_socket_context_close(0, l->ctx);
+    }
 }
 
 static void wakeup_cb(struct us_loop_t *ul) {
@@ -418,10 +454,48 @@ int ngws_listen_backlog(const ngws_config_t *cfg) {
     return b;
 }
 
+/* Inherited listening sockets (a restart): all must be listening sockets
+ * bound to one port. Returns the count to use, 0 to bind as usual; closes
+ * what it does not use. */
+static int adopt_inherited(ngws_server_t *srv, int *fds) {
+    int n = srv->cfg.n_inherit > MAX_LOOPS ? MAX_LOOPS : srv->cfg.n_inherit, port = -1;
+    for (int i = 0; i < srv->cfg.n_inherit; i++) {
+        int fd = srv->cfg.inherit_fds[i], acc = 0, bad = i >= n;
+        socklen_t al = sizeof(acc);
+        struct sockaddr_storage a; socklen_t sl = sizeof(a);
+        if (!bad && (getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &al) != 0 || !acc ||
+                     getsockname(fd, (struct sockaddr *) &a, &sl) != 0)) bad = true;
+        if (!bad) {
+            int p = a.ss_family == AF_INET6 ? ntohs(((struct sockaddr_in6 *) &a)->sin6_port)
+                  : a.ss_family == AF_INET ? ntohs(((struct sockaddr_in *) &a)->sin_port) : -1;
+            if (p <= 0 || (port >= 0 && p != port)) bad = true; else port = p;
+        }
+        if (bad) {
+            fprintf(stderr, "ngws: inherited fd %d is not a listening socket of one port, binding instead\n", fd);
+            n = 0;
+        }
+    }
+    if (n > 0 && srv->cfg.port != 0 && srv->cfg.port != port) {
+        fprintf(stderr, "ngws: inherited port %d differs from the configured port %d, binding instead (not hitless)\n", port, srv->cfg.port);
+        n = 0;
+    }
+    if (n == 0) { for (int i = 0; i < srv->cfg.n_inherit; i++) if (srv->cfg.inherit_fds[i] > 2) close(srv->cfg.inherit_fds[i]); return 0; }
+    for (int i = 0; i < n; i++) {
+        fds[i] = srv->cfg.inherit_fds[i];
+        fcntl(fds[i], F_SETFD, FD_CLOEXEC);
+        fcntl(fds[i], F_SETFL, fcntl(fds[i], F_GETFL) | O_NONBLOCK);
+    }
+    srv->cfg.port = port;
+    return n;
+}
+
 bool ngws_server_run(ngws_server_t *srv) {
     signal(SIGPIPE, SIG_IGN);
-    int hold = -1;
-    if (srv->cfg.port == 0) {
+    int hold = -1, inh_fd[MAX_LOOPS], n_inh = srv->cfg.n_inherit > 0 ? adopt_inherited(srv, inh_fd) : 0;
+    if (n_inh > 0) {
+        /* the successor of a running relay: the sockets are already bound */
+        fprintf(stderr, "ngws: adopted %d inherited listening socket(s) on :%d\n", n_inh, srv->cfg.port);
+    } else if (srv->cfg.port == 0) {
         /* any free port: the kernel picks one for a SO_REUSEPORT socket kept
          * bound until every loop listens on it (uSockets sets SO_REUSEPORT
          * only for a nonzero port), so no other process can take it between
@@ -432,7 +506,9 @@ bool ngws_server_run(ngws_server_t *srv) {
         fprintf(stderr, "ngws: port %d is already in use\n", srv->cfg.port);
         return false;
     }
-    us_set_listen_backlog(ngws_listen_backlog(&srv->cfg));
+    const int backlog = ngws_listen_backlog(&srv->cfg);
+    us_set_listen_backlog(backlog);
+    const int n_listen = n_inh > srv->n_loops ? n_inh : srv->n_loops;   /* inherited: every fd is served, every loop has one */
     for (int i = 0; i < srv->n_loops; i++) {
         ngws_loop_t *l = &srv->loops[i];
         l->idx = i; l->srv = srv;
@@ -449,9 +525,24 @@ bool ngws_server_run(ngws_server_t *srv) {
         us_socket_context_on_end(0, l->ctx, on_end);
         us_socket_context_on_timeout(0, l->ctx, on_timeout);
         us_socket_context_on_long_timeout(0, l->ctx, on_long_timeout);
-        l->ls = us_socket_context_listen(0, l->ctx, srv->cfg.host, srv->cfg.port, 0,
-                                         (int) (USER_OFF + srv->cfg.user_size));
-        if (!l->ls) { fprintf(stderr, "ngws: listen on :%d failed\n", srv->cfg.port); return false; }
+        const int ext = (int) (USER_OFF + srv->cfg.user_size);
+        l->ls = (struct us_listen_socket_t **) calloc((size_t) (n_listen / srv->n_loops + 1), sizeof(*l->ls));
+        if (!l->ls) return false;
+        if (n_inh == 0) {
+            l->ls[0] = us_socket_context_listen(0, l->ctx, srv->cfg.host, srv->cfg.port, 0, ext);
+            if (!l->ls[0]) { fprintf(stderr, "ngws: listen on :%d failed\n", srv->cfg.port); return false; }
+            l->n_ls = 1;
+            continue;
+        }
+        for (int j = i; j < n_listen; j += srv->n_loops) {
+            /* the first copy of an fd is the fd itself; more loops than fds each get a dup
+             * (same queue, own descriptor: closing one never closes another's) */
+            int fd = j < n_inh ? inh_fd[j] : fcntl(inh_fd[j % n_inh], F_DUPFD_CLOEXEC, 3);
+            if (fd >= 0) listen(fd, backlog);                      /* refresh the backlog */
+            l->ls[l->n_ls] = fd >= 0 ? us_socket_context_listen_fd(0, l->ctx, fd, ext) : NULL;
+            if (!l->ls[l->n_ls]) { fprintf(stderr, "ngws: could not adopt an inherited listening socket\n"); return false; }
+            l->n_ls++;
+        }
     }
     if (hold >= 0) close(hold);                      /* the loops hold the port now */
     if (srv->cfg.on_listen) srv->cfg.on_listen(srv->cfg.port);
@@ -468,6 +559,21 @@ bool ngws_server_run(ngws_server_t *srv) {
 void ngws_server_stop(ngws_server_t *srv) {
     ng_atomic_store(&srv->stopping, true);
     for (int i = 0; i < srv->n_loops; i++) if (srv->loops[i].loop) us_wakeup_loop(srv->loops[i].loop);
+}
+
+bool ngws_server_stop_handover(ngws_server_t *srv) {
+    if (ng_atomic_load(&srv->stopping)) return false;
+    ng_atomic_store(&srv->handover, true);          /* before stopping: the loops read it after seeing stopping */
+    ngws_server_stop(srv);
+    return true;
+}
+
+int ngws_server_listeners(ngws_server_t *srv, int *fds, int max) {
+    int n = ng_atomic_load(&srv->n_exp);
+    if (n > MAX_LOOPS) n = MAX_LOOPS;
+    if (n > max) n = max;
+    for (int i = 0; i < n; i++) fds[i] = srv->exp_fd[i];
+    return n;
 }
 
 size_t ngws_server_backlog_bytes(ngws_server_t *srv) { return ng_atomic_load_explicit(&srv->backlog_total, NG_MO_RELAXED); }

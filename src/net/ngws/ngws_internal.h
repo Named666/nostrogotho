@@ -81,8 +81,10 @@ struct ngws_loop {
     ngws_server_t *srv;
     struct us_loop_t *loop;
     struct us_socket_context_t *ctx;
-    struct us_listen_socket_t *ls;
+    struct us_listen_socket_t **ls;     /* this loop's listening sockets (n_ls) */
+    int n_ls;
     bool ctx_closed;                    /* loop_stop_listening ran */
+    struct us_timer_t *grace;           /* stop: closes the sockets that did not answer our Close */
     pthread_t th;
     pthread_mutex_t mu;
     ngws_task_t *head, *tail;
@@ -103,6 +105,9 @@ struct ngws_server {
     int n_loops;
     ngws_loop_t loops[MAX_LOOPS];
     ng_atomic_bool stopping;
+    ng_atomic_bool handover;             /* stopping for a restart: the listening sockets stay open */
+    int exp_fd[MAX_LOOPS];               /* handover: kept copies of the listening sockets */
+    ng_atomic_int n_exp;
     ng_atomic_size backlog_total;        /* sum of obuf capacities, all loops */
     ng_atomic_ullong closed_conn_limit, closed_total_limit;
     bool uncork;                        /* flush a socket at the end of its on_data */

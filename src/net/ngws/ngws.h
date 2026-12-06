@@ -83,6 +83,12 @@ typedef struct {
                                   * chunked is refused 411). 0 = no body accepted (413). */
     size_t user_size;            /* bytes of per-socket user data */
     void *user;                  /* opaque, owned by the caller */
+    /* Zero-downtime restart: listening sockets of the previous process
+     * (n_inherit <= 64 fds). They are adopted instead of binding, spread over
+     * the loops; the port is theirs unless a different nonzero port is
+     * configured (then they are closed and the port is bound). */
+    const int *inherit_fds; int n_inherit;
+    unsigned stop_grace_ms;      /* stop: wait this long (default 1000) for clients to answer our Close(1001) */
     int skip_utf8_check;        /* 1: don't validate TEXT payloads as UTF-8 (RFC 6455 8.1 requires it) */
 } ngws_config_t;
 
@@ -90,6 +96,14 @@ ngws_server_t *ngws_server_create(const ngws_config_t *cfg);
 /* Runs all loops; blocks until ngws_server_stop(). Returns false if listen failed. */
 bool ngws_server_run(ngws_server_t *srv);
 void ngws_server_stop(ngws_server_t *srv);     /* thread-safe */
+/* Like ngws_server_stop, for a restart: the listening sockets are not closed
+ * for good, a copy of each (no close-on-exec) survives for
+ * ngws_server_listeners, so the kernel keeps queuing connections until a
+ * successor adopts them. False if the server was already stopping. */
+bool ngws_server_stop_handover(ngws_server_t *srv);
+/* After ngws_server_run returned from a handover stop: the kept listening
+ * fds (at most max). */
+int ngws_server_listeners(ngws_server_t *srv, int *fds, int max);
 /* listen(2) backlog actually requested for cfg (see listen_backlog). */
 int ngws_listen_backlog(const ngws_config_t *cfg);
 /* Bytes currently held in socket backlogs (capacity of the private output
