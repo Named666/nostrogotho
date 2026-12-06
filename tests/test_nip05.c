@@ -166,7 +166,7 @@ static void configure(const char *mode, const char *extra) {
     char line[600];
     snprintf(line, sizeof line, "%s", mode);
     ng_config_set(&cfg, "verified_users_mode", line);
-    ng_config_set(&cfg, "relay_pubkey", PK2 + 0);                  /* the operator: PK2 */
+    ng_config_set(&cfg, "relay_pubkey", PK2);                  /* the operator: PK2 */
     ng_config_set(&cfg, "verified_users_max_consecutive_failures", "2");
     ng_config_set(&cfg, "verified_users_verify_update_frequency", "1 hour");
     ng_config_set(&cfg, "verified_users_verify_expiration", "1 day");
