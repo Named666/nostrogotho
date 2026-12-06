@@ -170,6 +170,11 @@ typedef struct nip_plugin {
     bool (*http_match)(const char *method, size_t method_len, const char *headers, size_t headers_len, void *ctx);
     void (*http_serve)(const nip_http_request_t *request, nip_http_reply_fn reply, void *h, void *ctx);
 
+    /* Background work (the NIP-05 verifier). start: after the workers and
+     * the writer run; false aborts startup. stop: before they stop. */
+    bool (*start)(void *ctx);
+    void (*stop)(void *ctx);
+
     struct nip_plugin *next;
 } nip_plugin_t;
 
@@ -182,6 +187,27 @@ nip_plugin_t *nip_plugins(void);
 
 /* Invoke every plugin's init() hook. Called by relay_core_configure(). */
 void nip_plugins_init(storage_context_t *storage);
+
+/* Start / stop every plugin's background work (see start / stop above). */
+bool nip_plugins_start(void);
+void nip_plugins_stop(void);
+
+/* Outbound HTTPS, a service of the host (the backend sets it; unset in unit
+ * tests, which install a fake). get: GET https://host<path> within
+ * timeout_ms; true with the body (malloc'd, NUL-terminated) when the
+ * response was 200 and at most max_body bytes, else false. connect_to
+ * ("host:port") sends the connection elsewhere; allow_private lifts the
+ * refusal of local / private addresses. prepare: once at startup, loads the
+ * trust anchors (ca_file "" = the system bundle); false = unusable.
+ * release: undo prepare. */
+typedef struct {
+    bool (*prepare)(const char *ca_file);
+    bool (*get)(const char *host, const char *connect_to, const char *path, int timeout_ms,
+                size_t max_body, bool allow_private, char **body, size_t *len);
+    void (*release)(void);
+} nip_https_service_t;
+void nip_plugin_set_https(const nip_https_service_t *service);
+const nip_https_service_t *nip_plugin_https(void);
 
 /* Convenience senders plugins may use instead of hand-rolling JSON. */
 void nip_plugin_send_json(relay_conn_t *connection, const char *json);
