@@ -206,8 +206,10 @@ skipped; `accept_query` policy and `max_subscriptions` still apply.
 ## 3b. Status file and `./nob upgrade`
 
 The relay writes `<database>.status` (write to `.tmp`, `rename`: a reader
-never sees half a file) at the first start, when it is serving again after a
-restart, when a restart begins, and when one is refused:
+never sees half a file) first as `state=starting` (so the file exists before the loops announce they
+are listening), then as `serving` once every I/O loop is up and has adopted
+the previous image's connections (zero of them on a first start); also when
+a restart begins, and when one is refused:
 
 ```
 pid=1234  state=serving|restarting  exe=/opt/ng/main  exe_mtime=...  started=...

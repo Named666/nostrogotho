@@ -25,6 +25,7 @@ from test_zdr_quiet_lib import *
 # -------------------------------------------------------------------- A ---
 r = mk()
 pid = r.p.pid
+until(lambda: status(r).get("state") == "serving", 15, step=0.01)
 st = status(r)
 check("E status file written at start: serving, restarts 0", st.get("state") == "serving" and st.get("restarts") == "0" and st.get("pid") == str(pid), str(st))
 fl = Fleet(r)

@@ -204,11 +204,22 @@ static void status_write(const char *state) {
     pthread_mutex_unlock(&status_mu);
 }
 
+/* Every read and write of the counters goes through status_mu: the I/O
+ * loop that fires on_restored (status_ready) can overlap the watcher's
+ * restart_begin (a SIGUSR2 that arrives while the first "serving" line is
+ * still being written). */
 static void status_ready(unsigned restored) {          /* the server is up, the previous image's connections adopted */
-    const char *e = getenv("NG_RESTARTS");
-    status_restarts = e ? atol(e) : 0;
+    pthread_mutex_lock(&status_mu);
     status_restored = restored;
-    unsetenv("NG_RESTARTS");
+    pthread_mutex_unlock(&status_mu);
+    status_write("serving");
+}
+
+static void status_refuse(const char *why) {
+    pthread_mutex_lock(&status_mu);
+    status_refusals++;
+    snprintf(status_refusal, sizeof status_refusal, "%s", why);
+    pthread_mutex_unlock(&status_mu);
     status_write("serving");
 }
 
@@ -225,6 +236,10 @@ static void status_init(const char *db) {
     status_started = time(NULL);
     struct stat st;
     status_exe_mtime = stat(exe_path, &st) == 0 ? (long) st.st_mtime : 0;
+    const char *e = getenv("NG_RESTARTS");             /* set by the previous image; read here, before any other thread starts */
+    status_restarts = e ? atol(e) : 0;
+    unsetenv("NG_RESTARTS");
+    status_write("starting");                          /* so the file exists before the loops announce they are listening */
 }
 
 /* The preflight: exe_path with the same arguments plus --check-config. The
@@ -290,9 +305,7 @@ static void restart_begin(void) {
     char why[300];
     if (!restart_preflight(why, sizeof why)) {
         fprintf(stderr, "restart: refused, %s; still serving\n", why);
-        status_refusals++;
-        snprintf(status_refusal, sizeof status_refusal, "%s", why);
-        status_write("serving");
+        status_refuse(why);
         return;
     }
     status_write("restarting");
@@ -300,9 +313,7 @@ static void restart_begin(void) {
     if (!server_stop_for_restart()) {
         ng_atomic_store(&restart_armed, false);
         fprintf(stderr, "restart: not running or already stopping\n");
-        status_refusals++;
-        snprintf(status_refusal, sizeof status_refusal, "the relay was not running or already stopping");
-        status_write("serving");
+        status_refuse("the relay was not running or already stopping");
         return;
     }
     fprintf(stderr, "restart: connections handed over, committed, exec next\n");
