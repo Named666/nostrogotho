@@ -44,6 +44,15 @@ void relay_core_set_debug(bool enabled);
 void relay_core_on_open(relay_conn_t *conn);
 /* payload must be NUL-terminated at payload[len]; caller keeps ownership. */
 void relay_core_on_message(relay_conn_t *conn, char *payload, size_t len);
+/* Live restart (docs/TLS.md, "Live handover"): append the connection's
+ * protocol state (live subscriptions, plugin state such as NIP-42 AUTH) to
+ * *buf (length *len, capacity *cap, realloc'd). Called once the workers
+ * stopped. false: out of memory. */
+bool relay_core_conn_save(relay_conn_t *connection, unsigned char **buf, size_t *len, size_t *cap);
+/* The next image: open the connection with that state instead of
+ * relay_core_on_open (its shard thread). Subscriptions come back live only:
+ * their stored phase and EOSE were sent before the restart. */
+void relay_core_on_restore(relay_conn_t *connection, const unsigned char *data, size_t len);
 void relay_core_on_close(relay_conn_t *conn);
 
 /* NIP-11 document from the first plugin providing one, rendered from the

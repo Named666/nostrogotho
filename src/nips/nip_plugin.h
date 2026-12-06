@@ -78,6 +78,8 @@ typedef struct {
  * the calling thread or later from any thread (e.g. the writer). */
 typedef void (*nip_http_reply_fn)(void *h, int status, const char *extra_headers, const char *json);
 
+#define NIP_PLUGIN_SAVE_MAX 512
+
 typedef struct nip_plugin {
     const char *name;
 
@@ -105,6 +107,14 @@ typedef struct nip_plugin {
     /* Connection lifecycle (e.g. NIP-42 sends its AUTH challenge here). */
     void (*on_connect)(relay_conn_t *connection, void *ctx);
     void (*on_disconnect)(relay_conn_t *connection, void *ctx);
+
+    /* Live restart (docs/TLS.md, "Live handover"): the plugin's state for
+     * this connection as at most NIP_PLUGIN_SAVE_MAX bytes (returns the
+     * count, 0 = nothing to keep; called once the workers stopped), and in
+     * the next image the same bytes back, instead of on_connect. A plugin
+     * without them starts the restored connection with no state. */
+    size_t (*conn_save)(relay_conn_t *connection, unsigned char *buf, size_t cap, void *ctx);
+    void (*conn_restore)(relay_conn_t *connection, const unsigned char *data, size_t len, void *ctx);
 
     /* Return true if the plugin consumed the message (e.g. NIP-42 "AUTH"). */
     bool (*on_message)(relay_conn_t *connection,

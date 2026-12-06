@@ -2,14 +2,17 @@
 """Zero-downtime restart (SIGUSR2, docs/DEPLOYMENT.md "Restart without
 dropping clients"; docs/ARCHITECTURE.md "Restart handover").
 
-The relay stops intake keeping its listening sockets open, closes clients
-with 1001, commits and closes the database, then execs the same binary in
-place (same pid) with the listening sockets in the environment.
+The relay freezes its connections keeping its listening sockets open,
+commits and closes the database, then execs the same binary in place (same
+pid) with the listening sockets and every open connection in the
+environment (live handover: tests/test_zdr_live.py covers TLS, partial
+frames and unsent output).
 
 A  publishers under load across three restarts: every OK'd event is in the
    database exactly once, a connect during the restarts is never refused,
-   every upgraded WebSocket gets Close(1001), one process holds the database
-   at every sample, a second relay on the database is refused
+   no WebSocket is closed (subscribers keep getting live events), one
+   process holds the database at every sample, a second relay on the
+   database is refused
 B  SIGKILL at several points of the handover: the next start recovers,
    every OK'd event is present, the database checks out
 C  a config the new image rejects: the relay keeps serving, nobody is dropped
@@ -17,7 +20,8 @@ D  startup-only setting applied by a restart; the loop count can change in
    both directions (fds are spread over the loops)
 E  systemd-style socket activation (LISTEN_FDS): a client that connected
    before the relay existed is served, and restarts keep working
-F  SIGTERM during the handover cancels the exec"""
+F  SIGTERM during the handover (a closing WebSocket holds the freeze)
+   cancels the exec"""
 import os, signal, socket, sqlite3, subprocess, sys, tempfile, threading, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ngtest import Key, WS, Relay, BIN, check, summary, until, wait_listen, relays
@@ -89,7 +93,7 @@ class Load:
             except OSError:                      # reset or closed during the handshake (not yet upgraded)
                 if ws: ws.close()
                 ws = None; self.cut(); time.sleep(0.01)
-            time.sleep(0.002)
+            time.sleep(0.01)                     # connections are kept across restarts: pace them (rate limits, created_at window)
         if ws: ws.close()
 
     def cut(self):
@@ -144,10 +148,9 @@ for rnd in range(3):
     ok = restart(r)
     check(f"A restart {rnd + 1}: new image listens on the same port", ok and r.p.poll() is None and r.p.pid == pid, f"pid {r.p.pid}")
     if rnd == 0:
-        for w in subs:
-            while w.recv(10) is not None: pass          # live events for their filter come first
-        codes = [w.close_code for w in subs]
-        check("A idle subscribers got Close 1001", all(c == 1001 for c in codes), str(codes))
+        got = [w.recv(10) for w in subs]
+        check("A subscribers stay connected and keep getting live events", all(m and m[0] == "EVENT" for m in got) and
+              all(not w.closed for w in subs), str([w.close_code for w in subs]))
     check(f"A restart {rnd + 1}: publishing resumes", until(lambda: len(load.acked) > before + 100, 30, step=0.05))
 load.finish(); done.set()
 for t in ts: t.join(5)
@@ -155,8 +158,8 @@ log = r.logtext()
 check("A listening never refused (publishers)", load.refused == 0, f"refused={load.refused}")
 check("A listening never refused / dropped (probe)", not probe_bad and probe_n[0] > 50, f"{probe_n[0]} probes, bad={probe_bad[:3]}")
 check("A a connect in the gap is answered soon", probe_max[0] < 8, f"max {probe_max[0]:.2f}s")
-check("A every upgraded socket was closed with 1001", load.closes and all(c == 1001 for c in load.closes), f"{len(load.closes)} closes {set(load.closes)}")
-check("A publishers were cut and came back", load.cuts >= 3 and len(load.acked) > 300, f"cuts={load.cuts} acked={len(load.acked)}")
+check("A no upgraded socket was closed", not load.closes, f"{len(load.closes)} closes {set(load.closes)}")
+check("A publishers were never cut", load.cuts == 0 and len(load.acked) > 300, f"cuts={load.cuts} acked={len(load.acked)}")
 check("A the process holding the database is always the relay", holders <= {pid}, f"holders={holders}")
 check("A 3 execs logged", log.count("restart: exec") == 3 and log.count("adopted") == 3, "")
 check("A every OK'd event is stored", stored(r, load.acked) == len(load.acked), f"{len(load.acked)} acked")
@@ -217,7 +220,9 @@ w = WS(r.port); w.req("x", {"kinds": [1]})
 check("D 2 loops now", "io_loops=2" in r.logtext())
 ok = restart(r)
 check("D startup-only io_threads applied by a restart (2 -> 3 loops, fds spread)", ok and "io_loops=3" in r.logtext())
-check("D ... the client was closed with 1001", (w.recv(10), w.close_code)[1] == 1001, str(w.close_code))
+m = w.publish(Key().ev("after 2 -> 3 loops"))
+check("D ... the client stays connected and served", m and m[0] == "OK" and m[2] and w.close_code is None, str(m))
+w.close()
 ws = [WS(r.port) for _ in range(12)]
 good = [x.publish(Key().ev(f"spread {i}")) for i, x in enumerate(ws)]
 check("D every inherited socket is served (12 connections)", all(g and g[0] == "OK" and g[2] for g in good))
@@ -250,9 +255,9 @@ try:
     n = open(logp, "rb").read().count(b"listening on :")
     os.kill(p.pid, signal.SIGUSR2)
     until(lambda: open(logp, "rb").read().count(b"listening on :") > n, 40)
-    while w.recv(10) is not None: pass
-    check("E restart of a socket-activated relay: client closed 1001, same port", w.close_code == 1001 and
-          open(logp, "rb").read().count(b"listening on :") == n + 1)
+    m = w.publish(Key().ev("across the restart"))
+    check("E restart of a socket-activated relay: the client stays connected, same port", m and m[0] == "OK" and m[2] and
+          w.close_code is None and open(logp, "rb").read().count(b"listening on :") == n + 1, str(m))
     w2 = WS(port); m = w2.publish(Key().ev("after")); w2.close()
     check("E ... and served again", m and m[0] == "OK" and m[2], str(m))
 finally:
@@ -263,9 +268,11 @@ finally:
 
 # ------------------------------------------------------------------ F -----
 r = Relay("io_threads = 2\n")
-w = WS(r.port); w.req("x", {"kinds": [1]})                  # never reads: never answers our Close, so the grace period runs
+w = WS(r.port); w.req("x", {"kinds": [1]})
+w.s.sendall(bytes([0x88, 0x82]) + b"\0\0\0\0" + b"\x03\xe8")   # Close, then never closes TCP: closing, so the freeze waits its grace period
+time.sleep(0.2)
 n = listens(r); os.kill(r.p.pid, signal.SIGUSR2)
-until(lambda: "restart: intake stopped" in r.logtext(), 30, step=0.002)
+until(lambda: "restart: freezing" in r.logtext(), 30, step=0.002)
 r.p.send_signal(signal.SIGTERM)
 try: rc = r.p.wait(20)
 except subprocess.TimeoutExpired: rc = None

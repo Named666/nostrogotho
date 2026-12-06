@@ -117,7 +117,8 @@ static void pgo_flags(Cmd *cmd)
 
 #define US THIRD_PARTY_FOLDER"usockets/src/"
 #define NGWS_SOURCES SRC_FOLDER"net/ngws/ngws.c", SRC_FOLDER"net/ngws/ngws_handshake.c", SRC_FOLDER"net/ngws/ngws_frame.c", \
-                     SRC_FOLDER"net/ngws/ngws_send.c", SRC_FOLDER"net/ngws/ngws_tls.c", SRC_FOLDER"net/ws_proto.c"
+                     SRC_FOLDER"net/ngws/ngws_send.c", SRC_FOLDER"net/ngws/ngws_tls.c", \
+                     SRC_FOLDER"net/ngws/ngws_handover.c", SRC_FOLDER"net/ws_proto.c"
 
 #define CORE_SOURCES \
     SRC_FOLDER"core/main.c", SRC_FOLDER"util/ng_config.c", SRC_FOLDER"core/relay_core.c", SRC_FOLDER"core/relay_conn.c", SRC_FOLDER"util/relay_body.c", \

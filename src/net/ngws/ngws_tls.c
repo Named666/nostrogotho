@@ -497,6 +497,51 @@ void nx_tls_free(sockx_t *x) {
     x->tls = NULL;
 }
 
+/* Live restart (ngws_handover.c): the record phase is plain data - per
+ * direction the AEAD, key, IV and sequence number - plus at most one
+ * partial input record. The key schedules are rebuilt from the keys. A
+ * socket still in its handshake is never saved (the BearSSL engine holds
+ * pointers and is not carried over: the freeze lets handshakes finish). */
+static void dir_save(const nx_dir_t *d, nx_wbuf_t *w) {
+    nx_put_u64(w, d->d.seq);
+    unsigned char b[2] = { d->d.aead, d->d.key_len };
+    nx_put(w, b, 2); nx_put(w, d->d.key, sizeof d->d.key); nx_put(w, d->d.iv, sizeof d->d.iv);
+}
+static bool dir_restore(nx_dir_t *d, nx_rbuf_t *r) {
+    memset(d, 0, sizeof *d);
+    d->d.seq = nx_get_u64(r);
+    const unsigned char *b = nx_get(r, 2), *k = nx_get(r, sizeof d->d.key), *iv = nx_get(r, sizeof d->d.iv);
+    if (r->bad) return false;
+    d->d.aead = b[0]; d->d.key_len = b[1];
+    if (!((d->d.aead == NX_AEAD_GCM && (d->d.key_len == 16 || d->d.key_len == 32)) ||
+          (d->d.aead == NX_AEAD_CHAPOL && d->d.key_len == 32))) return false;
+    memcpy(d->d.key, k, sizeof d->d.key); memcpy(d->d.iv, iv, sizeof d->d.iv);
+    dir_init(d);
+    return true;
+}
+
+bool nx_tls_save(sockx_t *x, nx_wbuf_t *w) {
+    nx_tls_t *t = x->tls;
+    if (!t || t->hs || t->notify_sent) return false;
+    dir_save(&t->in, w); dir_save(&t->out, w);
+    nx_put_u32(w, t->ilen); nx_put(w, t->ibuf, t->ilen);
+    return !w->oom;
+}
+
+bool nx_tls_restore(sockx_t *x, nx_rbuf_t *r) {
+    pthread_once(&g_once, pick_impls);
+    nx_tls_t *t = (nx_tls_t *) calloc(1, sizeof *t);
+    if (!t) return false;
+    uint32_t il = 0;
+    const unsigned char *ib = NULL;
+    bool ok = dir_restore(&t->in, r) && dir_restore(&t->out, r);
+    if (ok) { il = nx_get_u32(r); ib = nx_get(r, il); ok = !r->bad && il <= NX_TLS_MAX_RECORD; }
+    if (ok && il) ok = ibuf_put(t, ib, il, NX_TLS_MAX_RECORD);
+    if (!ok) { free(t->ibuf); memset(t, 0, sizeof *t); free(t); return false; }
+    x->tls = t;
+    return true;
+}
+
 /* Header check: type, version, length. 0 = bad. */
 static size_t rec_len(const unsigned char *h) {
     if (h[0] < 20 || h[0] > 23 || h[1] != 3 || h[2] != 3) return 0;

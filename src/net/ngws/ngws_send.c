@@ -199,6 +199,8 @@ static bool backlog_append(sockx_t *x, const void *p, size_t n) {
     return true;
 }
 
+bool nx_backlog_restore(sockx_t *x, const void *p, size_t n) { return backlog_append(x, p, n); }
+
 void nx_out_release(sockx_t *x) {
     if (!nx_io_private(x)) return;
     if (x->io->ocap) {

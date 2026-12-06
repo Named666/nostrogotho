@@ -94,7 +94,7 @@ bool ngws_paused(ngws_socket_t *ws) { return X((struct us_socket_t *) ws)->ppos 
 void ngws_resume(ngws_socket_t *ws) {
     struct us_socket_t *s = (struct us_socket_t *) ws;
     sockx_t *x = X(s);
-    if (!x->ppos) return;
+    if (!x->ppos || LOOP(x)->frozen) return;      /* frozen for a live restart: stays paused */
     paused_del(x);
     if (x->state != ST_WS || us_socket_is_closed(0, s)) return;
     struct us_poll_t *p = (struct us_poll_t *) s;
@@ -141,6 +141,8 @@ void nx_plain_input(sockx_t *x, unsigned char *data, size_t length) {
         memcpy(x->io->rbuf + x->io->rlen, data, length); x->io->rlen += (uint32_t) length;
         long used = nx_handle_http(x, (const char *) x->io->rbuf, x->io->rlen);
         if (used > 0 && !us_socket_is_closed(0, s) && x->state == ST_WS) {
+            if (LOOP(x)->frozen) nx_freeze_sock(x);  /* upgraded during a live restart's freeze */
+            if (us_socket_is_closed(0, s)) return;
             size_t rest = x->io->rlen - (size_t) used;
             unsigned char *hb = x->io->rbuf;
             x->io->rbuf = NULL; x->io->rlen = x->io->rcap = 0;
@@ -286,6 +288,7 @@ static void loop_post(struct us_loop_t *ul) {
     l->n_defer = 0;
     nx_loop_trim(l, busy);
     if (l->grace && !l->ctx->head_sockets) grace_done(l);     /* everyone answered: no need to wait */
+    if (l->frozen && !l->settled) nx_loop_freeze_check(l);
 }
 
 /* Stop (the loop thread): close the listeners (a handover stop first keeps a
@@ -301,9 +304,7 @@ static void grace_cb(struct us_timer_t *t) {
     us_socket_context_close(0, l->ctx);
     grace_done(l);
 }
-static void loop_stop_listening(ngws_loop_t *l) {
-    if (!l->ctx || l->ctx_closed) return;
-    l->ctx_closed = true;
+void nx_close_listeners(ngws_loop_t *l) {
     ngws_server_t *srv = l->srv;
     const bool keep = ng_atomic_load(&srv->handover);
     for (int i = 0; i < l->n_ls; i++) {
@@ -315,6 +316,12 @@ static void loop_stop_listening(ngws_loop_t *l) {
         us_listen_socket_close(0, l->ls[i]);
     }
     free(l->ls); l->ls = NULL; l->n_ls = 0;
+}
+static void loop_stop_listening(ngws_loop_t *l) {
+    if (!l->ctx || l->ctx_closed) return;
+    l->ctx_closed = true;
+    ngws_server_t *srv = l->srv;
+    nx_close_listeners(l);
     unsigned n = 0;
     for (struct us_socket_t *s = l->ctx->head_sockets, *next; s; s = next, n++) {
         next = s->next;
@@ -337,6 +344,7 @@ static void wakeup_cb(struct us_loop_t *ul) {
     l->head = l->tail = NULL;
     pthread_mutex_unlock(&l->mu);
     while (t) { ngws_task_t *n = t->next; t->run(t, l); t = n; }
+    if (ng_atomic_load(&l->srv->freezing) && !l->frozen) nx_loop_freeze(l);
     if (ng_atomic_load(&l->srv->stopping)) loop_stop_listening(l);
 }
 
@@ -362,6 +370,8 @@ static void *loop_thread(void *arg) {
      * first listeners already accept) skipped them in ngws_server_stop:
      * stopping was stored before it read the not-yet-set loop pointer, so it
      * is visible here. Without this check those loops never exited. */
+    if (l->srv->restore_ok) nx_loop_restore(l);   /* live restart: the previous image's WebSockets */
+    if (ng_atomic_load(&l->srv->freezing)) nx_loop_freeze(l);
     if (ng_atomic_load(&l->srv->stopping)) loop_stop_listening(l);
     us_loop_run(l->loop);
     if (l->srv->cfg.on_loop_stop) l->srv->cfg.on_loop_stop(l);
@@ -566,6 +576,7 @@ bool ngws_server_run(ngws_server_t *srv) {
         }
     }
     if (hold >= 0) close(hold);                      /* the loops hold the port now */
+    srv->restore_ok = nx_handover_check(srv);
     if (srv->cfg.on_listen) srv->cfg.on_listen(srv->cfg.port);
     for (int i = 0; i < srv->n_loops; i++) pthread_create(&srv->loops[i].th, NULL, loop_thread, &srv->loops[i]);
     /* Loop threads were created with the caller's mask; from now on the

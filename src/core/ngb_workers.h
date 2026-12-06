@@ -39,8 +39,11 @@ int ngb_workers_count(void);
 /* Milliseconds since the query threads last had a stored-phase query queued
  * or running (0 while one is; any thread). */
 long long ngb_queries_quiet_ms(void);
-/* Wake every worker, let it finish queued jobs, join it. */
+/* Wake every worker, let it finish queued jobs, join it (once). */
 void ngb_workers_stop(void);
+/* No job queued or running on any worker and no query on a query thread
+ * (any thread; a snapshot: callers stop the producers first). */
+bool ngb_workers_idle(void);
 
 /* --- I/O loop thread only ------------------------------------------------ */
 /* Queue on_open for c (takes a connection reference on success). */
@@ -48,6 +51,10 @@ bool ngb_queue_open(ng_conn_t *c);
 /* Queue a copy of msg[0..len) (NUL-terminated for the core). Takes a
  * reference and increments c->pending on success. */
 bool ngb_queue_message(ng_conn_t *c, const char *msg, size_t len);
+/* Live restart, the next image: queue relay_core_on_restore with a copy of
+ * the connection's saved state (instead of ngb_queue_open; takes a
+ * reference). */
+bool ngb_queue_restore(ng_conn_t *c, const void *state, size_t len);
 /* Queue on_close; inherits the socket's reference (released by the worker).
  * On allocation failure the reference is dropped here. */
 void ngb_queue_close(ng_conn_t *c);

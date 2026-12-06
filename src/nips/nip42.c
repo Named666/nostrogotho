@@ -125,6 +125,7 @@ const char *nip42_authenticate(relay_conn_t *connection, const event_t *event,
  *
  * Participates in the relay lifecycle via the plugin hooks:
  *   - on_connect / on_disconnect: challenge state per connection
+ *   - conn_save / conn_restore: that state across a live restart
  *   - on_message: consumes ["AUTH", <signed event>] messages
  *   - accept_publish: enforces the "-" (auth-required) tag policy
  * The relay URL (for the "relay" tag check) is relay_url of the running
@@ -268,6 +269,26 @@ static void nip42_plugin_on_disconnect(relay_conn_t *connection, void *ctx) {
     nip42_close(connection);
 }
 
+/* Live restart: the open challenge and the authenticated pubkey. */
+static size_t nip42_plugin_conn_save(relay_conn_t *connection, unsigned char *buf, size_t cap, void *ctx) {
+    (void) ctx;
+    nip42_client_t *client = find_client(connection);
+    if (!client || cap < sizeof(*client)) return 0;
+    memcpy(buf, client, sizeof(*client));
+    return sizeof(*client);
+}
+
+static void nip42_plugin_conn_restore(relay_conn_t *connection, const unsigned char *data, size_t len, void *ctx) {
+    (void) ctx;
+    if (len != sizeof(nip42_client_t) || find_client(connection)) return;
+    nip42_client_t *client = malloc(sizeof(*client));
+    if (!client) return;                        /* the client authenticates again */
+    memcpy(client, data, sizeof(*client));
+    client->challenge[sizeof(client->challenge) - 1] = '\0';
+    client->pubkey[sizeof(client->pubkey) - 1] = '\0';
+    if (!relay_conn_set_slot(connection, nip42_slot, client)) free(client);
+}
+
 static bool nip42_plugin_personalized(relay_conn_t *connection, void *ctx) {
     (void) ctx;
     return nip42_authenticated_pubkey(connection) != NULL;
@@ -278,6 +299,8 @@ static nip_plugin_t nip42_plugin = {
     .personalized = nip42_plugin_personalized,
     .on_connect = nip42_plugin_on_connect,
     .on_disconnect = nip42_plugin_on_disconnect,
+    .conn_save = nip42_plugin_conn_save,
+    .conn_restore = nip42_plugin_conn_restore,
     .on_message = nip42_plugin_on_message,
     .accept_publish = nip42_plugin_accept_publish,
 };

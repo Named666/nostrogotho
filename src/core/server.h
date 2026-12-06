@@ -15,12 +15,16 @@ bool server_run(int port);
 /* Request that a running relay event loop exits. */
 void server_stop(void);
 
-/* Zero-downtime restart (docs/DEPLOYMENT.md). server_stop_for_restart stops
- * like server_stop but keeps the listening sockets open (false: already
- * stopping or not running). After server_run returned from it,
- * server_handover_env puts those sockets in the environment (NG_LISTEN_PID /
- * NG_LISTEN_FDS) for the next image; the caller then execs. server_run adopts
- * such sockets (or systemd's LISTEN_FDS) instead of binding. */
+/* Zero-downtime restart (docs/DEPLOYMENT.md, docs/TLS.md "Live handover").
+ * server_stop_for_restart (the restart watcher's thread; blocks for the
+ * drain, a few ms to stop_grace_ms) freezes the connections, stops the
+ * threads in order (the writer's last commits and OKs included) and has
+ * the loops save every WebSocket and exit, keeping the listening sockets
+ * and the connections open (false: already stopping or not running).
+ * After server_run returned from it, server_handover_env puts both in the
+ * environment (NG_LISTEN_PID / NG_LISTEN_FDS, NG_HANDOVER_FD) for the next
+ * image; the caller then execs. server_run adopts such sockets (or
+ * systemd's LISTEN_FDS) instead of binding, and restores the connections. */
 bool server_stop_for_restart(void);
 bool server_handover_env(void);
 

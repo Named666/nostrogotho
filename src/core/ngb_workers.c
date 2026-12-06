@@ -21,7 +21,7 @@
 #include "relay_core.h"
 #include "relay_wire.h"
 
-enum { J_OPEN, J_MSG, J_CLOSE, J_BSET, J_QDONE };
+enum { J_OPEN, J_MSG, J_CLOSE, J_BSET, J_QDONE, J_RESTORE };
 
 /* One committed batch's broadcasts, shared by every worker (one job per
  * worker per batch); the last worker to finish frees it. */
@@ -35,7 +35,7 @@ typedef struct job {
     relay_query_t *query;       /* J_QDONE (and while on the query queue) */
     uint64_t t_ns;              /* J_MSG: arrival (monotonic ns); on the query queue: fair-queuing tag */
     size_t len;
-    char payload[];             /* J_MSG: NUL-terminated message */
+    char payload[];             /* J_MSG: NUL-terminated message; J_RESTORE: saved state */
 } job_t;
 
 typedef struct {
@@ -62,6 +62,8 @@ static worker_t workers[RELAY_MAX_SHARDS];
 static int n_workers;
 static bool batch_verify = true;
 static ng_atomic_bool stopping;
+static bool joined;                 /* ngb_workers_stop ran */
+static ng_atomic_int q_inflight;    /* queries offloaded and their J_QDONE not run yet */
 static ng_atomic_ullong stat_preverified;
 static loop_ctx_t loop_ctx[NG_MAX_IO_LOOPS];
 static void (*drained_hook)(int w);
@@ -128,6 +130,21 @@ bool ngb_queue_open(ng_conn_t *c) {
     relay_conn_retain(&c->base);
     loop_queue_job(ngb_conn_loop(c), c->base.shard, j);
     return true;
+}
+
+bool ngb_queue_restore(ng_conn_t *c, const void *state, size_t len) {
+    job_t *j = job_new(J_RESTORE, c, len);
+    if (!j) return false;
+    memcpy(j->payload, state, len); j->len = len;
+    relay_conn_retain(&c->base);
+    loop_queue_job(ngb_conn_loop(c), c->base.shard, j);
+    return true;
+}
+
+bool ngb_workers_idle(void) {
+    for (int w = 0; w < n_workers; w++)
+        if (ng_atomic_load(&workers[w].qbytes)) return false;
+    return ng_atomic_load(&q_inflight) == 0;
 }
 
 bool ngb_queue_message(ng_conn_t *c, const char *msg, size_t len) {
@@ -329,6 +346,7 @@ static bool query_offload(relay_conn_t *rc, relay_query_t *q) {
     c->q->parked = true;
     heap_push(hq, j);
     ng_atomic_fetch_add_explicit(&q_busy, 1, NG_MO_RELAXED);
+    ng_atomic_fetch_add(&q_inflight, 1);
     pthread_mutex_unlock(&qpool.mu);
     pthread_cond_broadcast(&qpool.cv);         /* a light job must not wake only a heavy-only waiter, or vice versa */
     return true;
@@ -410,7 +428,8 @@ static bool run_job(worker_t *wk, job_t *j) {
         ng_atomic_fetch_sub_explicit(&j->conn->pending, 1, NG_MO_RELAXED);
         ngb_unref_later(rc); break;
     case J_CLOSE: if (rc->core_open) relay_core_on_close(rc); ngb_unref_later(rc); break;
-    case J_QDONE: query_done(wk, j->conn, j->query); ngb_unref_later(rc); break;
+    case J_QDONE: query_done(wk, j->conn, j->query); ng_atomic_fetch_sub(&q_inflight, 1); ngb_unref_later(rc); break;
+    case J_RESTORE: relay_core_on_restore(rc, (const unsigned char *) j->payload, j->len); ngb_unref_later(rc); break;
     case J_BSET:
         for (int i = 0; i < j->bset->n; i++) {
             relay_core_broadcast_shard(wk->idx, j->bset->b[i]);
@@ -496,6 +515,8 @@ int ngb_workers_start(int n, bool bv) {
 }
 
 void ngb_workers_stop(void) {
+    if (joined) return;
+    joined = true;
     /* query threads first: they drain their queue and hand every J_QDONE
      * to a worker, which still runs it below */
     pthread_mutex_lock(&qpool.mu);

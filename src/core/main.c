@@ -212,7 +212,7 @@ static void restart_begin(void) {
         fprintf(stderr, "restart: not running or already stopping\n");
         return;
     }
-    fprintf(stderr, "restart: intake stopped, closing clients (1001), committing, then exec\n");
+    fprintf(stderr, "restart: connections handed over, committed, exec next\n");
 }
 
 /* One reload (the watcher thread): an invalid file or policy is rejected

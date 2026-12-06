@@ -31,6 +31,14 @@
  *
  * Shutdown order: loops stop (ngws_server_run returns) -> writer and
  * checkpointer drain and stop -> workers drain and stop -> core shutdown.
+ *
+ * Live restart (SIGUSR2, docs/TLS.md "Live handover"): the loops freeze
+ * (no accepting, no reading WebSockets) -> intake threads stop -> the
+ * workers go idle -> writer stops (last commits and OKs) -> workers stop
+ * (last broadcasts) -> the loops save every WebSocket and exit -> the
+ * database closes -> exec with the saved state in a memfd
+ * (NG_HANDOVER_FD). The next image restores the sockets before serving.
+ * One writer at every moment: the old one has stopped before the exec.
  * ============================================================================ */
 #include "platform/ng_platform.h"
 #include <pthread.h>
@@ -42,6 +50,12 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <errno.h>
+#include <fcntl.h>
+#ifdef __linux__
+#include <sys/mman.h>
+#endif
+#include <time.h>
 
 #include "ng_config.h"
 #include "ngb_conn.h"
@@ -296,14 +310,20 @@ static void sweep_ips(void) {                     /* any thread */
         }
 }
 
-static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
+static ng_conn_t *conn_new(ngws_socket_t *ws) {
     ng_conn_t *c = (ng_conn_t *) calloc(1, sizeof(*c));
-    if (!c) { ngws_terminate(ws); return; }
+    if (!c) return NULL;
     c->base.ops = &ngb_conn_ops;
     c->base.shard = (uint16_t) (ng_atomic_fetch_add(&next_conn_id, 1ULL) % (unsigned long long) n_shards);
     ng_atomic_init(&c->base.refs, 1);            /* held by the socket */
     c->base.lidx = (uint8_t) ngws_loop_index(ngws_socket_loop(ws));
     c->ws = ws;
+    return c;
+}
+
+static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
+    ng_conn_t *c = conn_new(ws);
+    if (!c) { ngws_terminate(ws); return; }
     char tcp_peer[64], peer[64];
     ngws_remote_address(ws, tcp_peer, sizeof(tcp_peer));
     /* Behind a trusted reverse proxy: the forwarded client address, so
@@ -317,6 +337,35 @@ static void on_open(ngws_socket_t *ws, const ngws_http_req_t *req) {
         ngws_send(ws, notice, sizeof(notice) - 1, NGWS_OP_TEXT);
         ngws_close(ws, 1011, "server unavailable");
     }
+}
+
+/* Live restart: the client's address (as resolved at its upgrade, the
+ * forwarded one behind a proxy) and the protocol state. */
+static bool on_save(ngws_socket_t *ws, unsigned char **buf, size_t *len, size_t *cap) {
+    ng_conn_t *c = *(ng_conn_t **) ngws_user(ws);
+    if (!c || !c->base.core_open || ng_atomic_load(&c->base.closed)) return false;
+    unsigned char h[17];
+    h[0] = c->base.ip_len; memcpy(h + 1, c->base.ip, 16);
+    if (*len + sizeof h > *cap) {
+        size_t nc = *cap ? *cap * 2 : 4096;
+        while (nc < *len + sizeof h) nc *= 2;
+        unsigned char *nb = (unsigned char *) realloc(*buf, nc);
+        if (!nb) return false;
+        *buf = nb; *cap = nc;
+    }
+    memcpy(*buf + *len, h, sizeof h); *len += sizeof h;
+    return relay_core_conn_save(&c->base, buf, len, cap);
+}
+
+static bool on_restore(ngws_socket_t *ws, const void *data, size_t len) {
+    const unsigned char *d = (const unsigned char *) data;
+    ng_conn_t *c = len >= 17 && d[0] <= 16 ? conn_new(ws) : NULL;
+    if (!c) return false;
+    c->base.ip_len = d[0]; memcpy(c->base.ip, d + 1, 16);
+    *(ng_conn_t **) ngws_user(ws) = c;
+    if (!ngb_queue_restore(c, d + 17, len - 17)) { *(ng_conn_t **) ngws_user(ws) = NULL; free(c); return false; }
+    ng_atomic_fetch_add(&stat_open_conns, 1);
+    return true;
 }
 
 static void on_drain(ngws_socket_t *ws) {
@@ -467,6 +516,33 @@ static int inherit_from_env(void) {
     return n;
 }
 
+/* Live restart: the previous image's saved connections (NG_HANDOVER_FD, a
+ * memfd; only with NG_LISTEN_PID naming this process). malloc'd, or NULL. */
+static unsigned char *handover_from_env(size_t *len) {
+    *len = 0;
+    const char *e = getenv("NG_HANDOVER_FD"), *pid = getenv("NG_LISTEN_PID");
+    unsigned char *buf = NULL;
+    if (e && pid && atol(pid) == (long) getpid()) {
+        int fd = atoi(e);
+        size_t cap = 0;
+        for (;;) {
+            if (*len + 65536 > cap) {
+                unsigned char *nb = (unsigned char *) realloc(buf, cap = cap ? cap * 2 : 1 << 20);
+                if (!nb) { free(buf); buf = NULL; *len = 0; break; }
+                buf = nb;
+            }
+            ssize_t r = read(fd, buf + *len, cap - *len);
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            *len += (size_t) r;
+        }
+        if (fd > 2) close(fd);
+    }
+    unsetenv("NG_HANDOVER_FD");
+    if (buf && !*len) { free(buf); buf = NULL; }
+    return buf;
+}
+
 /* ------------------------------------------------------------------ TLS --
  * The relay serves wss:// and https:// itself when tls_cert_file and
  * tls_key_file are set (ngws_tls.c); a connection's first byte picks TLS
@@ -497,6 +573,12 @@ void server_tls_reload(const ng_config_t *c) {
     else fprintf(stderr, "tls: not configured any more, new connections are plain only\n");
     ngws_server_set_tls(s, t);
 }
+
+static unsigned char *handover_buf;               /* the previous image's connections */
+/* The thread stops run once, in order, by one thread at a time: a live
+ * restart runs them on the watcher thread while the loops still serve; a
+ * SIGTERM meanwhile ends ngws_server_run, whose own stops then wait here. */
+static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
 
 bool server_run(int port) {
     if (!relay_core_storage() || port < 0 || port > 65535) return false;
@@ -543,8 +625,10 @@ bool server_run(int port) {
         cfg.on_open = on_open; cfg.on_message = on_message; cfg.on_close = on_close; cfg.on_drain = on_drain;
         cfg.on_http = on_http;
         cfg.on_listen = on_listen;
+        cfg.restore = handover_buf = handover_from_env(&cfg.restore_len);   /* before inherit_from_env clears NG_LISTEN_PID */
         cfg.n_inherit = inherit_from_env(); cfg.inherit_fds = inherited_fds;
         cfg.stop_grace_ms = (unsigned) env_int("NG_STOP_GRACE_MS", 1000);   /* clients get this long to answer Close(1001) */
+        cfg.on_save = on_save; cfg.on_restore = on_restore;
         ngws_server_t *created = ngws_server_create(&cfg);
         if (created && tls) {
             fprintf(stderr, "tls: serving wss:// and https:// (%s), plain ws:// on the same port\n", ngws_tls_creds_describe(tls));
@@ -559,14 +643,17 @@ bool server_run(int port) {
         if (srv && ok && segment_import_requested() && !segment_import_begin()) ok = false;   /* --segment-import */
         listen_info.loops = n_loops; listen_info.backlog = ngws_listen_backlog(&cfg);
         ok = ok && srv && ngws_server_run(srv);
+        free(handover_buf); handover_buf = NULL;
     }
 
+    pthread_mutex_lock(&stop_mu);
     nip_plugins_stop();         /* before the writer: its last job still completes */
-    segment_import_stop();      /* like acquire: before the workers and writer stop */
+    segment_import_stop();      /* like acquire: before the workers and writer stop (no-ops after a live restart stopped them) */
     acquire_stop();             /* its last EVENTs still reach the workers and writer */
     projector_stop();
     ngb_writer_stop();          /* still hands broadcasts to the workers */
     ngb_workers_stop();
+    pthread_mutex_unlock(&stop_mu);
     if (srv) {
         ngws_stats_t ns; ngws_server_stats(srv, &ns);
         fprintf(stderr, "overload: shed_inline=%llu shed_admission=%llu shed_writer_full=%llu "
@@ -591,14 +678,56 @@ void server_stop(void) {
     if (srv) ngws_server_stop(srv);
 }
 
+static void sleep_ms(long ms) { struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L }; nanosleep(&ts, NULL); }
+
+/* Live restart, the restart watcher's thread (header comment). Every step
+ * is bounded; after a bound the next step runs anyway (a step that cannot
+ * finish loses at most the connections it holds, never a commit). */
 bool server_stop_for_restart(void) {
     ngws_server_t *s = __atomic_load_n(&srv, __ATOMIC_ACQUIRE);
-    return s && ngws_server_stop_handover(s);
+    if (!s || !ngws_server_freeze(s)) return false;
+    pthread_mutex_lock(&stop_mu);
+    long grace = env_int("NG_STOP_GRACE_MS", 1000);
+    fprintf(stderr, "restart: freezing connections (handshakes and HTTP get %ld ms)\n", grace);
+    for (long t = 0; !ngws_server_frozen(s) && t < grace + 2000; t += 2) sleep_ms(2);
+    nip_plugins_stop();         /* the NIP-05 verifier: its last writer job still completes */
+    segment_import_stop();
+    acquire_stop();
+    projector_stop();
+    long waited = 0;
+    for (; !ngb_workers_idle() && waited < 10000; waited++) sleep_ms(1);
+    if (waited >= 10000) fprintf(stderr, "restart: workers still busy after 10 s, stopping them anyway\n");
+    ngb_writer_stop();          /* last commits and their OKs; broadcasts to the workers */
+    ngb_workers_stop();         /* last broadcasts to the loops */
+    ngws_server_handover(s);    /* the loops save their sockets and exit */
+    pthread_mutex_unlock(&stop_mu);
+    return true;
 }
 
 bool server_handover_env(void) {
     int fds[NG_MAX_IO_LOOPS], n = srv ? ngws_server_listeners(srv, fds, NG_MAX_IO_LOOPS) : 0;
     if (n <= 0) return false;
+    size_t hl = 0;
+    const unsigned char *hd = (const unsigned char *) ngws_server_handover_data(srv, &hl);
+#ifdef __linux__
+    if (hd) {
+        int mfd = (int) memfd_create("ng-handover", 0);  /* not close-on-exec */
+        size_t at = 0;
+        while (mfd >= 0 && at < hl) {
+            ssize_t w = write(mfd, hd + at, hl - at);
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { close(mfd); mfd = -1; break; }
+            at += (size_t) w;
+        }
+        char v[16];
+        if (mfd >= 0 && lseek(mfd, 0, SEEK_SET) == 0) {
+            snprintf(v, sizeof v, "%d", mfd);
+            setenv("NG_HANDOVER_FD", v, 1);
+        } else fprintf(stderr, "restart: could not write the connection state, its clients reconnect\n");
+    }
+#else
+    (void) hd;
+#endif
     char list[NG_MAX_IO_LOOPS * 6 + 1], pid[24];
     size_t at = 0;
     for (int i = 0; i < n; i++) at += (size_t) snprintf(list + at, sizeof list - at, "%s%d", i ? "," : "", fds[i]);

@@ -73,6 +73,7 @@ typedef struct subscription {
     struct held_ev { relay_body_t *body; int64_t seq; } *held;
     uint32_t n_held, cap_held;
     uint8_t pending, held_over;
+    char *req; uint32_t req_len;                  /* ["REQ",id,filters...] as received: a live restart resubscribes with it */
     struct subscription *shard_prev, *shard_next; /* shard-wide list */
     struct subscription *conn_next;               /* per-connection list */
 } subscription_t;
@@ -434,7 +435,7 @@ static void subscription_free(subscription_t *s) {
     for (uint32_t i = 0; i < s->n_held; i++) relay_body_release(s->held[i].body);
     free(s->held);
     for (size_t i = 0; i < s->filters_count; i++) filter_release(&s->filters[i]);
-    free(s->filters); free(s->id); free(s->id_json); free(s->entries); free(s);
+    free(s->filters); free(s->id); free(s->id_json); free(s->entries); free(s->req); free(s);
 }
 
 static void shard_unlink(int shard, subscription_t *s) {
@@ -981,24 +982,51 @@ static void release_filters(filter_t *filters, size_t n) {
     free(filters);
 }
 
+/* ["REQ",<id_json>,<values[2..count) as JSON text>] (malloc'd, NUL-terminated). */
+static char *req_text(const char *id_json, size_t id_len, const json_value_t *values, size_t count, uint32_t *out_len) {
+    size_t n = 8 + id_len;
+    for (size_t i = 2; i < count; i++) {
+        if (values[i].type != JSON_TYPE_OBJECT && values[i].type != JSON_TYPE_ARRAY) return NULL;
+        n += strlen(values[i].value.string_val) + 1;
+    }
+    if (n > UINT32_MAX) return NULL;
+    char *t = (char *) malloc(n + 1);
+    if (!t) return NULL;
+    size_t at = 0;
+    memcpy(t, "[\"REQ\",", 7); at = 7;
+    memcpy(t + at, id_json, id_len); at += id_len;
+    for (size_t i = 2; i < count; i++) {
+        size_t l = strlen(values[i].value.string_val);
+        t[at++] = ',';
+        memcpy(t + at, values[i].value.string_val, l); at += l;
+    }
+    t[at++] = ']'; t[at] = '\0';
+    *out_len = (uint32_t) at;
+    return t;
+}
+
+/* restore: a subscription of a connection carried over a live restart
+ * (relay_core_on_restore): its stored phase and EOSE were already sent, so
+ * it is only registered for live events; the rate limit and admission do
+ * not apply (the policy checks of the running config still do). */
 static void query_start(relay_query_t *rq);
 static ng_atomic_ullong ctr_req, ctr_count;
-static void handle_req(relay_conn_t *connection, json_value_t *values, size_t count, bool do_count) {
-    ng_atomic_fetch_add_explicit(do_count ? &ctr_count : &ctr_req, 1, NG_MO_RELAXED);
+static void handle_req(relay_conn_t *connection, json_value_t *values, size_t count, bool do_count, bool restore) {
+    if (!restore) ng_atomic_fetch_add_explicit(do_count ? &ctr_count : &ctr_req, 1, NG_MO_RELAXED);
     const char *sub = json_array_get_string(values, count, 1);
     filter_t *filters = NULL;
     size_t filter_count = 0;
     if (!sub || !*sub || strlen(sub) > (size_t) ng_lim()->max_subid_length) {
         nip_plugin_send_status(connection, "CLOSED", sub, false, "invalid: subscription id must be 1 to max_subid_length characters"); return;
     }
-    if (!ip_allow(connection, RL_REQ_IP)) {
+    if (!restore && !ip_allow(connection, RL_REQ_IP)) {
         nip_plugin_send_status(connection, "CLOSED", sub, false, "rate-limited: too many requests from your IP, slow down");
         return;
     }
     const char *bad = count < 3 ? "invalid: no filters" : collect_filters(values, count, &filters, &filter_count);
     if (bad) { nip_plugin_send_status(connection, "CLOSED", sub, false, bad); return; }
     const char *why = NULL;
-    if (admission && !admission(connection, RELAY_ADMIT_REQ, &why)) {
+    if (!restore && admission && !admission(connection, RELAY_ADMIT_REQ, &why)) {
         release_filters(filters, filter_count);
         nip_plugin_send_status(connection, "CLOSED", sub, false, why); return;
     }
@@ -1042,8 +1070,9 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
         }
         json_builder_free(&jb);
     }
-    if (!s->id_json) {
-        free(s->id); free(s); release_filters(filters, filter_count);
+    if (s->id_json) s->req = req_text(s->id_json, s->id_json_len, values, count, &s->req_len);
+    if (!s->req) {
+        free(s->id_json); free(s->id); free(s); release_filters(filters, filter_count);
         nip_plugin_send_status(connection, "CLOSED", sub, false, "error: server unavailable"); return;
     }
     int shard = connection->shard;
@@ -1055,6 +1084,7 @@ static void handle_req(relay_conn_t *connection, json_value_t *values, size_t co
     s->shard_next = shard_subs[shard];
     if (s->shard_next) s->shard_next->shard_prev = s;
     shard_subs[shard] = s;
+    if (restore) return;                         /* live only */
     relay_query_t *rq = (relay_query_t *) calloc(1, sizeof(*rq));
     if (!rq) {
         remove_subscriptions(connection, sub);
@@ -1312,8 +1342,8 @@ void relay_core_on_message(relay_conn_t *connection, char *payload, size_t len) 
     }
     if (!consumed) {
         if (!method || count < 2) nip_plugin_send_status(connection, "NOTICE", NULL, false, "error: invalid request");
-        else if (strcmp(method, "REQ") == 0) handle_req(connection, values, count, false);
-        else if (strcmp(method, "COUNT") == 0) handle_req(connection, values, count, true);
+        else if (strcmp(method, "REQ") == 0) handle_req(connection, values, count, false, false);
+        else if (strcmp(method, "COUNT") == 0) handle_req(connection, values, count, true, false);
         else if (strcmp(method, "CLOSE") == 0) { const char *sub = json_array_get_string(values, count, 1); if (sub) remove_subscriptions(connection, sub); }
         else if (strcmp(method, "EVENT") == 0) handle_event(connection, values, count);
         else nip_plugin_send_status(connection, "NOTICE", NULL, false, "error: invalid request");
@@ -1329,6 +1359,115 @@ void relay_core_on_open(relay_conn_t *connection) {
         if (plugin->on_connect) plugin->on_connect(connection, plugin->ctx);
     }
     /* After on_connect so every plugin sees the usual connect/disconnect pair. */
+    if (rl_ip_banned(connection->ip, connection->ip_len) || relay_core_ip_blocked(connection->ip, connection->ip_len)) {
+        nip_plugin_send_status(connection, "NOTICE", NULL, false, "blocked: your IP is banned from this relay");
+        relay_conn_close(connection);
+    }
+}
+
+/* ---- live restart (docs/TLS.md, "Live handover") ----------------------
+ * A connection's protocol state as bytes, all little-endian:
+ *   u16 n_plugins, then per plugin: u8 name_len, name, u16 len, bytes
+ *   u32 n_subs, then per subscription: u32 len, the REQ text
+ * Rate-limit buckets are per process and start over. */
+typedef struct { unsigned char **p; size_t *len, *cap; bool ok; } wbuf_t;
+static void wput(wbuf_t *w, const void *d, size_t n) {
+    if (!w->ok) return;
+    if (*w->len + n > *w->cap) {
+        size_t nc = *w->cap ? *w->cap : 256;
+        while (nc < *w->len + n) nc *= 2;
+        unsigned char *np = (unsigned char *) realloc(*w->p, nc);
+        if (!np) { w->ok = false; return; }
+        *w->p = np; *w->cap = nc;
+    }
+    memcpy(*w->p + *w->len, d, n); *w->len += n;
+}
+static void wput_u(wbuf_t *w, uint32_t v, int bytes) {
+    unsigned char b[4];
+    for (int i = 0; i < bytes; i++) b[i] = (unsigned char) (v >> (8 * i));
+    wput(w, b, (size_t) bytes);
+}
+typedef struct { const unsigned char *p; size_t n; bool ok; } rbuf_t;
+static uint32_t rget_u(rbuf_t *r, int bytes) {
+    uint32_t v = 0;
+    if (!r->ok || r->n < (size_t) bytes) { r->ok = false; return 0; }
+    for (int i = 0; i < bytes; i++) v |= (uint32_t) r->p[i] << (8 * i);
+    r->p += bytes; r->n -= (size_t) bytes;
+    return v;
+}
+static const unsigned char *rget(rbuf_t *r, size_t n) {
+    if (!r->ok || r->n < n) { r->ok = false; return NULL; }
+    const unsigned char *d = r->p;
+    r->p += n; r->n -= n;
+    return d;
+}
+
+bool relay_core_conn_save(relay_conn_t *connection, unsigned char **buf, size_t *len, size_t *cap) {
+    wbuf_t w = { buf, len, cap, true };
+    unsigned char blob[NIP_PLUGIN_SAVE_MAX];
+    size_t at = *len;
+    uint32_t np = 0, ns = 0;
+    wput_u(&w, 0, 2);
+    for (nip_plugin_t *plugin = nip_plugins(); connection->core_open && plugin; plugin = plugin->next) {
+        size_t n = plugin->conn_save ? plugin->conn_save(connection, blob, sizeof blob, plugin->ctx) : 0;
+        size_t nl = strlen(plugin->name);
+        if (!n || n > sizeof blob || nl > 255) continue;
+        wput_u(&w, (uint32_t) nl, 1); wput(&w, plugin->name, nl);
+        wput_u(&w, (uint32_t) n, 2); wput(&w, blob, n);
+        np++;
+    }
+    size_t at_subs = *len;
+    wput_u(&w, 0, 4);
+    for (subscription_t *s = connection->core_open ? (subscription_t *) connection->subs : NULL; s; s = s->conn_next) {
+        if (!s->req) continue;
+        wput_u(&w, s->req_len, 4); wput(&w, s->req, s->req_len);
+        ns++;
+    }
+    if (!w.ok) return false;
+    (*buf)[at] = (unsigned char) np; (*buf)[at + 1] = (unsigned char) (np >> 8);
+    for (int i = 0; i < 4; i++) (*buf)[at_subs + (size_t) i] = (unsigned char) (ns >> (8 * i));
+    return true;
+}
+
+void relay_core_on_restore(relay_conn_t *connection, const unsigned char *data, size_t len) {
+    connection->subs = NULL;
+    connection->core_open = 1;
+    log_message(connection, "client restored (live restart)");
+    rbuf_t r = { data, len, true };
+    uint32_t np = rget_u(&r, 2);
+    for (uint32_t i = 0; r.ok && i < np; i++) {
+        uint32_t nl = rget_u(&r, 1);
+        const unsigned char *name = rget(&r, nl);
+        uint32_t n = rget_u(&r, 2);
+        const unsigned char *d = rget(&r, n);
+        if (!r.ok) break;
+        for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+            if (plugin->conn_restore && strlen(plugin->name) == nl && memcmp(plugin->name, name, nl) == 0)
+                plugin->conn_restore(connection, d, n, plugin->ctx);
+    }
+    uint32_t ns = rget_u(&r, 4);
+    /* the connection list is newest first: restore oldest first, same order */
+    const unsigned char **reqs = ns && ns <= 65536 ? (const unsigned char **) calloc(ns, sizeof(*reqs)) : NULL;
+    uint32_t *lens = reqs ? (uint32_t *) calloc(ns, sizeof(*lens)) : NULL;
+    uint32_t got = 0;
+    for (uint32_t i = 0; r.ok && lens && i < ns; i++) {
+        lens[got] = rget_u(&r, 4);
+        reqs[got] = rget(&r, lens[got]);
+        if (r.ok) got++;
+    }
+    for (uint32_t k = got; k-- > 0;) {
+        char *t = (char *) malloc(lens[k] + 1);
+        if (!t) break;
+        memcpy(t, reqs[k], lens[k]); t[lens[k]] = '\0';
+        json_value_t values[MAX_JSON_ARRAY_ELEMENTS] = {{0}};
+        size_t count = json_array_parse(t, values, MAX_JSON_ARRAY_ELEMENTS);
+        const char *method = json_array_get_string(values, count, 0);
+        if (method && strcmp(method, "REQ") == 0 && count >= 3) handle_req(connection, values, count, false, true);
+        json_array_free(values, count);
+        free(t);
+    }
+    free(reqs); free(lens);
+    if (!r.ok) fprintf(stderr, "restore: a connection's saved state was truncated, kept what was readable\n");
     if (rl_ip_banned(connection->ip, connection->ip_len) || relay_core_ip_blocked(connection->ip, connection->ip_len)) {
         nip_plugin_send_status(connection, "NOTICE", NULL, false, "blocked: your IP is banned from this relay");
         relay_conn_close(connection);

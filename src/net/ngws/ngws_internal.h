@@ -101,6 +101,11 @@ struct ngws_loop {
     pool_item_t *msg_pool; int n_msg_pool;
     int64_t busy_ms;                    /* last iteration that queued output */
     unsigned char *tls_buf;             /* TLS: records sealed for one write (NX_TLS_SCRATCH) */
+    /* live restart (ngws_handover.c) */
+    bool frozen, settled;               /* not reading WebSockets; only WebSockets left */
+    struct us_timer_t *freeze_timer;    /* closes the other sockets after stop_grace_ms */
+    ngws_task_t save_task;
+    struct nx_wbuf *ho;                 /* this loop's saved sockets */
     void *user;
 };
 
@@ -119,6 +124,10 @@ struct ngws_server {
     pthread_mutex_t tls_mu;             /* guards tls (swapped by ngws_server_set_tls) */
     ngws_tls_creds_t *tls;              /* credentials for new handshakes; NULL: no TLS */
     ng_atomic_bool tls_on;              /* tls != NULL, read without the lock */
+    ng_atomic_bool freezing;            /* live restart: ngws_server_freeze ran */
+    ng_atomic_int n_settled;            /* loops with only WebSockets left */
+    unsigned char *ho_data; size_t ho_len;   /* ngws_server_handover_data */
+    bool restore_ok;                    /* cfg.restore is readable: the loops adopt its sockets */
 };
 
 /* us_socket_ext(0, s) is s + 1 (non-TLS); the context extension holds the loop. */
@@ -166,6 +175,29 @@ void nx_read_off(sockx_t *x);
 void nx_plain_input(sockx_t *x, unsigned char *data, size_t length);
 /* ngws_send.c: FIN after the output (close_notify first on TLS) */
 void nx_shutdown(sockx_t *x);
+
+/* ngws_handover.c: little-endian byte buffers for the saved state */
+typedef struct nx_wbuf { unsigned char *p; size_t len, cap; bool oom; } nx_wbuf_t;
+typedef struct { const unsigned char *p; size_t n; bool bad; } nx_rbuf_t;
+void nx_put(nx_wbuf_t *w, const void *d, size_t n);
+void nx_put_u32(nx_wbuf_t *w, uint32_t v);
+void nx_put_u64(nx_wbuf_t *w, uint64_t v);
+uint32_t nx_get_u32(nx_rbuf_t *r);
+uint64_t nx_get_u64(nx_rbuf_t *r);
+const unsigned char *nx_get(nx_rbuf_t *r, size_t n);
+void nx_loop_freeze(ngws_loop_t *l);               /* loop thread, once freezing is set */
+void nx_loop_freeze_check(ngws_loop_t *l);         /* loop_post while frozen */
+void nx_freeze_sock(sockx_t *x);                   /* stop reading it (WebSocket / idle HTTP) while frozen */
+void nx_loop_restore(ngws_loop_t *l);              /* loop thread, before serving */
+bool nx_handover_check(ngws_server_t *srv);        /* cfg.restore readable (else its fds are closed) */
+/* ngws.c: close the listeners (keeping copies for the successor) */
+void nx_close_listeners(ngws_loop_t *l);
+/* ngws_send.c: queue already-framed output (restored backlog) */
+bool nx_backlog_restore(sockx_t *x, const void *p, size_t n);
+/* ngws_tls.c: the record-phase state (sequence numbers, keys, partial
+ * record); false on a socket still handshaking / bad bytes */
+bool nx_tls_save(sockx_t *x, nx_wbuf_t *w);
+bool nx_tls_restore(sockx_t *x, nx_rbuf_t *r);
 
 #define NX_TLS_SCRATCH (4 * (NX_TLS_MAX_PLAIN + NX_TLS_MAX_OVER))
 

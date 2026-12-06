@@ -90,6 +90,17 @@ typedef struct {
     const int *inherit_fds; int n_inherit;
     unsigned stop_grace_ms;      /* stop: wait this long (default 1000) for clients to answer our Close(1001) */
     int skip_utf8_check;        /* 1: don't validate TEXT payloads as UTF-8 (RFC 6455 8.1 requires it) */
+
+    /* Live restart (ngws_server_freeze below). on_save: append the
+     * application's state for this WebSocket to *buf (length *len,
+     * capacity *cap, realloc'd); false: the socket is closed instead of
+     * handed over. on_restore, in the next image: the socket is open again
+     * with that state, instead of on_open (no HTTP request); false: it is
+     * closed (no on_close). restore / restore_len: the bytes from
+     * ngws_server_handover_data of the previous image (NULL: none). */
+    bool (*on_save)(ngws_socket_t *ws, unsigned char **buf, size_t *len, size_t *cap);
+    bool (*on_restore)(ngws_socket_t *ws, const void *data, size_t len);
+    const void *restore; size_t restore_len;
 } ngws_config_t;
 
 ngws_server_t *ngws_server_create(const ngws_config_t *cfg);
@@ -118,6 +129,27 @@ void ngws_server_stop(ngws_server_t *srv);     /* thread-safe */
  * ngws_server_listeners, so the kernel keeps queuing connections until a
  * successor adopts them. False if the server was already stopping. */
 bool ngws_server_stop_handover(ngws_server_t *srv);
+/* Live restart: the process hands its open WebSockets (TLS state, partial
+ * frames and queued output included) to its next image across execve; no
+ * client sees a Close (docs/TLS.md, "Live handover").
+ *   1. ngws_server_freeze: the loops stop accepting (a copy of each
+ *      listening socket is kept, as ngws_server_stop_handover does) and
+ *      stop reading the WebSockets (what arrives stays in the kernel or in
+ *      their input buffers); the other sockets (HTTP, TLS handshakes,
+ *      closing WebSockets) get stop_grace_ms to finish, then are closed.
+ *      Output still flows. False if already stopping or freezing.
+ *   2. ngws_server_frozen turns true once only WebSockets are left.
+ *   3. The application stops producing output, then ngws_server_handover:
+ *      each loop writes out what it can, saves every WebSocket (state,
+ *      unsent output, cfg.on_save's bytes), keeps its fd open without
+ *      close-on-exec, closes the uSockets objects without on_close, and
+ *      exits: ngws_server_run returns.
+ *   4. ngws_server_handover_data: those bytes (owned by srv), for the next
+ *      image's cfg.restore. A version mismatch there closes the fds. */
+bool ngws_server_freeze(ngws_server_t *srv);
+bool ngws_server_frozen(ngws_server_t *srv);
+void ngws_server_handover(ngws_server_t *srv);
+const void *ngws_server_handover_data(ngws_server_t *srv, size_t *len);
 /* After ngws_server_run returned from a handover stop: the kept listening
  * fds (at most max). */
 int ngws_server_listeners(ngws_server_t *srv, int *fds, int max);
