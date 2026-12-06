@@ -10,15 +10,22 @@
  * HTTP (nip86_http, on an I/O loop):
  *   The HTTP route is claimed only while nip86_enabled(); otherwise the
  *       request falls through (a POST gets 405, like any other non-GET).
- *   404 another path than the configured URL's; 405 not POST; 415 wrong
- *       Content-Type; 413 body
+ *   404 another path than the configured URL's; 405 not POST; 415 a
+ *       Content-Type is present and is not application/nostr+json+rpc
+ *       (a missing Content-Type is accepted: Norma omits it); 413 body
  *       over 64 KiB (ngws max_http_body); 429 too many failed auths from the
  *       client address (NIP86_FAIL_MAX a minute) or the replay cache is full;
  *   401 Authorization missing or not a valid NIP-98 event for this request:
  *       kind 27235, valid id and signature, created_at within
  *       NIP86_AUTH_WINDOW s of now, "u" = the configured URL (or its http(s)
- *       twin), "method" = POST, "payload" = sha256 hex of the body
- *       (required by NIP-86), not seen before (replay cache);
+ *       twin; a trailing slash on the path is ignored), "method" = POST,
+ *       "payload" = sha256 hex of the body (required by NIP-86);
+ *       a new event id is recorded in the replay cache. The same id with
+ *       the same body hash, still in the window, is a retry: the cached
+ *       response is resent and the method is not run again. The same id
+ *       with a different body is a replay (401). WatchTower adds a nonce
+ *       tag so each click is a new id; Norma does not, so retries share
+ *       an id and need this cache;
  *   403 a valid event by a pubkey that is not an admin;
  *   400 the body is not a JSON object with a string "method";
  *   200 {"result": ...} or {"result": null, "error": "..."} (unknown method,
@@ -29,7 +36,8 @@
  * comma/space separated), else relay_pubkey; URL from nip86_url, else
  * relay_url. ws:// and http:// (wss:// and https://) name the same
  * endpoint, scheme and host compare case-insensitively, default ports are
- * dropped, "" path = "/". If auto cannot resolve an admin or a URL, the
+ * dropped, "" path = "/", a trailing slash on a longer path is ignored.
+ * If auto cannot resolve an admin or a URL, the
  * API stays off and one startup line says why ("NIP-86 unavailable: ...").
  * nip86 = off disables the API even when both resolve. Durable mgmt state
  * (bans, allow and kind lists, IP blocks, NIP-11 overrides, claims, roles)
@@ -50,9 +58,18 @@
  * again on the writer, nip86_commit_check):
  *   1. blocked IP (banned_ips / ban_file / blockip): the connection is
  *      refused at open, and closed (1008) when blockip commits;
- *   2. banned pubkey (banned_pubkeys / ban_file / banpubkey);
+ *   2. banned pubkey (banned_pubkeys / ban_file / banpubkey, or a public
+ *      "p" tag on the latest kind 10084 published by the operator or a
+ *      NIP-86 admin — a haven-compatible convention, not a NIP; encrypted
+ *      entries are skipped; the operator and admins are never banned this
+ *      way);
  *   3. banned event id (banevent: also deletes the stored copy);
- *   4. disallowed kind (disallowkind);
+ *   4. disallowed kind (disallowkind of a kind that is not on the allow
+ *      list). disallowkind of a kind that is on the allow list removes it
+ *      from the allow list only, and does not add it to the deny list; when
+ *      the last allowed kind is removed this way, the allow list is empty
+ *      and every kind is accepted again except explicit denials (the NIP
+ *      has no method that says "allow all kinds");
  *   5. an allowed event id (allowevent) skips 6 and 7, so do NIP-86 admins
  *      and the operator (relay_pubkey);
  *   6. when the kind allow list is not empty, the kind must be on it;
@@ -65,6 +82,7 @@
 #define _GNU_SOURCE                     /* asprintf */
 #endif
 #include <arpa/inet.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -107,8 +125,10 @@ static const char *const list_names[L_COUNT] = {
 
 static pthread_rwlock_t lock = PTHREAD_RWLOCK_INITIALIZER;
 static keyset_t sets[L_COUNT];          /* value: reason, or the row value (claim, role, role_pk) */
+static keyset_t owner_bans;             /* kind 10084 union; value = the list's author */
 static char *info[3];                   /* NIP-11 overrides, NULL = none */
 static ng_atomic_int counts[L_COUNT];   /* sets[i].n, for the lock-free fast paths */
+static ng_atomic_int owner_count;
 
 static int list_index(const char *name) {
     for (int i = 0; i < L_COUNT; i++) if (!strcmp(list_names[i], name)) return i;
@@ -122,6 +142,12 @@ static bool active(int l) { return ng_atomic_load_explicit(&counts[l], NG_MO_REL
 static void publish_counts(void) {
     for (int i = 0; i < L_COUNT; i++) ng_atomic_store_explicit(&counts[i], (int) sets[i].n, NG_MO_RELAXED);
 }
+static bool is_admin(const char *pk);
+static bool is_operator(const char *pk);
+static bool hex_key(const char *hex, uint8_t k[32]);
+static void owner_reload(storage_context_t *st);
+static bool owner_has(const char *hex);
+static bool owner_active(void) { return ng_atomic_load_explicit(&owner_count, NG_MO_RELAXED) > 0; }
 
 /* Parse an IP address (no port): IPv4, IPv6, ::ffff:a.b.c.d as IPv4 (as
  * rl_parse_peer stores connection addresses). */
@@ -206,6 +232,7 @@ static void reload(storage_context_t *st) {
         fprintf(stderr, "nip86: could not load the management state\n");
     publish_counts();
     pthread_rwlock_unlock(&lock);
+    owner_reload(st);
 }
 
 /* ---- config ------------------------------------------------------------ */
@@ -229,7 +256,71 @@ static bool is_admin(const char *pk) {
     for (int i = 0; pk && list_hex(admins_csv(), i, &a); i++) if (!strncasecmp(a, pk, 64)) return true;
     return false;
 }
-static bool is_operator(const char *pk) { return ng_info()->pubkey[0] && !strcasecmp(ng_info()->pubkey, pk); }
+static bool is_operator(const char *pk) {
+    if (!pk || !*pk) return false;
+    if (ng_info()->pubkey[0] && !strcasecmp(ng_info()->pubkey, pk)) return true;
+    const char *self = crypto_relay_pubkey();
+    return self && self[0] && !strcasecmp(self, pk);
+}
+
+static bool owner_has(const char *hex) {
+    if (!owner_active() || !hex) return false;
+    uint8_t k[32];
+    if (!hex_key(hex, k)) return false;
+    pthread_rwlock_rdlock(&lock);
+    const char *author = keyset_get(&owner_bans, k);
+    bool r = author && (is_admin(author) || is_operator(author));
+    pthread_rwlock_unlock(&lock);
+    return r;
+}
+
+static void owner_take_p(const event_t *ev, keyset_t *dst) {
+    jstr_t key, tag, tags = jl_str(ev->tags_json ? ev->tags_json : "[]");
+    size_t off = 0;
+    while ((off = jl_next(tags, off, &key, &tag)) != 0) {
+        jstr_t v;
+        if (!tag_named(tag, "p", &v) || !v.buf) continue;
+        char *pk = jl_unquote(v);
+        uint8_t k[32];
+        if (pk && strlen(pk) == 64 && hex_key(pk, k) && !is_operator(pk) && !is_admin(pk))
+            keyset_put(dst, k, ev->pubkey);
+        free(pk);
+    }
+}
+
+static void owner_scan_cb(const event_t *ev, void *arg) {
+    if (!ev || ev->kind != 10084) return;
+    if (!is_admin(ev->pubkey) && !is_operator(ev->pubkey)) return;
+    owner_take_p(ev, (keyset_t *) arg);
+}
+
+/* Latest stored kind 10084 of the operator and of each current admin, union
+ * of their public "p" tags. Encrypted / non-hex entries are skipped. Called
+ * from reload() and after a 10084 or kind-5 is stored. */
+static void owner_reload(storage_context_t *st) {
+    keyset_t fresh;
+    memset(&fresh, 0, sizeof fresh);
+    if (st && st->scan_kinds) {
+        int kinds[] = { 10084 };
+        if (!st->scan_kinds(kinds, 1, owner_scan_cb, &fresh)) {
+            keyset_clear(&fresh);
+            fprintf(stderr, "nip86: could not load the kind 10084 ban list\n");
+            return;   /* keep the previous set */
+        }
+    }
+    pthread_rwlock_wrlock(&lock);
+    keyset_clear(&owner_bans);
+    owner_bans = fresh;
+    ng_atomic_store_explicit(&owner_count, (int) owner_bans.n, NG_MO_RELAXED);
+    pthread_rwlock_unlock(&lock);
+}
+
+static void on_event_committed(const event_t *ev, bool stored, void *ctx) {
+    (void) ctx;
+    if (!stored || !ev) return;
+    if (ev->kind != 10084 && ev->kind != 5) return;
+    owner_reload(relay_core_storage());
+}
 
 bool nip86_enabled(void) {
     const char *a;
@@ -260,6 +351,7 @@ static bool nip86_ip_blocked(const unsigned char ip[16], int len) {
 
 static bool nip86_commit_check(const event_t *ev, char *reason, size_t rs) {
     if (hex_in(L_BAN_PK, ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is banned from this relay"); return false; }
+    if (owner_has(ev->pubkey)) { snprintf(reason, rs, "blocked: this pubkey is on the owner's kind 10084 ban list"); return false; }
     if (hex_in(L_BAN_EV, ev->id)) { snprintf(reason, rs, "blocked: this event is banned from this relay"); return false; }
     return true;
 }
@@ -272,7 +364,8 @@ bool nip86_writes_restricted(void) { return active(L_ALLOW_PK) || active(L_ALLOW
 
 static bool accept_publish(relay_conn_t *c, const event_t *ev, char *reason, size_t rs, void *ctx) {
     (void) c; (void) ctx;
-    if (!active(L_BAN_PK) && !active(L_BAN_EV) && !active(L_DENY_KIND) && !active(L_ALLOW_KIND) && !active(L_ALLOW_PK))
+    if (!active(L_BAN_PK) && !active(L_BAN_EV) && !active(L_DENY_KIND) && !active(L_ALLOW_KIND) && !active(L_ALLOW_PK)
+        && !owner_active())
         return true;                                    /* the common case: nothing configured */
     if (!nip86_commit_check(ev, reason, rs)) return false;
     uint8_t kk[32];
@@ -344,6 +437,15 @@ static bool url_parse(const char *u, size_t n, url_t *o) {
     if (pl == 0 || *he != '/') o->path[0] = '/';
     memcpy(o->path + strlen(o->path), he, pl);
     for (const char *p = o->path; *p; p++) if ((unsigned char) *p <= 0x20) return false;
+    /* Trailing slashes after the first "/" are insignificant (WatchTower's
+     * URL.toString() adds one; Norma often omits it). */
+    {
+        char *q = o->path;
+        while (*q && *q != '?' && *q != '#') q++;
+        char *slash = q;
+        while (slash > o->path + 1 && slash[-1] == '/') slash--;
+        if (slash < q) memmove(slash, q, strlen(q) + 1);
+    }
     return true;
 }
 static bool url_same(const url_t *a, const url_t *b) {
@@ -383,6 +485,8 @@ static bool nip86_is_rpc(const char *method, size_t method_len, const char *head
 }
 
 /* JSON string literal of s (malloc'd). */
+static void seen_remember(const uint8_t *id, int status, const char *body);
+
 static char *json_quote(const char *s) {
     json_builder_t b;
     json_builder_start(&b);
@@ -395,24 +499,29 @@ static char *json_quote(const char *s) {
     return out;
 }
 
-static void send_error(nip86_reply_fn reply, void *h, int status, const char *extra, const char *msg) {
+static void send_error(nip86_reply_fn reply, void *h, int status, const char *extra, const char *msg, const uint8_t *auth_id) {
     char *q = json_quote(msg);
     char *body = NULL;
     if (q && asprintf(&body, "{\"result\":null,\"error\":%s}", q) < 0) body = NULL;
-    reply(h, status, extra, body ? body : "{\"result\":null,\"error\":\"error: out of memory\"}");
+    const char *out = body ? body : "{\"result\":null,\"error\":\"error: out of memory\"}";
+    if (auth_id) seen_remember(auth_id, status, out);
+    reply(h, status, extra, out);
     free(q); free(body);
 }
-static void send_result(nip86_reply_fn reply, void *h, const char *result) {
+static void send_result(nip86_reply_fn reply, void *h, const char *result, const uint8_t *auth_id) {
     char *body = NULL;
     if (asprintf(&body, "{\"result\":%s}", result) < 0) body = NULL;
-    if (body) reply(h, 200, NULL, body);
-    else send_error(reply, h, 500, NULL, "error: out of memory");
+    if (body) {
+        if (auth_id) seen_remember(auth_id, 200, body);
+        reply(h, 200, NULL, body);
+    } else send_error(reply, h, 500, NULL, "error: out of memory", auth_id);
     free(body);
 }
 
 /* ---- NIP-98 ---------------------------------------------------------------- */
 static pthread_mutex_t auth_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct { uint8_t id[32]; time_t until; } seen[NIP86_SEEN_SLOTS];
+static pthread_cond_t auth_cv = PTHREAD_COND_INITIALIZER;
+static struct { uint8_t id[32]; uint8_t body[32]; time_t until; int status; char *resp; } seen[NIP86_SEEN_SLOTS];
 static size_t seen_head;
 static struct { uint8_t key[32]; time_t start; int n; } fails[NIP86_FAIL_SLOTS];
 
@@ -438,22 +547,62 @@ static void fail_note(const uint8_t k[32], time_t now) {
     pthread_mutex_unlock(&auth_mu);
 }
 
-/* 0: recorded; 1: seen before (replay); 2: cache full (too many requests). */
-static int seen_add(const char *id_hex, time_t created_at, time_t now) {
-    uint8_t id[32];
-    if (!hex_key(id_hex, id)) return 1;
+/* 0: recorded as new; 1: same id, different body (replay); 2: cache full;
+ * 3: same id and body, *st and *resp set to the cached reply (caller frees *resp);
+ * 4: same id and body, the first request never stored a reply (timeout). */
+enum { SEEN_NEW = 0, SEEN_REPLAY = 1, SEEN_FULL = 2, SEEN_RETRY = 3, SEEN_WAIT = 4 };
+
+static int seen_check(const uint8_t id[32], const uint8_t body[32], time_t created_at, time_t now,
+                      int *st, char **resp) {
     pthread_mutex_lock(&auth_mu);
-    int r = 0;
-    for (size_t i = 0; i < NIP86_SEEN_SLOTS && !r; i++)
-        if (seen[i].until >= now && !memcmp(seen[i].id, id, 32)) r = 1;
-    if (!r && seen[seen_head].until >= now) r = 2;
-    if (!r) {
+    for (;;) {
+        int idx = -1;
+        for (size_t i = 0; i < NIP86_SEEN_SLOTS; i++)
+            if (seen[i].until >= now && !memcmp(seen[i].id, id, 32)) { idx = (int) i; break; }
+        if (idx >= 0) {
+            if (memcmp(seen[idx].body, body, 32)) { pthread_mutex_unlock(&auth_mu); return SEEN_REPLAY; }
+            if (seen[idx].resp) {
+                *st = seen[idx].status;
+                *resp = string_dup(seen[idx].resp);
+                pthread_mutex_unlock(&auth_mu);
+                return *resp ? SEEN_RETRY : SEEN_FULL;
+            }
+            struct timespec ts;
+            clock_gettime(CLOCK_REALTIME, &ts);
+            ts.tv_sec += 15;
+            if (pthread_cond_timedwait(&auth_cv, &auth_mu, &ts) == ETIMEDOUT) {
+                pthread_mutex_unlock(&auth_mu);
+                return SEEN_WAIT;
+            }
+            now = time(NULL);
+            continue;
+        }
+        if (seen[seen_head].until >= now) { pthread_mutex_unlock(&auth_mu); return SEEN_FULL; }
+        free(seen[seen_head].resp);
+        memset(&seen[seen_head], 0, sizeof seen[0]);
         memcpy(seen[seen_head].id, id, 32);
+        memcpy(seen[seen_head].body, body, 32);
         seen[seen_head].until = created_at + NIP86_AUTH_WINDOW + 1;   /* past it the event is stale anyway */
         seen_head = (seen_head + 1) % NIP86_SEEN_SLOTS;
+        pthread_mutex_unlock(&auth_mu);
+        return SEEN_NEW;
     }
+}
+
+static void seen_remember(const uint8_t *id, int status, const char *body) {
+    if (!id || !body) return;
+    time_t now = time(NULL);
+    pthread_mutex_lock(&auth_mu);
+    for (size_t i = 0; i < NIP86_SEEN_SLOTS; i++) {
+        if (seen[i].until >= now && !memcmp(seen[i].id, id, 32)) {
+            free(seen[i].resp);
+            seen[i].status = status;
+            seen[i].resp = string_dup(body);
+            break;
+        }
+    }
+    pthread_cond_broadcast(&auth_cv);
     pthread_mutex_unlock(&auth_mu);
-    return r;
 }
 
 /* Verify the Authorization header. NULL on success (*ev filled, release
@@ -507,6 +656,8 @@ typedef struct {
     nip86_reply_fn reply; void *h;
     jstr_t params;                      /* the params array token (or "[]") */
     const char *err;                    /* first parameter error */
+    uint8_t auth_id[32];
+    bool have_auth;
 } call_t;
 
 static bool param_tok(const call_t *c, int i, jstr_t *out) {
@@ -596,14 +747,17 @@ typedef struct job {
     char *label, *description;
     long long color, order;
     const char *err;                    /* in-band error (static string) */
+    const char *after_err;              /* in-band error after a successful write (10084 still bans) */
     char *result;                       /* read jobs: the result JSON */
-    bool oom;
+    uint8_t auth_id[32];
+    bool have_auth, oom;
 } job_t;
 
 static job_t *job_new(const call_t *c, int effect) {
     job_t *j = (job_t *) calloc(1, sizeof *j);
     if (!j) return NULL;
     j->reply = c->reply; j->h = c->h; j->effect = effect;
+    if (c->have_auth) { memcpy(j->auth_id, c->auth_id, 32); j->have_auth = true; }
     return j;
 }
 static void job_free(job_t *j) {
@@ -645,10 +799,14 @@ static bool role_exists(const char *id) {
     pthread_rwlock_unlock(&lock);
     return r;
 }
-static const char *check_role_new(job_t *j) { return role_exists(j->role_id) ? "a role with this id already exists" : NULL; }
+static const char *check_role_new(job_t *j) {
+    if (!role_exists(j->role_id)) return NULL;
+    j->n_ops = 0; j->effect = E_NONE;   /* already created: retry / second click is true */
+    return NULL;
+}
 static const char *check_role_known(job_t *j) { return role_exists(j->role_id) ? NULL : "no role with this id"; }
 static const char *check_role_delete(job_t *j) {
-    if (!role_exists(j->role_id)) return "no role with this id";
+    if (!role_exists(j->role_id)) { j->n_ops = 0; j->effect = E_NONE; return NULL; }
     /* drop every assignment of the role ("pk:role" rows) */
     pthread_rwlock_rdlock(&lock);
     const keyset_t *s = &sets[L_ROLE_PK];
@@ -732,33 +890,34 @@ static void job_done(void *arg, bool durable) {
     job_t *j = (job_t *) arg;
     if (!durable) {
         reload(relay_core_storage());                       /* the rollback undid the rows: memory follows */
-        send_error(j->reply, j->h, 500, NULL, j->oom ? "error: out of memory" : "error: storage commit failed");
-    } else if (j->err) send_error(j->reply, j->h, 200, NULL, j->err);
-    else if (j->oom) send_error(j->reply, j->h, 500, NULL, "error: out of memory");
+        send_error(j->reply, j->h, 500, NULL, j->oom ? "error: out of memory" : "error: storage commit failed", j->have_auth ? j->auth_id : NULL);
+    } else if (j->err) send_error(j->reply, j->h, 200, NULL, j->err, j->have_auth ? j->auth_id : NULL);
+    else if (j->oom) send_error(j->reply, j->h, 500, NULL, "error: out of memory", j->have_auth ? j->auth_id : NULL);
+    else if (j->after_err) send_error(j->reply, j->h, 200, NULL, j->after_err, j->have_auth ? j->auth_id : NULL);
     else {
-        send_result(j->reply, j->h, j->result ? j->result : "true");
+        send_result(j->reply, j->h, j->result ? j->result : "true", j->have_auth ? j->auth_id : NULL);
         if (j->effect == E_SWEEP) relay_core_sweep_ips();     /* close the blocked address's connections */
     }
     job_free(j);
 }
 
 static void job_submit(call_t *c, job_t *j) {
-    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory"); return; }
+    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL); return; }
     if (j->oom || !relay_core_submit_job(job_run, job_done, j)) {
-        send_error(c->reply, c->h, 500, NULL, j->oom ? "error: out of memory" : "error: the writer is not available");
+        send_error(c->reply, c->h, 500, NULL, j->oom ? "error: out of memory" : "error: the writer is not available", c->have_auth ? c->auth_id : NULL);
         job_free(j);
     }
 }
 
 /* ---- list results ----------------------------------------------------------- */
-typedef struct { char *k; char *v; } item_t;
+typedef struct { char *k; char *v; const char *src; } item_t;
 typedef struct { item_t *v; size_t n, cap; bool oom; } items_t;
 
 static bool items_has(const items_t *it, const char *k) {
     for (size_t i = 0; i < it->n; i++) if (!strcmp(it->v[i].k, k)) return true;
     return false;
 }
-static void items_add(items_t *it, const char *k, const char *v) {
+static void items_add(items_t *it, const char *k, const char *v, const char *src) {
     if (items_has(it, k)) return;
     if (it->n == it->cap) {
         size_t cap = it->cap ? it->cap * 2 : 16;
@@ -768,6 +927,7 @@ static void items_add(items_t *it, const char *k, const char *v) {
     }
     it->v[it->n].k = string_dup(k);
     it->v[it->n].v = string_dup(v ? v : "");
+    it->v[it->n].src = src;
     if (!it->v[it->n].k || !it->v[it->n].v) { free(it->v[it->n].k); free(it->v[it->n].v); it->oom = true; return; }
     it->n++;
 }
@@ -804,13 +964,13 @@ static void items_from_set(items_t *it, int l) {
         if (!s->slots[i].used) continue;
         char k[80];
         slot_text(l, &s->slots[i], k, sizeof k);
-        items_add(it, k, s->slots[i].val);
+        items_add(it, k, s->slots[i].val, "api");
     }
     pthread_rwlock_unlock(&lock);
 }
 
-static void conf_pk(const char *hex, void *arg) { items_add((items_t *) arg, hex, CONF_REASON); }
-static void conf_ip(const char *addr, void *arg) { items_add((items_t *) arg, addr, CONF_REASON); }
+static void conf_pk(const char *hex, void *arg) { items_add((items_t *) arg, hex, CONF_REASON, "config"); }
+static void conf_ip(const char *addr, void *arg) { items_add((items_t *) arg, addr, CONF_REASON, "config"); }
 
 /* [{"<field>": key, "reason": value}, ...] */
 static void reply_objects(call_t *c, items_t *it, const char *field) {
@@ -821,10 +981,11 @@ static void reply_objects(call_t *c, items_t *it, const char *field) {
         json_builder_start_object(&b);
         json_builder_object_key_string(&b, field, it->v[i].k);
         json_builder_object_key_string(&b, "reason", it->v[i].v);
+        if (it->v[i].src) json_builder_object_key_string(&b, "source", it->v[i].src);
         json_builder_end_object(&b);
     }
     const char *r = it->oom ? NULL : json_builder_finish(&b);
-    if (r) send_result(c->reply, c->h, r); else send_error(c->reply, c->h, 500, NULL, "error: out of memory");
+    if (r) send_result(c->reply, c->h, r, c->have_auth ? c->auth_id : NULL); else send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL);
     json_builder_free(&b);
     items_free(it);
 }
@@ -840,15 +1001,22 @@ static void m_supportedmethods(call_t *c);
 /* ban / allow pairs: "put" adds to list `on` and removes from `off` (-1 none). */
 static void hex_change(call_t *c, int on, int off, bool put, bool conf_check, const char *what) {
     char hex[65];
-    if (!param_hex(c, 0, hex, what)) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!param_hex(c, 0, hex, what)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     char *reason = put ? param_str(c, 1, true, NIP86_REASON_MAX) : NULL;
-    if (put && !reason) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
-    if (conf_check && rl_pubkey_banned(hex)) { free(reason); send_error(c->reply, c->h, 200, NULL, CONF_PK_MSG); return; }
+    if (put && !reason) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
+    if (conf_check && rl_pubkey_banned(hex)) { free(reason); send_error(c->reply, c->h, 200, NULL, CONF_PK_MSG, c->have_auth ? c->auth_id : NULL); return; }
+    if (put && on == L_BAN_PK && (is_operator(hex) || is_admin(hex))) {
+        free(reason);
+        send_error(c->reply, c->h, 200, NULL, "cannot ban the operator or a NIP-86 admin", c->have_auth ? c->auth_id : NULL);
+        return;
+    }
     job_t *j = job_new(c, E_NONE);
     if (j) {
         if (put) job_op(j, list_names[on], hex, reason);
         else job_op(j, list_names[on], hex, NULL);
         if (off >= 0) job_op(j, list_names[off], hex, NULL);
+        if (!put && on == L_BAN_PK && owner_has(hex))
+            j->after_err = "this pubkey is on the owner's kind 10084 ban list; publish an updated kind 10084 to lift it";
     }
     free(reason);
     job_submit(c, j);
@@ -865,9 +1033,9 @@ static void m_unbanevent(call_t *c)    { hex_change(c, L_BAN_EV, -1, false, fals
 
 static void m_banevent(call_t *c) {
     char hex[65];
-    if (!param_hex(c, 0, hex, BAD_ID)) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!param_hex(c, 0, hex, BAD_ID)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     char *reason = param_str(c, 1, true, NIP86_REASON_MAX);
-    if (!reason) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!reason) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     job_t *j = job_new(c, E_NONE);
     if (j) {
         job_op(j, list_names[L_BAN_EV], hex, reason);
@@ -878,10 +1046,26 @@ static void m_banevent(call_t *c) {
     job_submit(c, j);
 }
 
+static void items_from_owner(items_t *it) {
+    if (!owner_active()) return;
+    pthread_rwlock_rdlock(&lock);
+    const keyset_t *s = &owner_bans;
+    for (size_t i = 0; i < s->cap; i++) {
+        if (!s->slots[i].used) continue;
+        const char *author = s->slots[i].val;
+        if (!author || (!is_admin(author) && !is_operator(author))) continue;
+        char k[65];
+        slot_text(L_BAN_PK, &s->slots[i], k, sizeof k);
+        items_add(it, k, "on the owner's kind 10084 ban list", "list");
+    }
+    pthread_rwlock_unlock(&lock);
+}
+
 static void m_listbannedpubkeys(call_t *c) {
     items_t it = {0};
-    items_from_set(&it, L_BAN_PK);
-    rl_foreach_banned(conf_pk, NULL, &it);
+    rl_foreach_banned(conf_pk, NULL, &it);   /* source=config first: cannot be removed here */
+    items_from_owner(&it);                   /* source=list next: cannot be lifted by unbanpubkey */
+    items_from_set(&it, L_BAN_PK);           /* source=api last; skipped if already listed */
     reply_objects(c, &it, "pubkey");
 }
 static void m_listallowedpubkeys(call_t *c) { items_t it = {0}; items_from_set(&it, L_ALLOW_PK); reply_objects(c, &it, "pubkey"); }
@@ -889,8 +1073,8 @@ static void m_listbannedevents(call_t *c)   { items_t it = {0}; items_from_set(&
 static void m_listallowedevents(call_t *c)  { items_t it = {0}; items_from_set(&it, L_ALLOW_EV); reply_objects(c, &it, "id"); }
 static void m_listblockedips(call_t *c) {
     items_t it = {0};
-    items_from_set(&it, L_BLOCK_IP);
     rl_foreach_banned(NULL, conf_ip, &it);
+    items_from_set(&it, L_BLOCK_IP);
     reply_objects(c, &it, "ip");
 }
 
@@ -898,7 +1082,7 @@ static void m_listeventsneedingmoderation(call_t *c) { job_submit(c, job_new(c, 
 
 static void kind_change(call_t *c, int on, int off) {
     uint32_t k;
-    if (!param_kind(c, 0, &k)) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!param_kind(c, 0, &k)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     char key[12];
     snprintf(key, sizeof key, "%u", k);
     job_t *j = job_new(c, E_NONE);
@@ -906,7 +1090,27 @@ static void kind_change(call_t *c, int on, int off) {
     job_submit(c, j);
 }
 static void m_allowkind(call_t *c)    { kind_change(c, L_ALLOW_KIND, L_DENY_KIND); }
-static void m_disallowkind(call_t *c) { kind_change(c, L_DENY_KIND, L_ALLOW_KIND); }
+static void m_disallowkind(call_t *c) {
+    uint32_t k;
+    if (!param_kind(c, 0, &k)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
+    char key[12];
+    snprintf(key, sizeof key, "%u", k);
+    job_t *j = job_new(c, E_NONE);
+    if (j) {
+        uint8_t kk[32];
+        kind_key(k, kk);
+        if (in_set(L_ALLOW_KIND, kk)) {
+            /* On the allow list: drop it only. Removing the last entry returns
+             * to "all kinds" (except explicit denials). The NIP has no method
+             * that says this; this is the most compatible reading of disallowkind. */
+            job_op(j, list_names[L_ALLOW_KIND], key, NULL);
+        } else {
+            job_op(j, list_names[L_DENY_KIND], key, "");
+            job_op(j, list_names[L_ALLOW_KIND], key, NULL);
+        }
+    }
+    job_submit(c, j);
+}
 static void reply_kinds(call_t *c, int l) {
     items_t it = {0};
     items_from_set(&it, l);
@@ -915,7 +1119,7 @@ static void reply_kinds(call_t *c, int l) {
     json_builder_start(&b);
     for (size_t i = 0; i < it.n; i++) json_builder_append_number(&b, atol(it.v[i].k));
     const char *r = it.oom ? NULL : json_builder_finish(&b);
-    if (r) send_result(c->reply, c->h, r); else send_error(c->reply, c->h, 500, NULL, "error: out of memory");
+    if (r) send_result(c->reply, c->h, r, c->have_auth ? c->auth_id : NULL); else send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL);
     json_builder_free(&b);
     items_free(&it);
 }
@@ -924,9 +1128,9 @@ static void m_listdisallowedkinds(call_t *c) { reply_kinds(c, L_DENY_KIND); }
 
 static void m_blockip(call_t *c) {
     char canon[64]; unsigned char ip[16]; int len;
-    if (!param_ip(c, 0, canon, ip, &len)) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!param_ip(c, 0, canon, ip, &len)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     char *reason = param_str(c, 1, true, NIP86_REASON_MAX);
-    if (!reason) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!reason) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     job_t *j = job_new(c, E_SWEEP);
     if (j) job_op(j, list_names[L_BLOCK_IP], canon, reason);
     free(reason);
@@ -934,8 +1138,8 @@ static void m_blockip(call_t *c) {
 }
 static void m_unblockip(call_t *c) {
     char canon[64]; unsigned char ip[16]; int len;
-    if (!param_ip(c, 0, canon, ip, &len)) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
-    if (rl_ip_banned(ip, len)) { send_error(c->reply, c->h, 200, NULL, CONF_IP_MSG); return; }
+    if (!param_ip(c, 0, canon, ip, &len)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
+    if (rl_ip_banned(ip, len)) { send_error(c->reply, c->h, 200, NULL, CONF_IP_MSG, c->have_auth ? c->auth_id : NULL); return; }
     job_t *j = job_new(c, E_NONE);
     if (j) job_op(j, list_names[L_BLOCK_IP], canon, NULL);
     job_submit(c, j);
@@ -944,13 +1148,13 @@ static void m_unblockip(call_t *c) {
 /* changerelay*: "" restores the configured value. */
 static void info_change(call_t *c, const char *key, size_t max, bool url) {
     char *v = param_str(c, 0, false, max);
-    if (!v) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!v) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     for (const char *p = v; *p; p++)
         if ((unsigned char) *p < 0x20 && (url || (*p != '\n' && *p != '\t'))) {
-            free(v); send_error(c->reply, c->h, 200, NULL, "invalid params: control characters are not allowed"); return;
+            free(v); send_error(c->reply, c->h, 200, NULL, "invalid params: control characters are not allowed", c->have_auth ? c->auth_id : NULL); return;
         }
     if (url && *v && strncmp(v, "https://", 8) && strncmp(v, "http://", 7)) {
-        free(v); send_error(c->reply, c->h, 200, NULL, "invalid params: the icon must be an http(s) URL"); return;
+        free(v); send_error(c->reply, c->h, 200, NULL, "invalid params: the icon must be an http(s) URL", c->have_auth ? c->auth_id : NULL); return;
     }
     job_t *j = job_new(c, E_NONE);
     if (j) job_op(j, L_INFO, key, *v ? v : NULL);
@@ -991,25 +1195,25 @@ static void m_listclaims(call_t *c) {
         while (*e && *e != ',') e++;
         const char *t = e;
         while (t > p && t[-1] == ' ') t--;
-        if (t > p) { char code[256]; snprintf(code, sizeof code, "%.*s", (int) (t - p), p); items_add(&it, code, NULL); }
+        if (t > p) { char code[256]; snprintf(code, sizeof code, "%.*s", (int) (t - p), p); items_add(&it, code, NULL, NULL); }
         p = e;
     }
     pthread_rwlock_rdlock(&lock);
     for (size_t i = 0; i < sets[L_CLAIM].cap; i++)
-        if (sets[L_CLAIM].slots[i].used) items_add(&it, sets[L_CLAIM].slots[i].val, NULL);
+        if (sets[L_CLAIM].slots[i].used) items_add(&it, sets[L_CLAIM].slots[i].val, NULL, NULL);
     pthread_rwlock_unlock(&lock);
     qsort(it.v, it.n, sizeof *it.v, item_cmp);
     json_builder_t b;
     json_builder_start(&b);
     for (size_t i = 0; i < it.n; i++) json_builder_append_string(&b, it.v[i].k);
     const char *r = it.oom ? NULL : json_builder_finish(&b);
-    if (r) send_result(c->reply, c->h, r); else send_error(c->reply, c->h, 500, NULL, "error: out of memory");
+    if (r) send_result(c->reply, c->h, r, c->have_auth ? c->auth_id : NULL); else send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL);
     json_builder_free(&b);
     items_free(&it);
 }
 static void m_createclaim(call_t *c) {
     char *code = param_claim(c);
-    if (!code) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
+    if (!code) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
     job_t *j = job_new(c, E_NONE);
     if (j) job_op(j, list_names[L_CLAIM], code, code);
     free(code);
@@ -1017,8 +1221,8 @@ static void m_createclaim(call_t *c) {
 }
 static void m_deleteclaim(call_t *c) {
     char *code = param_claim(c);
-    if (!code) { send_error(c->reply, c->h, 200, NULL, c->err); return; }
-    if (conf_code(code)) { free(code); send_error(c->reply, c->h, 200, NULL, "this claim is configured in nostrogotho.conf (invite_codes); remove it there"); return; }
+    if (!code) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); return; }
+    if (conf_code(code)) { free(code); send_error(c->reply, c->h, 200, NULL, "this claim is configured in nostrogotho.conf (invite_codes); remove it there", c->have_auth ? c->auth_id : NULL); return; }
     job_t *j = job_new(c, E_NONE);
     if (j) job_op(j, list_names[L_CLAIM], code, NULL);
     free(code);
@@ -1037,12 +1241,12 @@ static bool param_role_id(call_t *c, int i, char out[NIP86_ROLE_ID_MAX + 1]) {
 }
 static void role_put(call_t *c, bool create) {
     job_t *j = job_new(c, E_ROLE_PUT);
-    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory"); return; }
+    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL); return; }
     if (!param_role_id(c, 0, j->role_id) || !(j->label = param_str(c, 1, true, 256)) ||
         !(j->description = param_str(c, 2, true, 2048)) ||
         !param_int(c, 3, 0, 360, &j->color, "invalid params: color must be an integer hue from 0 to 360") ||
         !param_int(c, 4, -2147483647LL, 2147483647LL, &j->order, "invalid params: order must be an integer")) {
-        send_error(c->reply, c->h, 200, NULL, c->err); job_free(j); return;
+        send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); job_free(j); return;
     }
     json_builder_t b;
     json_builder_start(&b);
@@ -1061,8 +1265,8 @@ static void m_createrole(call_t *c) { role_put(c, true); }
 static void m_editrole(call_t *c) { role_put(c, false); }
 static void m_deleterole(call_t *c) {
     job_t *j = job_new(c, E_ROLE_DEL);
-    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory"); return; }
-    if (!param_role_id(c, 0, j->role_id)) { send_error(c->reply, c->h, 200, NULL, c->err); job_free(j); return; }
+    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL); return; }
+    if (!param_role_id(c, 0, j->role_id)) { send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); job_free(j); return; }
     job_op(j, list_names[L_ROLE], j->role_id, NULL);
     j->check = check_role_delete;
     job_submit(c, j);
@@ -1070,9 +1274,9 @@ static void m_deleterole(call_t *c) {
 static void role_assign(call_t *c, bool assign) {
     char hex[65];
     job_t *j = job_new(c, E_MEMBERS);
-    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory"); return; }
+    if (!j) { send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL); return; }
     if (!param_hex(c, 0, hex, BAD_PK) || !param_role_id(c, 1, j->role_id)) {
-        send_error(c->reply, c->h, 200, NULL, c->err); job_free(j); return;
+        send_error(c->reply, c->h, 200, NULL, c->err, c->have_auth ? c->auth_id : NULL); job_free(j); return;
     }
     char key[64 + 1 + NIP86_ROLE_ID_MAX + 1];
     snprintf(key, sizeof key, "%s:%s", hex, j->role_id);
@@ -1126,7 +1330,7 @@ static void m_supportedmethods(call_t *c) {
     json_builder_start(&b);
     for (size_t i = 0; i < n_methods; i++) if (method_on(&methods[i])) json_builder_append_string(&b, methods[i].name);
     const char *r = json_builder_finish(&b);
-    if (r) send_result(c->reply, c->h, r); else send_error(c->reply, c->h, 500, NULL, "error: out of memory");
+    if (r) send_result(c->reply, c->h, r, c->have_auth ? c->auth_id : NULL); else send_error(c->reply, c->h, 500, NULL, "error: out of memory", c->have_auth ? c->auth_id : NULL);
     json_builder_free(&b);
 }
 
@@ -1135,48 +1339,72 @@ static void nip86_http(const nip86_request_t *rq, nip86_reply_fn reply, void *h)
     static const char www[] = "WWW-Authenticate: Nostr\r\n";
     time_t now = time(NULL);
     if (!nip86_enabled()) {
-        send_error(reply, h, 404, NULL, "the NIP-86 management API is not enabled on this relay"); return;
+        send_error(reply, h, 404, NULL, "the NIP-86 management API is not enabled on this relay", NULL); return;
     }
     url_t want, got;
     char target[1100];
-    if (rq->target_len + 16 > sizeof target) { send_error(reply, h, 404, NULL, "not found"); return; }
+    if (rq->target_len + 16 > sizeof target) { send_error(reply, h, 404, NULL, "not found", NULL); return; }
     snprintf(target, sizeof target, "http://h%.*s", (int) rq->target_len, rq->target);
     if (!url_parse(api_url(), strlen(api_url()), &want) || !url_parse(target, strlen(target), &got) || strcmp(want.path, got.path)) {
-        send_error(reply, h, 404, NULL, "not found: the management API is served at this relay's URL"); return;
+        send_error(reply, h, 404, NULL, "not found: the management API is served at this relay's URL", NULL); return;
     }
     if (!(rq->method_len == 4 && !memcmp(rq->method, "POST", 4))) {
-        send_error(reply, h, 405, "Allow: POST, OPTIONS\r\n", "method not allowed: use POST"); return;
+        send_error(reply, h, 405, "Allow: POST, OPTIONS\r\n", "method not allowed: use POST", NULL); return;
     }
-    if (!is_rpc_ctype(rq->headers, rq->headers_len)) {
-        send_error(reply, h, 415, NULL, "unsupported media type: use Content-Type: " NIP86_CTYPE); return;
+    {
+        const char *cv; size_t cvl;
+        if (header(rq->headers, rq->headers_len, "Content-Type", &cv, &cvl) && !is_rpc_ctype(rq->headers, rq->headers_len)) {
+            send_error(reply, h, 415, NULL, "unsupported media type: use Content-Type: " NIP86_CTYPE, NULL); return;
+        }
     }
     uint8_t ipk[32];
     ip_key(rq->ip, rq->ip_len, ipk);
-    if (fail_limited(ipk, now)) { send_error(reply, h, 429, "Retry-After: 60\r\n", "too many failed authorizations; retry later"); return; }
+    if (fail_limited(ipk, now)) { send_error(reply, h, 429, "Retry-After: 60\r\n", "too many failed authorizations; retry later", NULL); return; }
 
     event_t ev;
     bool have = false;
     const char *bad = auth_check(rq, &ev, &have, now);
     int status = bad ? 401 : 0;
+    uint8_t auth_id[32], body_hash[32];
+    bool have_auth = false;
+    const uint8_t *rid = NULL;
+    sha256((const uint8_t *) (rq->body ? rq->body : ""), rq->body_len, body_hash);
     if (!bad && !is_admin(ev.pubkey)) { bad = "restricted: this pubkey is not a NIP-86 admin of this relay"; status = 403; }
     if (!bad) {
-        int s = seen_add(ev.id, ev.created_at, now);
-        if (s == 1) { bad = "unauthorized: this NIP-98 event was already used"; status = 401; }
-        else if (s == 2) { if (have) event_release(&ev); send_error(reply, h, 429, "Retry-After: 60\r\n", "too many requests; retry later"); return; }
+        if (!hex_key(ev.id, auth_id)) { bad = "unauthorized: the event id is not 32-byte hex"; status = 401; }
+        else {
+            int cached_st = 0;
+            char *cached = NULL;
+            int s = seen_check(auth_id, body_hash, ev.created_at, now, &cached_st, &cached);
+            if (s == SEEN_RETRY) {
+                if (have) event_release(&ev);
+                reply(h, cached_st, NULL, cached ? cached : "{\"result\":null,\"error\":\"error: out of memory\"}");
+                free(cached);
+                return;
+            }
+            if (s == SEEN_REPLAY) { bad = "unauthorized: this NIP-98 event was already used"; status = 401; }
+            else if (s == SEEN_FULL || s == SEEN_WAIT) {
+                if (have) event_release(&ev);
+                send_error(reply, h, 429, "Retry-After: 60\r\n", "too many requests; retry later", NULL);
+                return;
+            } else {
+                have_auth = true;
+                rid = auth_id;
+            }
+        }
     }
     if (have) event_release(&ev);
     if (bad) {
         fail_note(ipk, now);
-        send_error(reply, h, status, status == 401 ? www : NULL, bad);
+        send_error(reply, h, status, status == 401 ? www : NULL, bad, NULL);
         return;
     }
-
     /* {"method": "...", "params": [...]} */
     jstr_t body = jl_str_n(rq->body ? rq->body : "", rq->body_len);
     size_t i = 0;
     while (i < body.len && (body.buf[i] == ' ' || body.buf[i] == '\t' || body.buf[i] == '\r' || body.buf[i] == '\n')) i++;
     if (!jl_valid(body.buf, body.len) || i >= body.len || body.buf[i] != '{') {
-        send_error(reply, h, 400, NULL, "bad request: the body must be a JSON object"); return;
+        send_error(reply, h, 400, NULL, "bad request: the body must be a JSON object", rid); return;
     }
     jstr_t obj = jl_str_n(body.buf + i, jl_value_len(body.buf + i, body.len - i));
     jstr_t key, val, mtok = { NULL, 0 }, ptok = { "[]", 2 };
@@ -1190,19 +1418,22 @@ static void nip86_http(const nip86_request_t *rq, nip86_reply_fn reply, void *h)
         }
     }
     char *mname = mtok.buf && mtok.len >= 2 && mtok.buf[0] == '"' ? jl_unquote(mtok) : NULL;
-    if (!mname) { send_error(reply, h, 400, NULL, "bad request: \"method\" must be a string"); return; }
-    if (params_bad) { free(mname); send_error(reply, h, 200, NULL, "invalid params: \"params\" must be an array"); return; }
+    if (!mname) { send_error(reply, h, 400, NULL, "bad request: \"method\" must be a string", rid); return; }
+    if (params_bad) { free(mname); send_error(reply, h, 200, NULL, "invalid params: \"params\" must be an array", rid); return; }
     const method_t *m = NULL;
     for (size_t k = 0; k < n_methods; k++) if (!strcmp(methods[k].name, mname) && method_on(&methods[k])) { m = &methods[k]; break; }
     if (!m) {
         char msg[160];
         snprintf(msg, sizeof msg, "method not supported: %.64s", mname);
         free(mname);
-        send_error(reply, h, 200, NULL, msg);
+        send_error(reply, h, 200, NULL, msg, rid);
         return;
     }
     free(mname);
-    call_t c = { reply, h, ptok, NULL };
+    call_t c;
+    memset(&c, 0, sizeof c);
+    c.reply = reply; c.h = h; c.params = ptok;
+    if (have_auth) { memcpy(c.auth_id, auth_id, 32); c.have_auth = true; }
     m->fn(&c);
 }
 
@@ -1240,6 +1471,7 @@ static nip_plugin_t nip86_plugin = {
     .commit_check = hook_commit_check,
     .http_match = hook_http_match,
     .http_serve = hook_http_serve,
+    .on_event_committed = on_event_committed,
 };
 
 __attribute__((constructor)) static void nip86_register(void) { nip_plugin_register(&nip86_plugin); }

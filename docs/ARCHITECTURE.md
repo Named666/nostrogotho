@@ -100,7 +100,7 @@ build.
 | relay_core | NIP-01 state machine: dispatch, subscriptions, REQ/COUNT/CLOSE, broadcast match | per-shard subscription indexes | message → replies |
 | nips/nip_plugin, nip01 | the plugin interface + registry, the core NIP-01 rules | plugin table (constructors) | – |
 | **nips** (`src/nips`, plugins) | | | |
-| nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 / 86 | one NIP each, through the plugin hooks (NIP-86 also uses `ip_blocked`, `commit_check` and `http_match` / `http_serve`: the core never names a NIP) | own per-connection slots; nip86: the management lists (keysets behind one rwlock, `mgmt` table) | hooks |
+| nip09 / 11 / 13 / 17 / 29 / 40 / 42 / 43 / 45 / 62 / 77 / 86 | one NIP each, through the plugin hooks (NIP-86 also uses `ip_blocked`, `commit_check`, `http_match` / `http_serve`, and `on_event_committed` for the kind 10084 ban list: the core never names a NIP) | own per-connection slots; nip86: the management lists (keysets behind one rwlock, `mgmt` table) | hooks |
 | *backend (in `src/core`)* | | | |
 | backend_ngws / server.h | wires ngws to relay_core; start/stop order of all threads | – | – |
 | ngb_conn | the backend connection struct (relay_conn + socket + pending) | – | – |

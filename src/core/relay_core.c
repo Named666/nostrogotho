@@ -1129,6 +1129,9 @@ nip01_process_result_t relay_core_commit_event(relay_conn_t *conn, const event_t
     if (storage_ctx && storage_ctx->put_seq) storage_ctx->put_seq(0);
     nip01_process_result_t r = nip01_dispatch_event(conn, event, storage_ctx, ng_info()->relay_url);
     r.seq = storage_ctx && storage_ctx->put_seq ? storage_ctx->put_seq(0) : 0;   /* the row this event was stored as */
+    for (nip_plugin_t *plugin = nip_plugins(); plugin; plugin = plugin->next)
+        if (plugin->on_event_committed)
+            plugin->on_event_committed(event, r.accepted && !r.duplicate, plugin->ctx);
     return r;
 }
 

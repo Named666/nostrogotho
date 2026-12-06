@@ -23,6 +23,10 @@ NIP43_METHODS = {"createrole", "editrole", "deleterole", "assignrole", "unassign
 _xff = [0]
 
 
+def rec(field, val, reason, source="api"):
+    return {field: val, "reason": reason, "source": source}
+
+
 def fresh_ip():
     """A distinct client address per negative case (X-Forwarded-For from the
     trusted 127.0.0.1), so the failed-auth limiter only fires where tested."""
@@ -30,10 +34,12 @@ def fresh_ip():
     return "198.51.100.%d" % _xff[0]
 
 
-def auth_header(body, key=ADMIN, u=URL, mtag="POST", payload=True, ca=None, kind=27235, tamper=False):
-    # A byte-identical request in the same second would be the same event (a
-    # replay, refused): a client repeating a request varies a tag.
-    tags = [["u", u], ["method", mtag], ["nonce", os.urandom(4).hex()]]
+def auth_header(body, key=ADMIN, u=URL, mtag="POST", payload=True, ca=None, kind=27235, tamper=False, nonce=True):
+    # WatchTower adds a nonce so two clicks in the same second get different
+    # ids. Norma does not; identical requests share an id and hit the retry cache.
+    tags = [["u", u], ["method", mtag]]
+    if nonce is True: tags.append(["nonce", os.urandom(4).hex()])
+    elif nonce: tags.append(["nonce", nonce])
     if payload is True: tags.append(["payload", hashlib.sha256(body).hexdigest()])
     elif payload: tags.append(["payload", payload])
     ev = key.ev("", kind, tags, ca=ca)
@@ -51,7 +57,8 @@ def http(r, path="/", headers=None, method="POST", body=b""):
 
 def rpc(r, method, params=None, key=ADMIN, ip="127.0.0.1", body=None, ctype=CT, authz=None, **kw):
     if body is None: body = json.dumps({"method": method, "params": params if params is not None else []}).encode()
-    h = {"Content-Type": ctype, "X-Forwarded-For": ip}
+    h = {"X-Forwarded-For": ip}
+    if ctype is not None: h["Content-Type"] = ctype
     a = authz if authz is not None else auth_header(body, key, **kw)
     if a: h["Authorization"] = a
     return http(r, "/", h, "POST", body)
@@ -130,9 +137,10 @@ def main():
     st, doc, _ = rpc(r, "supportedmethods", ip=fresh_ip(), ca=int(time.time()) + 120)
     check("future created_at -> 401", st == 401, (st, doc))
     a = auth_header(body)
-    st1, _, _ = rpc(r, "supportedmethods", ip=fresh_ip(), body=body, authz=a)
-    st2, doc, _ = rpc(r, "supportedmethods", ip=fresh_ip(), body=body, authz=a)
-    check("replayed auth event -> 401", st1 == 200 and st2 == 401 and "already used" in doc.get("error", ""), (st1, st2, doc))
+    st1, doc1, _ = rpc(r, "supportedmethods", ip=fresh_ip(), body=body, authz=a)
+    st2, doc2, _ = rpc(r, "supportedmethods", ip=fresh_ip(), body=body, authz=a)
+    check("identical request retried: cached 200, same result",
+          st1 == 200 and st2 == 200 and doc1 == doc2 and doc2.get("result"), (st1, st2, doc1, doc2))
     st, doc, _ = rpc(r, "supportedmethods", key=OTHER, ip=fresh_ip())
     check("valid event by a non-admin -> 403", st == 403 and doc.get("error", "").startswith("restricted:"), (st, doc))
     st, doc, _ = rpc(r, "supportedmethods", ip=fresh_ip(), ctype="application/json")
@@ -202,7 +210,7 @@ def main():
     check("banned pubkey's EVENT -> OK false blocked:", m and m[2] is False and m[3].startswith("blocked:"), m)
     lb = result(r, "listbannedpubkeys")
     check("listbannedpubkeys: NIP-86 ban with reason + config ban marked nostrogotho.conf",
-          {"pubkey": bob.pk, "reason": "spam"} in lb and {"pubkey": CONF_BANNED.pk, "reason": "nostrogotho.conf"} in lb, lb)
+          rec("pubkey", bob.pk, "spam") in lb and rec("pubkey", CONF_BANNED.pk, "nostrogotho.conf", "config") in lb, lb)
     e, doc = err(r, "unbanpubkey", [CONF_BANNED.pk])
     check("unbanpubkey of a config ban -> error (edit the config)", e and "nostrogotho.conf" in doc["error"], doc)
     e, doc = err(r, "allowpubkey", [CONF_BANNED.pk])
@@ -212,7 +220,7 @@ def main():
     check("unbanned: bob publishes", m and m[2] is True, m)
     check("unbanpubkey did not allow-list bob", result(r, "listallowedpubkeys") == [], result(r, "listallowedpubkeys"))
     check("allowpubkey -> true", ok(r, "allowpubkey", [carol.pk, "friend"])[0])
-    check("listallowedpubkeys", result(r, "listallowedpubkeys") == [{"pubkey": carol.pk, "reason": "friend"}], result(r, "listallowedpubkeys"))
+    check("listallowedpubkeys", result(r, "listallowedpubkeys") == [rec("pubkey", carol.pk, "friend")], result(r, "listallowedpubkeys"))
     _, d = nip11(r)
     check("NIP-11 restricted_writes while the allow list is set", d["limitation"]["restricted_writes"] is True, d["limitation"])
     m = w.publish(dave.ev("dave not allowed"))
@@ -225,10 +233,10 @@ def main():
     check("allowevent -> true", ok(r, "allowevent", [dev["id"], "ok this one"])[0])
     m = w.publish(dev)
     check("allow-listed event passes the pubkey allow list", m and m[2] is True, m)
-    check("listallowedevents", result(r, "listallowedevents") == [{"id": dev["id"], "reason": "ok this one"}], result(r, "listallowedevents"))
+    check("listallowedevents", result(r, "listallowedevents") == [rec("id", dev["id"], "ok this one")], result(r, "listallowedevents"))
     check("unallowevent -> true", ok(r, "unallowevent", [dev["id"]])[0] and result(r, "listallowedevents") == [])
     check("banpubkey removes it from the allow list", ok(r, "banpubkey", [carol.pk])[0] and result(r, "listallowedpubkeys") == []
-          and {"pubkey": carol.pk, "reason": ""} in result(r, "listbannedpubkeys"), result(r, "listbannedpubkeys"))
+          and rec("pubkey", carol.pk, "") in result(r, "listbannedpubkeys"), result(r, "listbannedpubkeys"))
     check("allowpubkey removes it from the ban list", ok(r, "allowpubkey", [carol.pk])[0] and
           all(x["pubkey"] != carol.pk for x in result(r, "listbannedpubkeys")), result(r, "listbannedpubkeys"))
     check("unallowpubkey -> true, list empty", ok(r, "unallowpubkey", [carol.pk])[0] and result(r, "listallowedpubkeys") == [])
@@ -259,7 +267,7 @@ def main():
     check("republishing the banned event -> OK false blocked:", m and m[2] is False and m[3].startswith("blocked:"), m)
     got = live.recv(1.0)
     check("banned event not delivered live", got is None or got[0] != "EVENT", got)
-    check("listbannedevents", result(r, "listbannedevents") == [{"id": target["id"], "reason": "illegal"}], result(r, "listbannedevents"))
+    check("listbannedevents", result(r, "listbannedevents") == [rec("id", target["id"], "illegal")], result(r, "listbannedevents"))
     check("moderated events leave the queue", result(r, "listeventsneedingmoderation") == [], result(r, "listeventsneedingmoderation"))
     other = alice.ev("not banned")
     check("other events of the author unaffected", w.publish(other)[2] is True)
@@ -291,8 +299,8 @@ def main():
     check("the API still answers a blocked address (an admin can unblock)", st == 200, (st, doc))
     check("blockip IPv6 and v4-mapped forms", ok(r, "blockip", ["2001:DB8::1"])[0] and ok(r, "blockip", ["::ffff:192.0.2.78", "m"])[0])
     li = result(r, "listblockedips")
-    check("listblockedips: canonical addresses + config ban", {"ip": "192.0.2.77", "reason": "abuse"} in li and {"ip": "2001:db8::1", "reason": ""} in li
-          and {"ip": "192.0.2.78", "reason": "m"} in li and {"ip": "203.0.113.9", "reason": "nostrogotho.conf"} in li, li)
+    check("listblockedips: canonical addresses + config ban", rec("ip", "192.0.2.77", "abuse") in li and rec("ip", "2001:db8::1", "") in li
+          and rec("ip", "192.0.2.78", "m") in li and rec("ip", "203.0.113.9", "nostrogotho.conf", "config") in li, li)
     e, doc = err(r, "unblockip", ["203.0.113.9"])
     check("unblockip of a config ban -> error", e and "nostrogotho.conf" in doc["error"], doc)
     check("unblockip -> true", ok(r, "unblockip", ["2001:db8::1"])[0] and all(x["ip"] != "2001:db8::1" for x in result(r, "listblockedips")))
@@ -324,8 +332,8 @@ def main():
     m = wf.publish(frank.ev("", 28934, [["-"], ["claim", "newcode"]]))
     check("deleted claim no longer admits", m and m[2] is False and m[3].startswith("restricted:"), m)
     check("createrole -> true", ok(r, "createrole", ["mod", "Moderator", "keeps order", 200, 1])[0])
-    e, doc = err(r, "createrole", ["mod", "x", "y", 1, 1])
-    check("createrole of an existing id -> error", e, doc)
+    created, doc = ok(r, "createrole", ["mod", "x", "y", 1, 1])
+    check("createrole of an existing id -> true (idempotent)", created, doc)
     evs, _ = w.req("r1", {"kinds": [33534], "authors": [RELAY.pk]})
     check("33534 role event published", len(evs) == 1 and ["d", "mod"] in evs[0]["tags"] and ["label", "Moderator"] in evs[0]["tags"]
           and ["color", "200"] in evs[0]["tags"] and ["order", "1"] in evs[0]["tags"] and ["-"] in evs[0]["tags"], evs)
@@ -352,15 +360,15 @@ def main():
     check("restart: kind allow list kept", m and m[2] is True and result(r, "listallowedkinds") == [1, 7])
     lb = [x["pubkey"] for x in result(r, "listbannedpubkeys")]
     check("restart: bans kept", bob.pk not in lb and CONF_BANNED.pk in lb, lb)
-    check("restart: banned event still banned and gone", result(r, "listbannedevents") == [{"id": target["id"], "reason": "illegal"}]
+    check("restart: banned event still banned and gone", result(r, "listbannedevents") == [rec("id", target["id"], "illegal")]
           and w.req("q2", {"ids": [target["id"]]})[0] == [] and w.publish(target)[2] is False)
     _, d = nip11(r)
     check("restart: NIP-11 overrides kept", d.get("name") == "New Name" and d.get("icon") == "https://relay.example.com/icon.png", d)
     st, _ = nip11(r, "192.0.2.77")
-    check("restart: blocked IP still refused", st == 403 and {"ip": "192.0.2.77", "reason": "abuse"} in result(r, "listblockedips"), st)
+    check("restart: blocked IP still refused", st == 403 and rec("ip", "192.0.2.77", "abuse") in result(r, "listblockedips"), st)
     check("restart: claims kept", result(r, "listclaims") == ["confcode"])
-    e1, e2 = ok(r, "editrole", ["vip", "VIP+", "", 50, 3]), err(r, "createrole", ["mod", "a", "b", 1, 1])
-    check("restart: roles kept", e1[0] and e2[0], (e1, e2))
+    e1, e2 = ok(r, "editrole", ["vip", "VIP+", "", 50, 3]), ok(r, "createrole", ["mod", "a", "b", 1, 1])
+    check("restart: roles kept (createrole of existing id is still true)", e1[0] and e2[0], (e1, e2))
     check("assignrole a second role", ok(r, "assignrole", [eve.pk, "vip"])[0])
     mem, _ = w.req("m4", {"kinds": [13534], "authors": [RELAY.pk]})
     tag = next((x for x in mem[0]["tags"] if x[:2] == ["member", eve.pk]), None) if mem else None
@@ -371,8 +379,8 @@ def main():
     mem, _ = w.req("m3", {"kinds": [13534], "authors": [RELAY.pk]})
     check("deleterole: 33534 gone, kind 5 for its address, 13534 without it",
           evs == [] and any(["a", "33534:%s:mod" % RELAY.pk] in x["tags"] for x in dels) and ["member", eve.pk, "vip"] in mem[0]["tags"], (evs, dels, mem))
-    e, doc = err(r, "deleterole", ["mod"])
-    check("deleterole of an unknown id -> error", e, doc)
+    deleted, doc = ok(r, "deleterole", ["mod"])
+    check("deleterole of an unknown id -> true (idempotent)", deleted, doc)
     check("changerelayname '' restores the config value", ok(r, "changerelayname", [""])[0] and nip11(r)[1].get("name") == "Config Name")
     check("unbanevent -> true", ok(r, "unbanevent", [target["id"]])[0] and result(r, "listbannedevents") == [])
     m = w.publish(target)
@@ -435,6 +443,107 @@ def main():
           m and m[2] is False and m[3].startswith("blocked:")
           and 86 not in d.get("supported_nips", [])
           and st2 == 405, (m, d.get("supported_nips"), st2, doc))
+
+    # ---- interop: WatchTower and Norma NIP-98 construction (local relay only) ----
+    r = relay()
+    body = json.dumps({"method": "supportedmethods", "params": []}).encode()
+    # WatchTower: u = absolute HTTP URL (URL.toString() trailing slash), 8-byte
+    # nonce, payload of the exact body, empty content; on 401/403 it would retry
+    # with the websocket form of u. We accept both on the first try.
+    wt = auth_header(body, u="https://relay.example.com/", nonce=os.urandom(8).hex())
+    st, doc, _ = rpc(r, "supportedmethods", body=body, authz=wt, ip=fresh_ip())
+    check("WatchTower: https u + 8-byte nonce + Content-Type -> 200", st == 200 and doc.get("result"), (st, doc))
+    wt2 = auth_header(body, u="wss://relay.example.com/", nonce=os.urandom(8).hex())
+    st, doc, _ = rpc(r, "supportedmethods", body=body, authz=wt2, ip=fresh_ip())
+    check("WatchTower: wss:// twin of u (the 401/403 retry form) -> 200", st == 200 and doc.get("result"), (st, doc))
+    # Norma: u = https base with no trailing slash, no nonce, no Content-Type.
+    # An identical retry in the same second must succeed (cached response).
+    norma_body = json.dumps({"method": "banpubkey", "params": [Key().pk, ""]}).encode()
+    norma_u = "https://relay.example.com"   # UrlStore.getBaseUrl(), often no slash
+    norma_auth = auth_header(norma_body, u=norma_u, nonce=False)
+    st1, d1, _ = rpc(r, "banpubkey", body=norma_body, authz=norma_auth, ctype=None, ip=fresh_ip())
+    st2, d2, _ = rpc(r, "banpubkey", body=norma_body, authz=norma_auth, ctype=None, ip=fresh_ip())
+    check("Norma: no Content-Type, u without trailing slash, empty reason, same-second retry succeeds",
+          st1 == 200 and d1 == {"result": True} and st2 == 200 and d2 == d1, (st1, d1, st2, d2))
+    st, doc, _ = rpc(r, "supportedmethods", body=body, authz=auth_header(body), ctype=None, ip=fresh_ip())
+    check("POST with no Content-Type is accepted", st == 200 and doc.get("result"), (st, doc))
+
+    # ---- kind allow list: disallowkind of the last allowed kind returns to all kinds ----
+    r.stop()
+    r = relay()
+    w = WS(r.port)
+    check("allowkind 1 then 7", ok(r, "allowkind", [1])[0] and ok(r, "allowkind", [7])[0]
+          and result(r, "listallowedkinds") == [1, 7])
+    check("disallowkind of one allowed kind drops it only (not added to deny)",
+          ok(r, "disallowkind", [7])[0] and result(r, "listallowedkinds") == [1]
+          and result(r, "listdisallowedkinds") == [])
+    m = w.publish(Key().ev("kind 7 while 1 is the only allowed", 7))
+    check("kind 7 refused while 1 remains on the allow list", m and m[2] is False, m)
+    check("disallowkind of the last allowed kind clears the allow list",
+          ok(r, "disallowkind", [1])[0] and result(r, "listallowedkinds") == []
+          and result(r, "listdisallowedkinds") == [])
+    m1 = w.publish(Key().ev("kind 1 after clear", 1))
+    m7 = w.publish(Key().ev("kind 7 after clear", 7))
+    check("after the last disallowkind, kinds 1 and 7 publish again",
+          m1 and m1[2] is True and m7 and m7[2] is True, (m1, m7))
+    check("disallowkind of a kind not on the allow list still fills the deny list",
+          ok(r, "disallowkind", [42])[0] and result(r, "listdisallowedkinds") == [42])
+    m = w.publish(Key().ev("kind 42 denied", 42))
+    check("explicit deny still refuses", m and m[2] is False, m)
+
+    # ---- kind 10084 owner/admin ban list (haven-compatible convention) ----
+    r.stop()
+    r = relay()
+    w = WS(r.port)
+    victim, eve, ignored = Key(), Key(), Key()
+    ts = int(time.time())
+    ev = RELAY.ev("", 10084, [["p", victim.pk], ["p", RELAY.pk], ["p", ADMIN.pk], ["p", "not-a-pubkey"]], ca=ts)
+    m = w.publish(ev)
+    check("operator kind 10084 stored", m and m[2] is True, m)
+    m = w.publish(victim.ev("victim banned by 10084"))
+    check("p tag on the operator's 10084 is a write ban", m and m[2] is False and "10084" in (m[3] or ""), m)
+    m = w.publish(RELAY.ev("operator still writes", 1))
+    check("operator cannot appear on their own 10084 ban list", m and m[2] is True, m)
+    lb = result(r, "listbannedpubkeys")
+    check("listbannedpubkeys: 10084 entry has source=list; operator and admin are absent",
+          rec("pubkey", victim.pk, "on the owner's kind 10084 ban list", "list") in lb
+          and all(x["pubkey"] not in (RELAY.pk, ADMIN.pk) for x in lb), lb)
+    e, doc = err(r, "unbanpubkey", [victim.pk])
+    check("unbanpubkey cannot lift a 10084 ban", e and "10084" in doc.get("error", ""), doc)
+    m = w.publish(victim.ev("still banned after API unban"))
+    check("victim still banned after unbanpubkey", m and m[2] is False, m)
+    e, doc = err(r, "banpubkey", [RELAY.pk, "nope"])
+    check("banpubkey of the operator is refused", e and "cannot ban" in doc.get("error", ""), doc)
+    e, doc = err(r, "banpubkey", [ADMIN.pk, "nope"])
+    check("banpubkey of a NIP-86 admin is refused", e, doc)
+    # encrypted / content-only list: no public hex p tags -> that author's contribution is empty
+    ev = RELAY.ev("NIP44-ciphertext-placeholder", 10084, [], ca=ts + 1)
+    check("operator 10084 with no public p tags is stored", w.publish(ev)[2] is True)
+    m = w.publish(victim.ev("cleared by empty 10084"))
+    check("empty public 10084 clears that author's bans", m and m[2] is True, m)
+    # union of admin + operator lists; replacing one does not drop the other
+    ev_op = RELAY.ev("", 10084, [["p", victim.pk]], ca=ts + 2)
+    ev_ad = ADMIN.ev("", 10084, [["p", eve.pk]], ca=ts + 2)
+    check("operator and admin 10084 stored", w.publish(ev_op)[2] is True and w.publish(ev_ad)[2] is True)
+    m1, m2 = w.publish(victim.ev("union victim")), w.publish(eve.ev("union eve"))
+    check("union of operator and admin 10084 bans both p tags",
+          m1[2] is False and m2[2] is False, (m1, m2))
+    ev_op = RELAY.ev("", 10084, [], ca=ts + 3)
+    check("operator clears only their contribution", w.publish(ev_op)[2] is True)
+    m1, m2 = w.publish(victim.ev("victim free")), w.publish(eve.ev("eve still"))
+    check("after operator clears, only the admin's p tag remains banned",
+          m1[2] is True and m2[2] is False, (m1, m2))
+    # a non-admin 10084 is stored and ignored
+    ev_x = OTHER.ev("", 10084, [["p", ignored.pk]], ca=ts + 4)
+    check("non-admin 10084 stored", w.publish(ev_x)[2] is True)
+    m = w.publish(ignored.ev("should not be banned"))
+    check("non-admin 10084 is ignored for admission", m and m[2] is True, m)
+    r.stop(signal.SIGKILL); r.start()
+    w = WS(r.port)
+    m = w.publish(eve.ev("still banned after restart"))
+    check("10084 ban list survives SIGKILL restart", m and m[2] is False and "10084" in (m[3] or ""), m)
+    r.stop()
+
     r.stop()
     return summary()
 

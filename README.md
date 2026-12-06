@@ -109,6 +109,7 @@ docs/QUERY-RESEARCH.md for the measured design and future work.
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layers, threads, request paths, shortcuts and their tests. |
 | [docs/CHORD-DSHT.html](docs/CHORD-DSHT.html) | Proposed federation profile, routing walkthrough, runnable placement vectors and pilot release gates. Download and open in a browser. |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Running a public relay. |
+| [docs/NIP-86.md](docs/NIP-86.md) | NIP-86 operator how-to: config, nginx, WatchTower, Norma. |
 | [PLATFORM.md](PLATFORM.md) | The C / OS contract the code is written against. |
 | [BENCHMARKS.md](BENCHMARKS.md), [SCALING.md](SCALING.md) | Measured performance. |
 

@@ -42,6 +42,7 @@
  *   ip_blocked                   any thread
  *   commit_check                 the writer thread
  *   http_match, http_serve       a loop thread; the reply from any thread
+ *   on_event_committed           the writer thread, after dispatch
  * Ownership: hook arguments are borrowed for the call; build_count and
  * info_document return malloc'd strings the core frees.
  * Configuration: hooks read the running config with ng_cfg() / ng_lim() /
@@ -169,6 +170,12 @@ typedef struct nip_plugin {
      * reply, now or later from another thread. */
     bool (*http_match)(const char *method, size_t method_len, const char *headers, size_t headers_len, void *ctx);
     void (*http_serve)(const nip_http_request_t *request, nip_http_reply_fn reply, void *h, void *ctx);
+
+    /* Writer thread, after this event was handled in the current transaction.
+     * stored is true when the event is now in the database (including a
+     * replaceable that replaced an older one), false when it was rejected or
+     * was a duplicate. */
+    void (*on_event_committed)(const event_t *event, bool stored, void *ctx);
 
     struct nip_plugin *next;
 } nip_plugin_t;

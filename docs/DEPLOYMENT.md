@@ -53,7 +53,8 @@ SCALING.md (file descriptor and proxy-tuple limits).
 
 ### NIP-86 management API behind nginx
 
-The management API (NOSTR_COMPATABILITY.md "NIP-86") is served on the same
+The operator how-to (config, nginx, WatchTower, Norma, kind lists, kind 10084)
+is [NIP-86.md](NIP-86.md). The management API (NOSTR_COMPATABILITY.md "NIP-86") is served on the same
 URL as the WebSocket and NIP-11: an HTTP `POST` with
 `Content-Type: application/nostr+json+rpc`. The `location /` block above
 already carries it. Check four things:
