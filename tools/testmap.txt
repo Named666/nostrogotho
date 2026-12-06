@@ -10,7 +10,7 @@ src/*/crypto.*            ctest:test_crypto ctest:test_sha256 ctest:test_schnorr
 src/*/schnorr_batch.*     ctest:test_schnorr_batch nips
 src/*/relay_wire.*        ctest:test_relay_wire overload nips tricks
 src/*/ws_proto.*          ctest:test_ws_proto ws_conformance
-src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86 zdr
+src/*/ngws/*              ctest:test_ws_proto ws_conformance overload listen_backlog nip86 zdr tls
 src/*/ng_config.*         ctest:test_config_parse config reload mirror
 src/*/ratelimit.*         ctest:test_ratelimit config reload nip86
 src/*/ring.*              ctest:test_ring segment
