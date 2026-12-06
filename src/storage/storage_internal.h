@@ -148,6 +148,11 @@ void ngdb_gen_touch(int kind);   /* change generations: mark an inserted event's
 uint64_t ngdb_seq_take(void);
 void ngdb_mem_inserted(uint64_t seq);
 void ngdb_mem_settle(void);
+/* Mirroring seq tracking (storage_write.c): the newest seq at open; after
+ * a COMMIT / ROLLBACK of the writer's transaction. */
+void ngdb_seq_init(int64_t max_seq);
+void ngdb_seq_commit(void);
+void ngdb_seq_rollback(void);
 
 /* storage_read.c */
 event_t *ngdb_get_event_by_id(const char *id);
@@ -155,6 +160,7 @@ ng_status_t ngdb_send_records(send_records_callback_t sender, const char *sub,
                        const filter_t *filters, size_t filters_count,
                        bool do_count, int *out_count, bool *out_more);
 ng_status_t ngdb_scan_records(const filter_t *filter, size_t cap, send_records_callback_t sender, bool *over);
+int ngdb_scan_seq(int64_t after, int max, int64_t relay_id, storage_seq_cb cb, void *arg);
 ng_status_t ngdb_count_hll(const filter_t *filter, int offset, int *out_count, uint8_t hll[256]);
 
 #endif /* STORAGE_INTERNAL_H_ */

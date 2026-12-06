@@ -1,6 +1,7 @@
 /* ng_config - see ng_config.h. */
 #include "ng_config.h"
 #include "hex.h"
+#include "json_lite.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -82,7 +83,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(query_threads); KEEP(listen_backlog);
     KEEP(conn_outbound_max); KEEP(total_outbound_max); KEEP(worker_queue_max);
     KEEP(writer_queue_max); KEEP(conn_pending_max); KEEP(read_pause); KEEP(stats_log_secs);
-    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire); KEEP(verified);
+    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire); KEEP(verified); KEEP(mirror);
     KEEP(limits.max_message_length); KEEP(limits.search); KEEP(limits.tag_index_letters);
     KEEP(limits.tag_index_max_per_event); KEEP(limits.tag_index); KEEP(limits.tag_index_memory_mb);
     KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
@@ -230,6 +231,71 @@ ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays) {
     return NG_OK;
 }
 
+ng_status_t ng_mirror_parse(const char *line, ng_mirror_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->push = true;
+    bool dir_set = false;
+    const char *p = line;
+    for (int tok = 0;; tok++) {
+        while (isspace((unsigned char) *p)) p++;
+        if (!*p) break;
+        if (*p == '{') {                         /* the filter: the rest of the line */
+            size_t n = strlen(p);
+            while (n && isspace((unsigned char) p[n - 1])) n--;
+            if (!tok || jl_value_len(p, n) != n || p[n - 1] != '}') return NG_E_INVALID;
+            if (n >= sizeof(out->filter)) return NG_E_RANGE;
+            memcpy(out->filter, p, n); out->filter[n] = '\0';
+            break;
+        }
+        const char *e = p;
+        while (*e && !isspace((unsigned char) *e)) e++;
+        size_t n = (size_t) (e - p);
+#define IS(w) (n == sizeof(w) - 1 && !memcmp(p, w, n))
+        if (!tok) {
+            size_t sch = !strncmp(p, "ws://", 5) ? 5 : !strncmp(p, "wss://", 6) ? 6 : 0;
+            if (!sch || n <= sch) return NG_E_INVALID;
+            if (n > NG_ACQ_MAX_URL) return NG_E_RANGE;
+            memcpy(out->url, p, n); out->url[n] = '\0';
+        } else if (!dir_set && (IS("push") || IS("pull") || IS("both"))) {
+            dir_set = true;
+            out->push = !IS("pull"); out->pull = !IS("push");
+        } else if (IS("auth")) out->auth = true;
+        else if (IS("from=start")) out->from_start = true;
+        else if (IS("from=now")) out->from_start = false;
+        else return NG_E_INVALID;
+#undef IS
+        p = e;
+    }
+    return out->url[0] ? NG_OK : NG_E_INVALID;
+}
+
+int ng_mirror_count(const char *list) {
+    int n = 0;
+    for (const char *p = list; *p; n++) {
+        const char *e = strchr(p, '\n');
+        if (!e) { n++; break; }
+        p = e + 1;
+    }
+    return n;
+}
+
+bool ng_mirror_get(const char *list, int i, ng_mirror_t *out) {
+    const char *p = list;
+    for (int k = 0; *p; k++) {
+        const char *e = strchr(p, '\n');
+        size_t n = e ? (size_t) (e - p) : strlen(p);
+        if (k == i) {
+            char line[NG_MIRROR_LINE];
+            if (n >= sizeof line) return false;
+            memcpy(line, p, n); line[n] = '\0';
+            return ng_mirror_parse(line, out) == NG_OK;
+        }
+        if (!e) break;
+        p = e + 1;
+    }
+    return false;
+}
+
 bool ng_parse_size(const char *v, size_t lo, size_t hi, size_t *out) {
     char *end;
     if (!v || *v == '-') return false;      /* strtoull would wrap negatives */
@@ -295,7 +361,7 @@ bool ng_parse_duration(const char *v, size_t lo, size_t hi, size_t *out) {
 }
 
 /* Value kinds of the key table. */
-typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST, K_DUR, K_VMODE } kind_t;
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -421,6 +487,7 @@ static const cfg_key_t keys[] = {
     { "verified_users_connect_to", K_STR, 0, sizeof(((ng_verified_t *) 0)->connect_to), F(verified.connect_to) },
     { "verified_users_allow_private", K_INT, 0, 1,                       F(verified.allow_private) },
     { "projections",        K_INT,     0, 1,                             F(projections) },
+    { "mirror",             K_MIRROR,  0, sizeof(((ng_config_t *) 0)->mirror), F(mirror) },
 };
 #undef F
 
@@ -493,6 +560,16 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         memcpy(field + have, value, n + 1);
         return NG_OK;
     }
+    case K_MIRROR: {                            /* repeatable: one entry per line */
+        ng_mirror_t m;
+        ng_status_t st = ng_mirror_parse(value, &m);
+        if (st != NG_OK) return st;
+        size_t n = strlen(value), have = strlen(field);
+        if (ng_mirror_count(field) >= NG_MIRROR_MAX || have + (have ? 1 : 0) + n >= k->hi) return NG_E_RANGE;
+        if (have) field[have++] = '\n';
+        memcpy(field + have, value, n + 1);
+        return NG_OK;
+    }
     case K_HEX64:
         if (*value && (strlen(value) != 64 || !hex_is(value, 64))) return NG_E_INVALID;
         memcpy(field, value, strlen(value) + 1);
@@ -509,9 +586,11 @@ static char *trim(char *s) {
     return s;
 }
 
+/* '#' starts a comment at the start of the line or after white space, so a
+ * value can hold one elsewhere (a filter's "#t" tag key, "relay#2"). */
 ng_status_t ng_config_parse_line(char *line, char **key, char **value) {
-    char *comment = strchr(line, '#');
-    if (comment) *comment = '\0';
+    for (char *c = line; (c = strchr(c, '#')) != NULL; c++)
+        if (c == line || isspace((unsigned char) c[-1])) { *c = '\0'; break; }
     char *k = trim(line);
     if (!*k) return NG_E_AGAIN;
     char *eq = strchr(k, '=');

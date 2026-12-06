@@ -38,7 +38,7 @@ output and posts it to the I/O loop that owns the socket.
 |---|---|
 | `ng-query-N`, `ng-qheavy-N` | stored phase of REQ/COUNT: 2 x workers light threads, half as many at nice 10 for connections whose queries average > 10 ms CPU |
 | `projector` | follow graph and interest tables |
-| `acquire` | pulls from upstream relays |
+| `acquire` | pulls from upstream relays; pushes to mirror upstreams (section 7) |
 | `segment` | bulk import |
 | memidx snapshot | writes the memidx snapshot |
 | WAL checkpoint | checkpoints the WAL |
@@ -82,6 +82,7 @@ build.
 | ratelimit | per-IP / per-pubkey token buckets, published state | `rl_state_t` (published), bucket tables | key → allow? |
 | keyset | hash set of 32-byte keys with string values (linear probing, backward-shift delete) | caller-owned table | key → value |
 | ring | binary event segment format (records, CRC) | – | events ↔ segment bytes |
+| pushq | the in-flight window of one push upstream: seq order, settled cursor, retries (pure bookkeeping) | caller-owned ring | sent / answers → cursor |
 | negentropy | NIP-77 range-based set reconciliation | per-session storage | item lists ↔ messages |
 | **net** (`src/net`) | | | |
 | ws_proto | RFC 6455 pure functions: accept key, frame header, unmask, UTF-8 check | – | bytes → frames |
@@ -110,7 +111,7 @@ build.
 | ngb_outbox | per-loop outbound queues worker → I/O loop | per-loop queues | replies → sockets |
 | *services (in `src/core`)* | | | |
 | projector | follow/interest projections from the outbox table | projector thread, its connection | outbox rows → projection rows |
-| acquire, acquire_tls | pull events from upstream relays (WS client, BearSSL TLS) | acquire thread, upstream sockets | upstream → writer |
+| acquire, acquire_tls | pull events from upstream relays (WS client, BearSSL TLS); mirror lines: pull with their own filter, push stored events after a durable seq cursor (section 7) | acquire thread, upstream sockets, its read connection | upstream → writer; event table → upstream |
 | segment | export / verify / import of ring segments and JSONL | import thread | files ↔ events |
 | *main* (`src/core/main.c`) | CLI, startup, signals, config watcher | watcher thread | argv → process |
 
@@ -199,6 +200,8 @@ and the test that covers that input. ✗ means a test was added in this pass (se
 | **NIP-86 admission checks** take no lock while a list is empty (per-list counts in atomics) | nips/nip86.c | a ban committed while an event it covers is already queued (the worker read the count before the commit) | the writer re-checks banned ids and authors before storing (`nip86_commit_check`); test_nip86 (ban, then publish); TSan tier |
 | **Deferred HTTP reply** (`ngws_http_later`): the socket parks in `ST_HTTP_WAIT`, the reply is posted to its loop from the writer | net/ngws/ngws_handshake.c | the client closes before the reply (use after free); pipelined bytes arriving while parked; replying twice | `on_close` detaches the handle, so the late reply is freed unsent; input in WAIT is ignored; one reply per handle by API. test_nip86: 20 FIN and 20 RST hang-ups before the reply, then the relay still serves and the FIN-closed jobs committed (ASan/TSan tiers) |
 | **Writer jobs with a SAVEPOINT** (`ngb_writer_job`): NIP-86 changes run inside the batch transaction; memory is changed before COMMIT | core/ngb_writer.c, nips/nip86.c | the job fails halfway (rows written, memory not); the batch COMMIT fails after the job's memory change | a failed job rolls back to its savepoint, drops the events it emitted (`relay_core_drop_emits_from`) and reloads memory from the DB; a failed COMMIT reloads memory and answers 500. The reply is sent only from `done(durable)`. test_nip86: SIGKILL right after the replies, every list intact after the restart |
+| **Push cursor = event seq** (mirroring, section 7): the rowid order is the commit order, so a cursor "everything ≤ seq answered" never skips | storage_write.c, acquire.c | SQLite hands a deleted newest row's seq out again (no AUTOINCREMENT): a pusher already past it would skip the new row; a cursor above MAX(seq) after a restart | the writer tracks inserts at or below the highest seq it has inserted and publishes the lowest after COMMIT (`storage_seq_reused_take`), the pusher steps back to it; at startup a cursor above MAX(seq) is clamped. test_mirror: replaceable update whose old row was the newest (same seq) is pushed |
+| **Pusher wake by flag** (`acquire_push_notify`): the writer wakes the acquire loop after a COMMIT only when a pusher set `push_idle` | acquire.c, ngb_writer.c | a commit between the pusher's last read and setting the flag (lost wakeup) | the pusher sets the flag, then reads the head again before sleeping; the 100 ms tick is the fallback. test_mirror real-time push (50 events mirrored in ~0.1 s) |
 | **NIP-98 replay cache**: 4096 ids, each until `created_at + 61 s`, only for admin-authenticated requests | nips/nip86.c | more than 4096 admin requests in two minutes (the cache would have to evict a live id) | a full cache refuses with 429 instead of evicting; test_nip86 (replay → 401) |
 
 ### 5.1 Restart handover (SIGUSR2)
@@ -274,3 +277,89 @@ SIGTERM mid-handover).
 The refactor commits that close the B- and ✗-items, and the measurements
 behind each design change, are in docs/PERF-REFACTOR.md §7. The NIP-50
 index is fed after OK; that path and the later publish numbers are in §8.
+
+## 7. Mirroring
+
+Config: `mirror = <ws(s)://url> [push|pull|both] [auth] [from=now|from=start] [<filter>]`,
+one line per upstream, at most 16 (nostrogotho.conf; deployment: docs/DEPLOYMENT.md
+"Mirroring"). Code: `core/acquire.c` (sessions), `util/pushq.c` (window),
+`storage_write.c` / `storage_read.c` (seq head, reuse, `scan_seq`).
+
+**What was asked, what was cut.** The models were strfry's stream/router (a
+memory-only cursor taken from the newest event at startup, so events stored
+while the link is down are lost; OK false only logged; no AUTH) and haven's
+blastr (fire-and-forget to a list, no retry, no persistence). Questioned:
+- *A queue from the writer to the pushers.* Deleted: the event table already is
+  a durable, ordered queue. The pusher reads it; the writer does not know it
+  exists except for one wake-up call.
+- *Ephemeral events.* Not mirrored: they are never stored, and at-least-once
+  delivery needs a stored copy. A push of ephemeral traffic is a relay
+  broadcast feature, not mirroring.
+- *Hot reload of mirror lines.* Cut for now: a change needs a restart (the
+  config watcher keeps the startup value, `KEEP(mirror)`). Reloading means
+  starting and stopping sessions on a live thread; restarting is cheap because
+  every cursor is durable.
+- *Eliminating the A ↔ B echo.* Bounded instead (below).
+- *A separate pull engine.* pull lines are acquire sessions with their own
+  filter; push lines share the transport (URL parse, WS client, BearSSL TLS,
+  frames, backoff, read pause, byte budget) and the acquire thread.
+
+**Design.**
+- *The queue is the event table.* A push session holds a cursor (an event
+  `seq`: every seq ≤ cursor is settled for that upstream). It reads rows after
+  its read position with one bounded statement (`scan_seq`, 256 rows) on the
+  acquire thread's own read connection, skips what it must not send, renders
+  and sends the rest as `["EVENT", …]`. Reading stops when the window is full
+  (256 unsettled events) or 1 MiB of output is unsent, and after 4096 rows the
+  pump yields to the loop (fairness with the other sessions: the existing loop,
+  no new scheduler). Memory per upstream is the window, not the backlog: 20 000
+  × 1 KB events caught up in ~3 s with +16 MB RSS peak (test_mirror).
+- *Settling* (`pushq`). OK true and `duplicate:` settle; `rate-limited:`,
+  `error:` and `auth-required:` mark the entry for a retry after an exponential
+  backoff with jitter (`acquire_reconnect_min_ms` .. `max_ms`, one step per
+  round); any other refusal (`blocked:`, `invalid:`, `pow:`, `restricted:` …)
+  settles it as rejected and is counted. The cursor is
+  `ring empty ? read position : oldest unsettled seq − 1`, so it only ever
+  covers answered events. No answer for 30 s: reconnect and resend.
+- *Durability without a new fsync.* Every second a moved cursor is handed to
+  the single writer (`ngb_writer_meta`, the `fetch_cursor` table, stream
+  `push`) and commits with the next batch. A crash resends at most the window
+  plus one second of answers, all of which the upstream answers `duplicate:`;
+  nothing is skipped. The writer never waits for the network and the publish
+  path is unchanged: the pusher starts reading only rows a COMMIT made visible,
+  and the writer's only extra work is `acquire_push_notify()` (one atomic load
+  unless a pusher is idle).
+- *Seq reuse.* Without AUTOINCREMENT, SQLite gives a deleted newest row's seq to
+  the next insert (a replaceable update does this). The writer notes inserts at
+  or below the highest seq it has inserted and publishes the lowest one after
+  COMMIT; each pusher steps its read position back to it. At startup a cursor
+  above `MAX(seq)` is clamped.
+- *Loops.* (1) Event ids: an echo of an event the peer already has is answered
+  `duplicate:` and creates no new row, so A → B → A stops after one extra
+  message per event (test: 60 events, 60 duplicates, then no growth).
+  (2) Provenance: an event that upstream supplied (pulled from it, an
+  `event_source` row) is never pushed back to it, so `both` ↔ `both` sends most
+  events once. (3) NIP-70 protected events are never pushed (only their author
+  may publish them elsewhere).
+- *New upstream.* `from=now` (default) starts at the current head, like strfry
+  and blastr; `from=start` uploads everything stored. The first cursor is
+  written at startup; later filter changes keep it (forward only).
+- *AUTH.* With `auth`, a NIP-42 challenge is answered with a kind 22242 event
+  signed by the relay key (`relay_secret_key_file`, required at startup); EVENTs
+  refused `auth-required:` are retried once it is accepted. Without `auth`,
+  such a refusal is logged once and the cursor holds (lag grows in /metrics).
+- *Metrics* (`metrics = 1`), per push upstream, label `url`:
+  `nostrogotho_mirror_connected`, `_lag` (head seq − cursor), `_cursor`,
+  `_sent_total`, `_ok_total`, `_duplicate_total`, `_rejected_total`,
+  `_retried_total`, `_skipped_total`, `_reconnects_total`; and a summary line
+  per upstream at shutdown.
+
+**Open items.** Hot reload of mirror lines; NIP-77 (negentropy) for a push
+upstream's first catch-up instead of `from=start`; recognising a peer relay by
+its AUTH key to cut the one-echo-per-event in push ↔ push; ephemeral fan-out.
+
+Tests: tests/test_mirror.py (local nostrogotho, strfry, the in-process fake
+upstream: real-time, SIGKILL resume, upstream down/up, OK false variants,
+filters, protected, loops, AUTH, 20k backlog, seq reuse, pull, config errors),
+tests/test_pushq.c, tests/test_config_parse.c.
+

@@ -179,6 +179,7 @@ static size_t metrics_text(char *b, size_t cap) {
         M("repair_runs_total", "counter", "NIP-77 repair runs started.", a.repair_runs);
         M("repair_need_total", "counter", "Events NIP-77 repair found missing here.", a.repair_need);
     }
+    if (n < cap) n += acquire_mirror_metrics(b + n, cap - n);   /* nostrogotho_mirror_*, per push upstream */
 #undef M
 #undef ML
     return n < cap ? n : cap;
@@ -244,9 +245,12 @@ static void on_http(ngws_socket_t *s, const ngws_http_req_t *req) {
     }
     if (opt.metrics && req->path_len >= 8 && memcmp(req->path, "/metrics", 8) == 0 &&
         (req->path_len == 8 || req->path[8] == '?' || (req->path[8] == '/' && req->path_len == 9))) {
-        char body[4096];
-        size_t n = metrics_text(body, sizeof body);
+        size_t cap = 8192 + (size_t) acquire_mirror_count() * 6144;   /* 10 mirror series per push upstream */
+        char *body = (char *) malloc(cap);
+        if (!body) { ngws_http_respond(s, "503 Service Unavailable", cors, "text/plain", "", 0); return; }
+        size_t n = metrics_text(body, cap);
         ngws_http_respond(s, "200 OK", cors, "text/plain; version=0.0.4", body, n);
+        free(body);
         return;
     }
     const char *h = req->headers, *e = h + req->headers_len;

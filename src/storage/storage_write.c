@@ -13,6 +13,8 @@
 #include "memidx.h"
 #include "event_tags.h"
 #include "hex.h"
+#include "platform/ng_platform.h"
+#include "platform/ng_atomic.h"
 
 /* store_tags - NIP-01 tag index rows for a just-inserted event (seq): one
  * per tag whose name is an indexed letter (tag_index_letters) and whose
@@ -121,6 +123,41 @@ static bool fts_seq_inserted(sqlite3_int64 seq) {
     if (!fts_step_sql(PS_FTS_DONE_SET, seq - 1, 0, NULL)) { fts_done = -1; return false; }
     fts_done = seq - 1;
     return true;
+}
+
+/* Mirroring (core/acquire.c): push upstreams read the event table in seq
+ * order behind a durable cursor, so they need the newest committed seq and
+ * to hear when a seq they may have passed is handed out again (a reused
+ * max + 1, see fts_seq_inserted). Tracked per insert, published only after
+ * the COMMIT: a reader that went back earlier could miss the new row. */
+static int64_t sq_hi;                            /* writer: newest seq ever inserted (ngdb_seq_init before it starts) */
+static NG_THREAD_LOCAL int64_t sq_tx_max, sq_tx_reuse, sq_tx_hi0 = -1;
+static ng_atomic_llong sq_head, sq_reuse;
+
+void ngdb_seq_init(int64_t max_seq) { sq_hi = max_seq; ng_atomic_store(&sq_head, max_seq); }
+int64_t storage_seq_head(void) { return ng_atomic_load(&sq_head); }
+int64_t storage_seq_reused_take(void) { return ng_atomic_exchange(&sq_reuse, 0); }
+
+static void seq_inserted(int64_t seq) {
+    if (sq_tx_hi0 < 0) sq_tx_hi0 = sq_hi;
+    if (seq <= sq_hi && (!sq_tx_reuse || seq < sq_tx_reuse)) sq_tx_reuse = seq;
+    if (seq > sq_hi) sq_hi = seq;
+    if (seq > sq_tx_max) sq_tx_max = seq;
+}
+
+void ngdb_seq_commit(void) {
+    if (sq_tx_max > ng_atomic_load(&sq_head)) ng_atomic_store(&sq_head, sq_tx_max);
+    if (sq_tx_reuse) {
+        long long old = ng_atomic_load(&sq_reuse);
+        while ((!old || sq_tx_reuse < old) &&
+               !ng_atomic_cas_weak_explicit(&sq_reuse, &old, sq_tx_reuse, NG_MO_SEQ_CST, NG_MO_SEQ_CST)) {}
+    }
+    sq_tx_max = sq_tx_reuse = 0; sq_tx_hi0 = -1;
+}
+
+void ngdb_seq_rollback(void) {
+    if (sq_tx_hi0 >= 0) sq_hi = sq_tx_hi0;      /* the rolled back seqs come again: not a reuse */
+    sq_tx_max = sq_tx_reuse = 0; sq_tx_hi0 = -1;
 }
 
 void ngdb_write_scratch_free(void) {
@@ -331,6 +368,7 @@ static storage_put_t insert_event(const event_t *ev) {
      * failed tag index fails the insert; the writer rolls the batch back. */
     sqlite3_int64 seq = mem ? (sqlite3_int64) mseq : sqlite3_last_insert_rowid(ngdb_conn);
     put_seq_last = (int64_t) seq;
+    seq_inserted((int64_t) seq);
     if (mem) {
         /* On OOM memidx marks itself broken and every tag query takes the
          * JSON scan until restart: the event is stored and found either way. */
@@ -354,8 +392,10 @@ static storage_put_t insert_event(const event_t *ev) {
             sqlite3_reset(del);
         }
         ngdb_mem_settle();
+        if (sqlite3_get_autocommit(ngdb_conn)) ngdb_seq_rollback();
         return full ? STORAGE_PUT_FULL : STORAGE_PUT_FAILED;
     }
+    if (sqlite3_get_autocommit(ngdb_conn)) ngdb_seq_commit();   /* outside a batch: committed already */
     /* Outside a batch transaction (tests, tools): index it now, atomically
      * with the mark. */
     if (ngdb_search_enabled() && sqlite3_get_autocommit(ngdb_conn)) {

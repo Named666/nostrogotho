@@ -30,6 +30,8 @@
 #include "negentropy.h"
 #include "json_util.h"
 #include "hex.h"
+#include "pushq.h"
+#include "event_tags.h"
 
 #define TICK_MS        100
 #define PERSIST_MS     1000
@@ -113,6 +115,13 @@ typedef struct {
     bool f_open; long long f_sent_ms;
     /* NIP-77 repair (acquisition thread): the local snapshot and initiator */
     neg_storage_t r_st; neg_t r_ne; bool r_open; long long r_next_ms, r_sent_ms; int r_fails;
+    /* role (mirroring: docs/ARCHITECTURE.md "Mirroring") */
+    bool acq;                                    /* an acquire upstream: targeted, fetch, repair as configured */
+    bool pull;                                   /* a mirror pulling with its own filter (live + backfill) */
+    int mi;                                      /* its push state mir[mi], -1 none */
+    bool auth;                                   /* answer NIP-42 challenges with the relay key */
+    bool authed; char auth_id[65];               /* our AUTH event and whether the upstream took it */
+    char fbody[480]; uint8_t ffp[32];            /* the stream filter without braces / its fingerprint */
     /* any thread */
     ng_atomic_bool refused;                      /* an EVENT was not stored: replay */
 } sess_t;
@@ -123,9 +132,12 @@ static int t_max_subs;                           /* REQs per relay left for targ
 static pthread_mutex_t int_mu = PTHREAD_MUTEX_INITIALIZER;
 static bool int_pending, int_closed;
 static long long next_interest_ms;
-static sess_t sess[NG_ACQ_MAX_RELAYS];
+#define N_SESS (NG_ACQ_MAX_RELAYS + NG_MIRROR_MAX)
+static sess_t sess[N_SESS];
 static int n_sess;                               /* slots in use (written under int_mu) */
 static int n_static;                             /* the configured upstreams: sess[0, n_static) */
+static int n_mirror_sess;                        /* of them, mirror lines (after the acquire ones) */
+#define WHO(s) ((s)->acq ? "acquire" : "mirror")
 /* hinted relays proposed by int_run, taken by the acquisition thread (int_mu) */
 typedef struct { int64_t relay_id; char url[256]; char *list; int count; storage_cursor_t tcur; bool have_t; int authors; } hint_t;
 static hint_t hints[NG_ACQ_MAX_RELAYS];
@@ -253,7 +265,7 @@ static void take_fetch(long long now) {
     b[n++] = ']';
     for (int i = 0; i < n_sess; i++) {
         sess_t *s = &sess[i];
-        if (s->retired || s->state != S_OPEN || !s->vc) continue;
+        if (s->retired || !s->acq || s->state != S_OPEN || !s->vc) continue;
         ws_send(s, WS_OP_TEXT, b, n);            /* replaces an open ngf REQ (NIP-01) */
         s->f_open = true; s->f_sent_ms = now;
         ng_atomic_fetch_add(&st_f_reqs, 1);
@@ -322,7 +334,7 @@ static void r_start(sess_t *s, long long now) {
     if (!r_db) { if (st->thread_open && !st->thread_open(true)) return; r_db = true; }
     long long until = wall_s() - 60, since = until - A.repair_window_secs;
     char flt[640];
-    int fl = snprintf(flt, sizeof flt, "{%s%s\"since\":%lld,\"until\":%lld}", filter_body, filter_body[0] ? "," : "",
+    int fl = snprintf(flt, sizeof flt, "{%s%s\"since\":%lld,\"until\":%lld}", s->fbody, s->fbody[0] ? "," : "",
                       since < 0 ? 0 : since, until);
     if (fl <= 0 || (size_t) fl >= sizeof flt) return;
     filter_t f;
@@ -407,13 +419,14 @@ static void stat_run(struct storage_context *st, void *arg, bool in_tx) {
     free(j);
 }
 
-static void persist_cursor(sess_t *s, const char *stream, const storage_cursor_t *c) {
+static bool persist_cursor(sess_t *s, const char *stream, const storage_cursor_t *c) {
     cur_job_t *j = (cur_job_t *) malloc(sizeof(*j));
-    if (!j) return;                      /* retried at the next persist tick */
+    if (!j) return false;                /* retried at the next persist tick */
     j->relay_id = s->relay_id;
     snprintf(j->stream, sizeof(j->stream), "%s", stream);
     j->c = *c;
-    if (!ngb_writer_meta(cur_run, j)) free(j);
+    if (!ngb_writer_meta(cur_run, j)) { free(j); return false; }
+    return true;
 }
 
 static void persist_status(sess_t *s, bool ok, const char *err) {
@@ -528,7 +541,7 @@ static void ws_send(sess_t *s, int op, const char *data, size_t len) {
 /* ["REQ",sub,{<filter>,"since":..,"until":..,"limit":..}] */
 static void send_req(sess_t *s, const char *sub, long long since, long long until, int limit) {
     char b[1024];
-    int n = snprintf(b, sizeof(b), "[\"REQ\",\"%s\",{%s%s", sub, filter_body, filter_body[0] ? "," : "");
+    int n = snprintf(b, sizeof(b), "[\"REQ\",\"%s\",{%s%s", sub, s->fbody, s->fbody[0] ? "," : "");
     if (since > 0) n += snprintf(b + n, sizeof(b) - (size_t) n, "\"since\":%lld,", since);
     if (until > 0) n += snprintf(b + n, sizeof(b) - (size_t) n, "\"until\":%lld,", until);
     n += snprintf(b + n, sizeof(b) - (size_t) n, "\"limit\":%d}]", limit);
@@ -557,6 +570,10 @@ static long long start_live(sess_t *s) {
     send_req(s, SUB_LIVE, since, 0, A.backfill_limit);
     return since;
 }
+
+/* The live + backfill streams: an acquire upstream with acquire_firehose
+ * (not a hinted one, those are targeted only), or a mirror line that pulls. */
+static bool streams_on(const sess_t *s) { return s->acq ? A.firehose && !s->dyn : s->pull; }
 
 /* ---------------------------------------------------- targeted REQs ---- */
 /* Writer thread: recompute every session's author list from the
@@ -594,13 +611,14 @@ static void int_run(struct storage_context *st, void *arg, bool in_tx) {
     int idx[NG_ACQ_MAX_RELAYS], n = 0, n_all = 0, dyn_live = 0;
     pthread_mutex_lock(&int_mu);
     for (int i = 0; i < n_sess; i++) {
-        if (sess[i].retired) continue;
+        if (sess[i].retired || !sess[i].acq) continue;          /* mirror lines take no author lists */
         idx[n] = i; ids[n++] = sess[i].relay_id;
         if (i < n_static) n_all = n; else dyn_live++;
     }
     pthread_mutex_unlock(&int_mu);
+    int n_acq = n_static - n_mirror_sess;
     int slots = A.hinted_relays - dyn_live;
-    if (slots > A.max_connections - n_static - dyn_live) slots = A.max_connections - n_static - dyn_live;
+    if (slots > A.max_connections - n_acq - dyn_live) slots = A.max_connections - n_acq - dyn_live;
     int nc = 0;
     char (*curls)[256] = NULL;
     int cauth[NG_ACQ_MAX_RELAYS];
@@ -660,10 +678,10 @@ static void send_targeted(sess_t *s, int k, long long since) {
     if (from >= (size_t) s->t_count) return;
     size_t cnt = (size_t) s->t_count - from < per ? (size_t) s->t_count - from : per;
     size_t alen = cnt * ent - 1;
-    size_t cap = strlen(filter_body) + alen + 128;
+    size_t cap = strlen(s->fbody) + alen + 128;
     char *b = (char *) malloc(cap);
     if (!b) return;
-    int n = snprintf(b, cap, "[\"REQ\",\"" SUB_TGT "%d\",{%s%s\"authors\":[", k, filter_body, filter_body[0] ? "," : "");
+    int n = snprintf(b, cap, "[\"REQ\",\"" SUB_TGT "%d\",{%s%s\"authors\":[", k, s->fbody, s->fbody[0] ? "," : "");
     if (n < 0 || (size_t) n + alen + 64 > cap) { free(b); return; }
     memcpy(b + n, s->t_list + from * ent, alen); n += (int) alen;
     n += snprintf(b + n, cap - (size_t) n, "],\"since\":%lld,\"limit\":%d}]", since, A.backfill_limit);
@@ -723,14 +741,15 @@ static void take_hints(long long now) {
             if (sess[i].relay_id == h->relay_id) dup = true;
             if (sess[i].dyn) dyn_live++;
         }
-        if (slot < 0 && n_sess < A.max_connections && n_sess < NG_ACQ_MAX_RELAYS) slot = n_sess;
+        if (slot < 0 && n_sess - n_mirror_sess < A.max_connections && n_sess < N_SESS) slot = n_sess;
         if (dup || slot < 0 || dyn_live >= A.hinted_relays) { free(h->list); continue; }
         sess_t *s = &sess[slot];
         free(s->rbuf); free(s->msg); free(s->obuf); free(s->t_list); free(s->t_new);
         memset(s, 0, offsetof(sess_t, refused));  /* refused: atomic, a late OK may still touch it */
         ng_atomic_store(&s->refused, false);
         snprintf(s->url, sizeof s->url, "%s", h->url);
-        s->dyn = true;
+        s->dyn = true; s->acq = true; s->mi = -1;
+        snprintf(s->fbody, sizeof s->fbody, "%s", filter_body); memcpy(s->ffp, filter_fp, 32);
         if (slot == n_sess) n_sess++;
         if (!parse_url(s)) { s->retired = true; free(h->list); continue; }
         s->relay_id = h->relay_id;
@@ -765,16 +784,353 @@ static void take_targeted(sess_t *s) {
 
 static void start_streams(sess_t *s) {
     if (s->t_list) start_targeted(s);
-    if (!A.firehose || s->dyn) return;           /* targeted only (hinted relays always are) */
+    if (!streams_on(s)) return;                  /* targeted only (hinted relays always are), or push only */
     long long since = start_live(s);
     if (!s->have_live && A.backfill_jobs > 0 && A.max_subs_per_relay >= 2 && s->bf.reconcile_state == BF_NONE) {
         /* first contact: the history before the live window */
-        memcpy(s->bf.fingerprint, filter_fp, 32);
+        memcpy(s->bf.fingerprint, s->ffp, 32);
         s->bf.since = 0; s->bf.until = since; s->bf.reconcile_state = BF_ACTIVE;
         persist_cursor(s, "backfill", &s->bf);
     }
     s->bf_open = false; s->bf_pending = false;
     start_backfill_page(s);
+}
+
+/* ----------------------------------------------------- push mirroring ---- */
+/* A mirror line with push (docs/ARCHITECTURE.md "Mirroring") forwards the
+ * stored events its filter takes to that upstream, in commit order. The
+ * event table is the queue: the session reads rows after its cursor (a
+ * seq) on this thread's read connection, one bounded statement at a time,
+ * so a slow or absent upstream costs no memory and the writer never waits
+ * for it. pushq holds the in-flight window (PUSH_WINDOW events and
+ * PUSH_OUT_MAX bytes of unsent output at most); the cursor moves only past
+ * events the upstream settled (OK true, "duplicate:", or a rejection that
+ * retrying cannot fix) and is persisted by the writer every PERSIST_MS
+ * with the next batch, so a restart or reconnect resends at most the
+ * window (the upstream answers those "duplicate:"). Not sent: events that
+ * upstream supplied (provenance), NIP-70 protected events (only their
+ * author may publish them), and ephemeral events (never stored).
+ * rate-limited / error / auth-required hold the cursor and retry after an
+ * exponential backoff with jitter. New rows wake the loop
+ * (acquire_push_notify, from the writer after its COMMIT) when a session
+ * is idle; the 100 ms tick is the fallback. */
+#define PUSH_WINDOW     256                     /* events in flight per upstream */
+#define PUSH_OUT_MAX    (1u << 20)              /* unsent output bytes before reading stops */
+#define PUSH_SCAN       256                     /* rows per statement */
+#define PUSH_SCAN_MAX   4096                    /* rows per pump before yielding to the loop */
+#define PUSH_OK_TIMEOUT_MS 30000                /* an EVENT unanswered this long: reconnect */
+
+typedef struct {
+    int si;                                     /* its session */
+    filter_t f; bool f_all;                     /* the push filter; f_all: every event */
+    pushq_t q;
+    int64_t durable;                            /* the cursor as last handed to the writer */
+    long long persist_ms, retry_at_ms;
+    int retry_backoff_ms;
+    bool warned_auth, stop, budget_out, found;
+    int scanned;                                /* rows read in this pump */
+    int64_t want;                               /* the seq a retry looks for */
+    long long now;
+    /* metrics: written here, read by /metrics (I/O threads) */
+    ng_atomic_llong m_cur;
+    ng_atomic_bool m_open;
+    ng_atomic_ullong m_sent, m_ok, m_dup, m_rejected, m_retried, m_skipped, m_reconnects;
+} mir_t;
+
+static mir_t mir[NG_MIRROR_MAX];
+static int n_mir;
+static ng_atomic_bool push_idle;                 /* a session caught up: the writer may wake the loop */
+static pthread_mutex_t wake_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool wake_ok;                             /* the loop exists (under wake_mu) */
+static uint32_t jit_state = 0x2545f491u;
+
+static int jitter(int ms) {                      /* ms/2 + [0, ms/2] */
+    jit_state ^= jit_state << 13; jit_state ^= jit_state >> 17; jit_state ^= jit_state << 5;
+    return ms / 2 + (int) (jit_state % (uint32_t) (ms / 2 + 1));
+}
+
+void acquire_push_notify(void) {
+    if (!ng_atomic_load_explicit(&push_idle, NG_MO_RELAXED) || !ng_atomic_exchange(&push_idle, false)) return;
+    pthread_mutex_lock(&wake_mu);
+    if (wake_ok) us_wakeup_loop(loop);
+    pthread_mutex_unlock(&wake_mu);
+}
+
+static void push_persist(mir_t *m, long long now, bool force) {
+    sess_t *s = &sess[m->si];
+    if (m->q.cur == m->durable || (!force && now - m->persist_ms < PERSIST_MS)) return;
+    storage_cursor_t c;
+    memset(&c, 0, sizeof c);
+    memcpy(c.fingerprint, s->ffp, 32);
+    c.since = m->q.cur;
+    c.last_success_at = wall_s();
+    m->persist_ms = now;
+    if (persist_cursor(s, "push", &c)) m->durable = m->q.cur;
+}
+
+static void push_backoff(mir_t *m, long long now) {
+    if (now < m->retry_at_ms) return;            /* one step per round, not per answer */
+    m->retry_backoff_ms = m->retry_backoff_ms ? m->retry_backoff_ms * 2 : A.reconnect_min_ms;
+    if (m->retry_backoff_ms > A.reconnect_max_ms) m->retry_backoff_ms = A.reconnect_max_ms;
+    m->retry_at_ms = now + jitter(m->retry_backoff_ms);
+}
+
+/* scan_seq row: send it or skip it. false: the window or the output is full. */
+static bool push_row(int64_t seq, const event_t *ev, bool from_relay, void *arg) {
+    mir_t *m = (mir_t *) arg;
+    sess_t *s = &sess[m->si];
+    if (pushq_full(&m->q) || s->olen >= PUSH_OUT_MAX || !s->s) { m->stop = true; return false; }
+    if (++m->scanned > PUSH_SCAN_MAX) { m->budget_out = true; return false; }
+    uint8_t id[32];
+    if (from_relay || !hex_decode(ev->id, 32, id) ||
+        event_has_tag(ev, "-", NULL) || (!m->f_all && !relay_core_filter_match(&m->f, ev))) {
+        pushq_skip(&m->q, seq);
+        ng_atomic_fetch_add_explicit(&m->m_skipped, 1, NG_MO_RELAXED);
+        return true;
+    }
+    json_builder_t *b = json_builder_scratch(JSON_SCRATCH_QUERY);
+    json_builder_append_string(b, "EVENT");
+    json_serialize_event(ev, b);
+    const char *json = json_builder_finish(b);
+    if (!json) {                                 /* cannot be rendered: nothing to send */
+        pushq_skip(&m->q, seq);
+        ng_atomic_fetch_add_explicit(&m->m_rejected, 1, NG_MO_RELAXED);
+        return true;
+    }
+    ws_send(s, WS_OP_TEXT, json, json_builder_length(b));
+    pushq_sent(&m->q, seq, id, m->now);
+    ng_atomic_fetch_add_explicit(&m->m_sent, 1, NG_MO_RELAXED);
+    return true;
+}
+
+/* A retry: the row of seq again (gone: settled). */
+static bool push_retry_row(int64_t seq, const event_t *ev, bool from_relay, void *arg) {
+    (void) from_relay;
+    mir_t *m = (mir_t *) arg;
+    if (seq != m->want) return false;            /* the next row: seq itself is gone */
+    json_builder_t *b = json_builder_scratch(JSON_SCRATCH_QUERY);
+    json_builder_append_string(b, "EVENT");
+    json_serialize_event(ev, b);
+    const char *json = json_builder_finish(b);
+    if (json) ws_send(&sess[m->si], WS_OP_TEXT, json, json_builder_length(b));
+    ng_atomic_fetch_add_explicit(&m->m_retried, 1, NG_MO_RELAXED);
+    m->found = true;
+    return false;
+}
+
+static bool push_db(void) {
+    storage_context_t *st = relay_core_storage();
+    if (!st || !st->scan_seq) return false;
+    if (!r_db) { if (st->thread_open && !st->thread_open(true)) return false; r_db = true; }
+    return true;
+}
+
+/* Send what the window and the backoff allow: retries first, then new rows. */
+static void push_pump(mir_t *m, long long now) {
+    sess_t *s = &sess[m->si];
+    if (s->state != S_OPEN || !s->s || now < m->retry_at_ms || !push_db()) return;
+    storage_context_t *st = relay_core_storage();
+    m->now = now;
+    int64_t seq;
+    while (m->q.nretry && s->olen < PUSH_OUT_MAX && s->s && (seq = pushq_take_retry(&m->q, now)) != 0) {
+        m->want = seq; m->found = false;
+        if (st->scan_seq(seq - 1, 1, 0, push_retry_row, m) < 0) return;
+        if (!m->found) pushq_settle(&m->q, seq);                  /* the row is gone */
+    }
+    m->scanned = 0; m->budget_out = false;
+    for (;;) {
+        if (pushq_full(&m->q) || s->olen >= PUSH_OUT_MAX || !s->s) return;
+        if (m->q.pos >= storage_seq_head()) {
+            ng_atomic_store(&push_idle, true);   /* then look again: a commit may have raced the store */
+            if (m->q.pos >= storage_seq_head()) return;
+        }
+        int64_t before = m->q.pos;
+        m->stop = false;
+        int n = st->scan_seq(m->q.pos, PUSH_SCAN, s->relay_id, push_row, m);
+        if (n < 0) return;
+        if (m->budget_out) { us_wakeup_loop(loop); return; }   /* more after the loop's I/O */
+        if (m->stop || m->q.pos == before) return;
+        if (n < PUSH_SCAN) {
+            if (m->q.pos < storage_seq_head()) continue;      /* a seq past the end of the snapshot */
+            return;
+        }
+    }
+}
+
+static void push_pump_all(long long now) {
+    int64_t r = storage_seq_reused_take();
+    if (r) for (int i = 0; i < n_mir; i++) pushq_reused(&mir[i].q, r);
+    for (int i = 0; i < n_mir; i++) push_pump(&mir[i], now);
+}
+
+/* ["OK", id, ok, msg] from a push upstream. */
+static void push_on_ok(mir_t *m, const char *id_hex, bool ok, const char *msg) {
+    uint8_t id[32];
+    if (!hex_decode(id_hex, 32, id)) return;
+    long long now = mono_ms();
+    pq_verdict_t v = pushq_verdict(ok, msg, strlen(msg));
+    if (!pushq_answer(&m->q, id, v)) return;
+    sess_t *s = &sess[m->si];
+    switch (v) {
+    case PQ_OK: ng_atomic_fetch_add_explicit(&m->m_ok, 1, NG_MO_RELAXED); m->retry_backoff_ms = 0; break;
+    case PQ_DUP: ng_atomic_fetch_add_explicit(&m->m_dup, 1, NG_MO_RELAXED); m->retry_backoff_ms = 0; break;
+    case PQ_REJECT:
+        ng_atomic_fetch_add_explicit(&m->m_rejected, 1, NG_MO_RELAXED);
+        break;
+    case PQ_AUTH:
+        if (!s->auth && !m->warned_auth) {
+            m->warned_auth = true;
+            fprintf(stderr, "mirror: %s requires NIP-42 AUTH for EVENTs: add 'auth' to its mirror line "
+                            "(and set relay_secret_key_file); holding until then\n", s->url);
+        }
+        /* fall through */
+    case PQ_AGAIN:
+        push_backoff(m, now);
+        break;
+    }
+    ng_atomic_store_explicit(&m->m_cur, m->q.cur, NG_MO_RELAXED);
+}
+
+/* ["AUTH", challenge]: sign kind 22242 with the relay key. */
+static void send_auth(sess_t *s, const char *challenge) {
+    json_builder_t tb; json_builder_start(&tb);
+    json_builder_start_array(&tb); json_builder_append_string(&tb, "relay"); json_builder_append_string(&tb, s->url);
+    json_builder_end_array(&tb);
+    json_builder_start_array(&tb); json_builder_append_string(&tb, "challenge"); json_builder_append_string(&tb, challenge);
+    json_builder_end_array(&tb);
+    const char *tags = json_builder_finish(&tb);
+    event_t ev; memset(&ev, 0, sizeof ev);
+    char empty[1] = "";
+    ev.created_at = (time_t) wall_s(); ev.kind = 22242;
+    ev.content = empty; ev.content_len = 0;
+    ev.tags_json = (char *) tags; ev.tags_json_len = tags ? json_builder_length(&tb) : 0;
+    if (tags && crypto_sign_event(&ev)) {
+        json_builder_t *b = json_builder_scratch(JSON_SCRATCH_QUERY);
+        json_builder_append_string(b, "AUTH");
+        json_serialize_event(&ev, b);
+        const char *msg = json_builder_finish(b);
+        if (msg) {
+            ws_send(s, WS_OP_TEXT, msg, json_builder_length(b));
+            memcpy(s->auth_id, ev.id, 65);
+            s->authed = false;
+        }
+    }
+    json_builder_free(&tb);
+}
+
+static void auth_on_ok(sess_t *s, bool ok, const char *msg) {
+    s->auth_id[0] = '\0';
+    s->authed = ok;
+    if (ok) fprintf(stderr, "%s: authenticated to %s as %s\n", s->acq ? "acquire" : "mirror", s->url, crypto_relay_pubkey());
+    else fprintf(stderr, "%s: %s refused our AUTH: %s\n", s->acq ? "acquire" : "mirror", s->url, msg);
+    if (ok && s->mi >= 0) { mir[s->mi].retry_at_ms = 0; mir[s->mi].retry_backoff_ms = 0; push_pump(&mir[s->mi], mono_ms()); }
+    if (ok && s->pull && s->resub_at_ms > mono_ms()) s->resub_at_ms = 0;   /* REQs CLOSED auth-required: now */
+}
+
+/* Elements 1.. of ["OK", "<id>", true|false, "<msg>"] / ["AUTH", "<c>"]. */
+static void on_ok_msg(sess_t *s, jstr_t idv, jstr_t okv, jstr_t msgv) {
+    char id[65], msg[256];
+    size_t il = sizeof id - 1, ml = sizeof msg - 1;
+    if (idv.len != 66 || !jl_unescape(idv, id, &il) || il != 64) return;
+    id[64] = '\0';
+    bool ok = okv.len == 4 && !memcmp(okv.buf, "true", 4);
+    if (msgv.buf && jl_unescape(msgv, msg, &ml)) msg[ml] = '\0'; else msg[0] = '\0';
+    if (s->auth_id[0] && !memcmp(id, s->auth_id, 64)) { auth_on_ok(s, ok, msg); return; }
+    if (s->mi >= 0) push_on_ok(&mir[s->mi], id, ok, msg);
+}
+
+static void on_auth_msg(sess_t *s, jstr_t cv) {
+    char c[512]; size_t cl = sizeof c - 1;
+    if (!s->auth || !cv.buf || !jl_unescape(cv, c, &cl)) return;
+    c[cl] = '\0';
+    send_auth(s, c);
+}
+
+/* Session events. */
+static void push_open(sess_t *s) {
+    if (s->mi < 0) return;
+    mir_t *m = &mir[s->mi];
+    pushq_restart(&m->q);                        /* resume after the cursor */
+    m->retry_at_ms = 0; m->retry_backoff_ms = 0;
+    ng_atomic_store(&m->m_open, true);
+    push_pump(m, mono_ms());
+}
+
+static void push_closed(sess_t *s, bool was_open) {
+    if (s->mi < 0) return;
+    mir_t *m = &mir[s->mi];
+    pushq_restart(&m->q);
+    ng_atomic_store(&m->m_open, false);
+    if (was_open) ng_atomic_fetch_add(&m->m_reconnects, 1);
+}
+
+static void push_tick(sess_t *s, long long now) {
+    if (s->mi < 0) return;
+    mir_t *m = &mir[s->mi];
+    long long t = pushq_oldest_sent(&m->q);
+    if (t && now - t > PUSH_OK_TIMEOUT_MS && s->s) {
+        fprintf(stderr, "mirror: %s answered no OK in %d s: reconnecting\n", s->url, PUSH_OK_TIMEOUT_MS / 1000);
+        us_socket_close(0, s->s, 0, NULL);
+        return;
+    }
+    push_pump(m, now);
+    push_persist(m, now, false);
+    ng_atomic_store_explicit(&m->m_cur, m->q.cur, NG_MO_RELAXED);
+}
+
+int acquire_mirror_count(void) { return n_mir; }
+
+/* Prometheus label value: \ " and newline escaped. */
+static size_t label(char *b, size_t cap, const char *v) {
+    size_t n = 0;
+    for (; *v && n + 2 < cap; v++) {
+        if (*v == '\\' || *v == '"') b[n++] = '\\';
+        else if (*v == '\n') { b[n++] = '\\'; b[n++] = 'n'; continue; }
+        b[n++] = *v;
+    }
+    b[n] = '\0';
+    return n;
+}
+
+size_t acquire_mirror_metrics(char *b, size_t cap) {
+    size_t n = 0;
+    static const struct { const char *name, *type, *help; } H[] = {
+        { "mirror_connected", "gauge", "1 while the push upstream's connection is open." },
+        { "mirror_lag", "gauge", "Seqs committed here past the upstream's settled cursor (head seq - cursor)." },
+        { "mirror_cursor", "gauge", "The upstream's settled cursor (event seq)." },
+        { "mirror_sent_total", "counter", "EVENTs sent to the upstream (retries not included)." },
+        { "mirror_ok_total", "counter", "EVENTs the upstream accepted (OK true)." },
+        { "mirror_duplicate_total", "counter", "EVENTs the upstream already had (duplicate:)." },
+        { "mirror_rejected_total", "counter", "EVENTs the upstream refused for good (blocked, invalid, ...): skipped." },
+        { "mirror_retried_total", "counter", "EVENTs sent again after rate-limited / error / auth-required." },
+        { "mirror_skipped_total", "counter", "Stored events not sent: filter, protected, from that upstream." },
+        { "mirror_reconnects_total", "counter", "Times an open push connection closed." },
+    };
+    int64_t head = storage_seq_head();
+    for (size_t h = 0; h < sizeof H / sizeof H[0]; h++) {
+        if (n < cap) n += (size_t) snprintf(b + n, cap - n, "# HELP nostrogotho_%s %s\n# TYPE nostrogotho_%s %s\n",
+                                            H[h].name, H[h].help, H[h].name, H[h].type);
+        for (int i = 0; i < n_mir && n < cap; i++) {
+            mir_t *m = &mir[i];
+            char u[600]; label(u, sizeof u, sess[m->si].url);
+            long long cur = ng_atomic_load_explicit(&m->m_cur, NG_MO_RELAXED);
+            unsigned long long v;
+            switch (h) {
+            case 0: v = ng_atomic_load(&m->m_open) ? 1 : 0; break;
+            case 1: v = head > cur ? (unsigned long long) (head - cur) : 0; break;
+            case 2: v = cur > 0 ? (unsigned long long) cur : 0; break;
+            case 3: v = ng_atomic_load_explicit(&m->m_sent, NG_MO_RELAXED); break;
+            case 4: v = ng_atomic_load_explicit(&m->m_ok, NG_MO_RELAXED); break;
+            case 5: v = ng_atomic_load_explicit(&m->m_dup, NG_MO_RELAXED); break;
+            case 6: v = ng_atomic_load_explicit(&m->m_rejected, NG_MO_RELAXED); break;
+            case 7: v = ng_atomic_load_explicit(&m->m_retried, NG_MO_RELAXED); break;
+            case 8: v = ng_atomic_load_explicit(&m->m_skipped, NG_MO_RELAXED); break;
+            default: v = ng_atomic_load_explicit(&m->m_reconnects, NG_MO_RELAXED); break;
+            }
+            n += (size_t) snprintf(b + n, cap - n, "nostrogotho_%s{url=\"%s\"} %llu\n", H[h].name, u, v);
+        }
+    }
+    return n < cap ? n : cap;
 }
 
 /* --------------------------------------------------------- messages ---- */
@@ -830,7 +1186,7 @@ static void on_eose(sess_t *s, jstr_t sub) {
                 if (floor < s->bf.since) s->bf.since = floor;
                 if (s->live_hist_min > s->bf.until) s->bf.until = s->live_hist_min;
             } else {
-                memcpy(s->bf.fingerprint, filter_fp, 32);
+                memcpy(s->bf.fingerprint, s->ffp, 32);
                 s->bf.since = floor; s->bf.until = s->live_hist_min; s->bf.reconcile_state = BF_ACTIVE;
             }
             persist_cursor(s, "backfill", &s->bf);
@@ -891,7 +1247,9 @@ static void on_text(sess_t *s, const char *m, size_t n) {
         if (jl_tok_eq(el[0], "NEG-MSG")) r_on_msg(s, el[2]);
         else if (jl_tok_eq(el[0], "NEG-ERR")) { s->r_open = false; r_end(s, false, mono_ms()); }   /* no NEG-CLOSE after NEG-ERR */
     }
-    /* NOTICE / AUTH / OK / COUNT: nothing to do */
+    else if (jl_tok_eq(el[0], "OK") && k >= 3) on_ok_msg(s, el[1], el[2], k >= 4 ? el[3] : jl_str_n(NULL, 0));
+    else if (jl_tok_eq(el[0], "AUTH") && k >= 2) on_auth_msg(s, el[1]);
+    /* NOTICE / COUNT: nothing to do */
 }
 
 /* ------------------------------------------------------------ frames --- */
@@ -988,8 +1346,9 @@ static bool handshake_feed(sess_t *s) {
     ng_atomic_store(&s->refused, false);
     ng_atomic_fetch_add(&st_connects, 1);
     persist_status(s, true, NULL);
-    fprintf(stderr, "acquire: connected to %s\n", s->url);
+    fprintf(stderr, "%s: connected to %s\n", WHO(s), s->url);
     start_streams(s);
+    push_open(s);
     return frames_feed(s);
 }
 
@@ -1013,7 +1372,7 @@ static sess_t *S(struct us_socket_t *so) { return &sess[*(int *) us_socket_ext(0
 static void schedule_reconnect(sess_t *s, const char *why) {
     s->backoff_ms = s->backoff_ms ? s->backoff_ms * 2 : A.reconnect_min_ms;
     if (s->backoff_ms > A.reconnect_max_ms) s->backoff_ms = A.reconnect_max_ms;
-    s->next_connect_ms = mono_ms() + s->backoff_ms;
+    s->next_connect_ms = mono_ms() + jitter(s->backoff_ms);   /* no thundering herd after a shared outage */
     if (why) persist_status(s, false, why);
 }
 
@@ -1032,6 +1391,7 @@ static void sess_reset(sess_t *s) {
     s->paused = s->paused_rate = false;
     s->live_open = s->bf_open = s->bf_pending = false;
     s->t_open = s->t_eose = 0; s->t_nsubs = 0;
+    s->authed = false; s->auth_id[0] = '\0';
 }
 
 static struct us_socket_t *on_open(struct us_socket_t *so, int is_client, char *ip, int ipl) {
@@ -1159,6 +1519,7 @@ static struct us_socket_t *on_data(struct us_socket_t *so, char *data, int len) 
     s->sec_bytes += (size_t) len;
     bool ok = s->tl ? tls_pump(s, (const unsigned char *) data, (size_t) len) : plain_in(s, data, (size_t) len);
     if (!ok && s->s) return us_socket_close(0, so, 0, NULL);
+    if (s->mi >= 0 && s->s) push_pump(&mir[s->mi], s->last_rx_ms);   /* OKs freed window slots */
     if (s->s && A.max_bytes_per_sec && s->sec_bytes >= A.max_bytes_per_sec && !s->paused_rate) {
         s->paused_rate = true;                  /* rate budget: resume next second */
         struct us_poll_t *p = (struct us_poll_t *) so;
@@ -1171,6 +1532,7 @@ static struct us_socket_t *on_writable(struct us_socket_t *so) {
     sess_t *s = S(so);
     if (s->tl && !s->tl_busy) return tls_pump(s, NULL, 0) || !s->s ? so : us_socket_close(0, so, 0, NULL);
     out_flush(s);
+    if (s->mi >= 0 && s->s) push_pump(&mir[s->mi], mono_ms());
     return so;
 }
 
@@ -1179,7 +1541,8 @@ static struct us_socket_t *on_close(struct us_socket_t *so, int code, void *reas
     sess_t *s = S(so);
     bool was_open = s->state == S_OPEN;
     sess_reset(s);
-    if (was_open) { ng_atomic_fetch_add(&st_disconnects, 1); fprintf(stderr, "acquire: disconnected from %s\n", s->url); }
+    push_closed(s, was_open);
+    if (was_open) { ng_atomic_fetch_add(&st_disconnects, 1); fprintf(stderr, "%s: disconnected from %s\n", WHO(s), s->url); }
     else s->fails++;
     if (!ng_atomic_load(&stopping) && !s->retired) schedule_reconnect(s, was_open ? "disconnected" : "connect/handshake failed");
     return so;
@@ -1237,13 +1600,15 @@ static void tick_sess(sess_t *s, long long now) {
         return;
     }
     if (targeted_on) take_targeted(s);
+    push_tick(s, now);
+    if (!s->s) return;                           /* closed (an unanswered EVENT) */
     if (s->r_open && now - s->r_sent_ms >= R_TIMEOUT_MS) r_end(s, false, now);   /* no NIP-77 there, or stalled */
-    if (A.repair_secs > 0 && fetch_on && A.firehose && !s->dyn && s->live_eose && !s->r_open && now >= s->r_next_ms) {
+    if (A.repair_secs > 0 && fetch_on && s->acq && A.firehose && !s->dyn && s->live_eose && !s->r_open && now >= s->r_next_ms) {
         if (!s->r_next_ms) s->r_next_ms = now + (long long) A.repair_secs * 1000;   /* first run one period after the live EOSE */
         else r_start(s, now);
     }
     if (now >= s->resub_at_ms) {
-        if (!s->live_open && A.firehose && !s->dyn) start_live(s);
+        if (!s->live_open && streams_on(s)) start_live(s);
         start_backfill_page(s);                  /* no-op unless a window waits */
         for (int k = 0; k < s->t_nsubs; k++)
             if (!(s->t_open & (1u << k))) send_targeted(s, k, targeted_since(s));
@@ -1270,7 +1635,7 @@ static void tick_sess(sess_t *s, long long now) {
                       ? wall_s() : s->live_sent_max;
     if (s->live_eose && s->live_sent_max > covered) covered = s->live_sent_max;
     if (s->live_eose && covered > s->live.since) {
-        memcpy(s->live.fingerprint, filter_fp, 32);
+        memcpy(s->live.fingerprint, s->ffp, 32);
         s->live.since = covered;
         s->live.last_eose_at = wall_s(); s->live.last_success_at = wall_s();
         s->live.error[0] = '\0';
@@ -1314,10 +1679,14 @@ static void on_tick(struct us_timer_t *t) {
     }
     if (A.hinted_relays > 0) take_hints(now);
     if (fetch_on) take_fetch(now);
+    if (n_mir) { int64_t r = storage_seq_reused_take(); if (r) for (int i = 0; i < n_mir; i++) pushq_reused(&mir[i].q, r); }
     for (int i = 0; i < n_sess; i++) tick_sess(&sess[i], now);
 }
 
-static void on_wakeup(struct us_loop_t *l) { (void) l; }
+static void on_wakeup(struct us_loop_t *l) {
+    (void) l;
+    if (!ng_atomic_load(&stopping) && n_mir) push_pump_all(mono_ms());   /* new rows (acquire_push_notify) or a yielded pump */
+}
 static void on_pre(struct us_loop_t *l) { (void) l; }
 static void on_post(struct us_loop_t *l) { (void) l; }
 
@@ -1376,9 +1745,7 @@ static bool parse_url(sess_t *s) {
     return true;
 }
 
-bool acquire_prepare(const ng_acquire_t *cfg) {
-    A = *cfg;
-    if (!A.enabled) return true;
+static bool acq_prepare(void) {
     storage_context_t *st = relay_core_storage();
     if (!st || !st->relay_source_ensure || !st->begin_batch) return false;
     /* filter: an object without since/until/limit (this module sets them) */
@@ -1409,6 +1776,8 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
     for (int i = 0; i < n && i < NG_ACQ_MAX_RELAYS; i++) {
         sess_t *s = &sess[n_sess];
         memset(s, 0, sizeof(*s));
+        s->acq = true; s->mi = -1;
+        memcpy(s->fbody, filter_body, sizeof s->fbody); memcpy(s->ffp, filter_fp, 32);
         char raw[256];
         if (!ng_acquire_relay(&A, i, raw, sizeof raw) || !storage_relay_url_canon(raw, s->url, sizeof s->url) ||
             !parse_url(s)) {
@@ -1457,19 +1826,134 @@ bool acquire_prepare(const ng_acquire_t *cfg) {
         fprintf(stderr, "acquire: acquire_hinted_relays needs acquire_interest (targeted subscriptions): off\n");
         A.hinted_relays = 0;
     }
-    bool any_tls = A.hinted_relays > 0;
-    for (int i = 0; i < n_sess; i++) any_tls |= sess[i].tls;
-    if (any_tls) {
-        if (!aq_tls_init(A.tls_ca_file, A.tls_insecure != 0)) return false;
-        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection (+%zu during its handshake)\n", aq_tls_conn_bytes(), aq_tls_handshake_bytes());
-    }
     fprintf(stderr, "acquire: %d upstream relay(s), filter {%s}%s\n", n_sess, filter_body,
             targeted_on ? ", targeted by author interest" : "");
     return true;
 }
 
+/* The mirror lines: a session each after the acquire ones. A pull session
+ * streams live + backfill with its own filter (acquire's machinery, its
+ * cursors keyed by the URL like an acquire upstream's, so the URL cannot
+ * also be an acquire upstream); a push session gets its window and its
+ * durable cursor (stream "push": the seq up to which that upstream has
+ * everything; a new upstream starts at the current head unless
+ * from=start). Ephemeral events are never stored, so never mirrored. */
+static bool mirrors_prepare(const char *list) {
+    storage_context_t *st = relay_core_storage();
+    int n = ng_mirror_count(list);
+    if (n == 0) return true;
+    if (!st || !st->relay_source_ensure || !st->begin_batch || !st->scan_seq || !st->cursor_put) {
+        fprintf(stderr, "mirror: needs the sqlite backend\n"); return false;
+    }
+    int64_t head = storage_seq_head();
+    if (!st->begin_batch()) return false;
+    bool ok = true;
+    for (int i = 0; ok && i < n; i++) {
+        ng_mirror_t mc;
+        sess_t *s = &sess[n_sess];
+        memset(s, 0, sizeof *s);
+        s->mi = -1;
+        if (!ng_mirror_get(list, i, &mc) || !storage_relay_url_canon(mc.url, s->url, sizeof s->url) || !parse_url(s)) {
+            fprintf(stderr, "mirror: '%s' is not a valid ws:// or wss:// relay URL\n", mc.url); ok = false; break;
+        }
+        if (s->tls && s->ip_lit && !A.tls_insecure) {
+            fprintf(stderr, "mirror: '%s': a wss:// IP address cannot be verified; use the relay's host name\n", mc.url);
+            ok = false; break;
+        }
+        for (int j = 0; j < n_sess; j++) {
+            if (strcmp(sess[j].url, s->url) != 0) continue;
+            if (!sess[j].acq) { fprintf(stderr, "mirror: '%s' is listed twice\n", s->url); ok = false; }
+            else if (mc.pull) {
+                fprintf(stderr, "mirror: '%s' is also in acquire_relays: pull from it there (or drop it from acquire_relays)\n", s->url);
+                ok = false;
+            }
+        }
+        if (!ok) break;
+        if (mc.auth && !crypto_relay_pubkey()) {
+            fprintf(stderr, "mirror: '%s' has auth but no relay key is loaded (relay_secret_key_file)\n", s->url);
+            ok = false; break;
+        }
+        /* the filter: pull sends it (since/until/limit are ours), push matches it */
+        const char *f = mc.filter;
+        size_t fl = strlen(f);
+        if (fl) {
+            jstr_t obj = jl_str_n(f, fl), k, v;
+            for (size_t o = 0; (o = jl_next(obj, o, &k, &v)) != 0; )
+                if (jl_tok_eq(k, "since") || jl_tok_eq(k, "until") || jl_tok_eq(k, "limit")) {
+                    fprintf(stderr, "mirror: '%s': since/until/limit do not apply to a mirror filter\n", s->url);
+                    ok = false;
+                }
+            if (!ok) break;
+            size_t bl = fl - 2; const char *b = f + 1;
+            while (bl && *b == ' ') { b++; bl--; }
+            while (bl && b[bl - 1] == ' ') bl--;
+            if (bl >= sizeof s->fbody) { ok = false; break; }
+            memcpy(s->fbody, b, bl); s->fbody[bl] = '\0';
+        }
+        sha256((const uint8_t *) s->fbody, strlen(s->fbody), s->ffp);
+        s->pull = mc.pull; s->auth = mc.auth;
+        if (st->relay_source_ensure(s->url, wall_s(), &s->relay_id) != NG_OK) { ok = false; break; }
+        if (s->pull) {
+            if (st->cursor_get(s->relay_id, "live", &s->live) == NG_OK && !memcmp(s->live.fingerprint, s->ffp, 32)) s->have_live = true;
+            else memset(&s->live, 0, sizeof s->live);
+            if (st->cursor_get(s->relay_id, "backfill", &s->bf) != NG_OK || memcmp(s->bf.fingerprint, s->ffp, 32) != 0)
+                memset(&s->bf, 0, sizeof s->bf);
+        }
+        if (mc.push) {
+            mir_t *m = &mir[n_mir];
+            memset(m, 0, sizeof *m);
+            m->si = n_sess;
+            m->f_all = fl == 0;
+            if (!m->f_all) {
+                const char *why = NULL;
+                if (!json_parse_filter_why(mc.filter, &m->f, &why)) {
+                    fprintf(stderr, "mirror: '%s': bad filter: %s\n", s->url, why ? why : "invalid");
+                    ok = false; break;
+                }
+            }
+            storage_cursor_t c;
+            int64_t cur;
+            if (st->cursor_get(s->relay_id, "push", &c) == NG_OK) cur = c.since;
+            else {
+                cur = mc.from_start ? 0 : head;
+                memset(&c, 0, sizeof c);
+                memcpy(c.fingerprint, s->ffp, 32);
+                c.since = cur; c.last_success_at = wall_s();
+                if (st->cursor_put(s->relay_id, "push", &c) != NG_OK) { ok = false; break; }
+            }
+            if (cur > head) cur = head;          /* the newest rows were deleted: their seqs come back */
+            if (cur < 0) cur = 0;
+            if (!pushq_init(&m->q, PUSH_WINDOW, cur)) { ok = false; break; }
+            m->durable = cur;
+            ng_atomic_store(&m->m_cur, cur);
+            s->mi = n_mir++;
+        }
+        fprintf(stderr, "mirror: %s%s%s%s filter {%s}\n", s->url, mc.push ? " push" : "", mc.pull ? " pull" : "",
+                mc.auth ? " auth" : "", s->fbody);
+        n_sess++; n_mirror_sess++;
+    }
+    if (!ok) { if (st->rollback_batch) st->rollback_batch(); return false; }
+    return st->commit_batch();
+}
+
+bool acquire_prepare(const ng_acquire_t *cfg, const char *mirrors) {
+    A = *cfg;
+    if (!A.enabled) { A.hinted_relays = 0; A.interest[0] = '\0'; A.fetch_misses = 0; }
+    if (A.enabled && !acq_prepare()) return false;
+    n_static = n_sess;
+    if (!mirrors_prepare(mirrors ? mirrors : "")) return false;
+    n_static = n_sess;
+    bool any_tls = A.enabled && A.hinted_relays > 0;
+    for (int i = 0; i < n_sess; i++) any_tls |= sess[i].tls;
+    if (any_tls) {
+        if (!aq_tls_init(A.tls_ca_file, A.tls_insecure != 0)) return false;
+        fprintf(stderr, "acquire: TLS (BearSSL) %zu bytes per wss:// connection (+%zu during its handshake)\n", aq_tls_conn_bytes(), aq_tls_handshake_bytes());
+    }
+    return true;
+}
+
 bool acquire_start(void) {
-    if (!A.enabled || n_sess == 0) return true;
+    if (n_sess == 0) return true;
     loop = us_create_loop(NULL, on_wakeup, on_pre, on_post, 0);
     if (!loop) return false;
     struct us_socket_context_options_t o; memset(&o, 0, sizeof(o));
@@ -1487,15 +1971,29 @@ bool acquire_start(void) {
     long long now = mono_ms();
     for (int i = 0; i < n_sess; i++) { sess[i].next_connect_ms = now; sess[i].sec_start_ms = now; }
     started = pthread_create(&th, NULL, acq_thread, NULL) == 0;
+    if (started) { pthread_mutex_lock(&wake_mu); wake_ok = true; pthread_mutex_unlock(&wake_mu); }
     return started;
 }
 
 void acquire_stop(void) {
     if (!started) return;
+    pthread_mutex_lock(&wake_mu); wake_ok = false; pthread_mutex_unlock(&wake_mu);
     ng_atomic_store(&stopping, true);
     us_wakeup_loop(loop);
     pthread_join(th, NULL);
     started = false;
+    for (int i = 0; i < n_mir; i++) {            /* the last settled cursors, before the writer stops */
+        push_persist(&mir[i], mono_ms(), true);
+        sess_t *s = &sess[mir[i].si];
+        fprintf(stderr, "mirror: %s cursor=%lld sent=%llu ok=%llu duplicate=%llu rejected=%llu retried=%llu "
+                "skipped=%llu reconnects=%llu\n", s->url, (long long) mir[i].q.cur,
+                (unsigned long long) ng_atomic_load(&mir[i].m_sent), (unsigned long long) ng_atomic_load(&mir[i].m_ok),
+                (unsigned long long) ng_atomic_load(&mir[i].m_dup), (unsigned long long) ng_atomic_load(&mir[i].m_rejected),
+                (unsigned long long) ng_atomic_load(&mir[i].m_retried), (unsigned long long) ng_atomic_load(&mir[i].m_skipped),
+                (unsigned long long) ng_atomic_load(&mir[i].m_reconnects));
+        pushq_free(&mir[i].q);
+        if (!mir[i].f_all) filter_release(&mir[i].f);
+    }
     us_socket_context_free(0, ctx); ctx = NULL;
     us_loop_free(loop); loop = NULL;
     pthread_mutex_lock(&int_mu);

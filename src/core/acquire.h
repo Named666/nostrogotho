@@ -20,18 +20,29 @@
  * the writer thread (ngb_writer_meta).
  *
  * Transport: ws:// and wss:// (acquire_tls.h: BearSSL client, verified
- * against a CA bundle). Upstream NIP-42 AUTH is not answered; no NIP-77. */
+ * against a CA bundle). NIP-42 challenges are answered (with the relay key)
+ * only on mirror lines marked auth.
+ *
+ * Mirroring (docs/ARCHITECTURE.md "Mirroring", config `mirror`): each
+ * mirror line is one more session on this thread. pull = acquire's live +
+ * backfill streams with the line's own filter; push = the stored events
+ * the filter takes, read from the event table after a durable per-upstream
+ * seq cursor and sent as EVENTs in commit order (at-least-once; the cursor
+ * moves only past events the upstream answered). */
 #ifndef ACQUIRE_H_
 #define ACQUIRE_H_
 
 #include <stdbool.h>
 #include "ng_config.h"
 
-/* Startup, main thread, after storage init and before any writer/worker
- * starts: resolve relay ids and load cursors (relay_source / fetch_cursor)
- * on the init connection. false on a database error. No-op when off. */
-bool acquire_prepare(const ng_acquire_t *cfg);
-/* Start the acquisition thread (after workers and writer started). */
+/* Startup, main thread, after storage init (and the relay key) and before
+ * any writer/worker starts: resolve relay ids and load cursors
+ * (relay_source / fetch_cursor) on the init connection, for acquire_relays
+ * (when acquire = 1) and for the mirror lines (cfg->mirror, '\n'
+ * separated). false on a bad mirror line or a database error. */
+bool acquire_prepare(const ng_acquire_t *cfg, const char *mirrors);
+/* Start the acquisition thread (after workers and writer started); no
+ * thread when there is neither an acquire upstream nor a mirror line. */
 bool acquire_start(void);
 /* Close every upstream and join the thread (before the writer stops). */
 void acquire_stop(void);
@@ -52,5 +63,14 @@ void acquire_stats(acquire_stats_t *out);
 bool acquire_fetch(const char (*ids)[65], int nids, const char (*authors)[65], int naut);
 /* acquire = 1, acquire_fetch_misses = 1 and a REQ left for it (after acquire_prepare). */
 bool acquire_fetch_enabled(void);
+
+/* Writer thread, after a COMMIT that stored events: wake an idle push
+ * mirror (cheap when none is idle: one atomic load). */
+void acquire_push_notify(void);
+/* Mirror lines with push. */
+int acquire_mirror_count(void);
+/* The nostrogotho_mirror_* metric families (Prometheus text, one series
+ * per push upstream, labelled url); bytes written, at most cap. Any thread. */
+size_t acquire_mirror_metrics(char *b, size_t cap);
 
 #endif /* ACQUIRE_H_ */
