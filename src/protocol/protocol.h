@@ -16,7 +16,8 @@
  * OWNERSHIP MODEL:
  * - protocol_message_t owns all heap allocations in its payload
  * - protocol_parse_client_message() transfers ownership to caller
- * - protocol_message_free() is the SOLE destructor - must be called exactly once
+ * - protocol_message_free() is the SOLE destructor for successful messages
+ * - It also frees rejected_subscription_id on failed REQ/COUNT parses
  * - On REQ success, subscription_manager takes ownership of filters (caller must NULL them)
  * - On COUNT/failed REQ, protocol_message retains ownership of filters
  * ============================================================================ */
@@ -71,9 +72,9 @@ typedef struct {
     } payload;
 } protocol_message_t;
 
-/* Free a protocol message and all owned resources
- * MUST be called exactly once per successful protocol_parse_client_message()
- * After call, msg is zeroed and no longer owns any resources */
+/* Free a protocol message and all owned resources.
+ * Also frees rejected_subscription_id on failed REQ/COUNT parses, where command
+ * remains PROTOCOL_CMD_UNKNOWN. After call, msg is zeroed. */
 void protocol_message_free(protocol_message_t *msg);
 
 /* Reference ceiling for filters per REQ/COUNT: a chunked follow-list feed

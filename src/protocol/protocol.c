@@ -10,7 +10,8 @@
 
 void protocol_message_free(protocol_message_t *msg) {
     if (!msg) return;
-    
+
+    free(msg->rejected_subscription_id);
     switch (msg->command) {
         case PROTOCOL_CMD_EVENT:
             event_release(&msg->payload.event.event);

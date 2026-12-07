@@ -376,7 +376,6 @@ async function testChannelEventsStoredAndQueryable() {
 
 async function main() {
   await testNip11Lists28();
-  await testUnauthenticatedWriteRejected();
   await testCreateChannelRoundtrip();
   await testRelayPolicyRequiresChannelReference();
   await testMessageBroadcastToKind42Subscriber();

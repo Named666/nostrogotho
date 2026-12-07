@@ -18,12 +18,6 @@ struct connection_session {
     char *challenge;
     void *protocol_state;
     struct connection_session *next;
-    /* OK coalescing batch */
-    char *ok_batch_ids[64];
-    bool ok_batch_accepted[64];
-    char *ok_batch_msgs[64];
-    size_t ok_batch_count;
-    uint64_t ok_batch_deadline_us;
     /* Durable-at-ack pending OKs, in monotonic seq order */
     char **durable_ok_ids;
     uint64_t *durable_ok_seqs;
@@ -282,92 +276,6 @@ bool connection_session_restore(const connection_snapshot_t *connections, size_t
         }
     }
     return true;
-}
-
-/* ============================================================================
- * OK Coalescing
- * ============================================================================ */
-
-#include "log.h"
-#include <time.h>
-
-static uint64_t now_us(void) {
-#ifdef _WIN32
-    static LARGE_INTEGER freq = {0};
-    LARGE_INTEGER c;
-    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&c);
-    return (uint64_t)((c.QuadPart * 1000000ULL) / (uint64_t)freq.QuadPart);
-#else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (uint64_t)tv.tv_sec * 1000000ULL + (uint64_t)tv.tv_usec;
-#endif
-}
-
-/* Enqueue an OK response for batch sending */
-void connection_session_enqueue_ok(connection_session_t *session,
-                                    const char *event_id,
-                                    bool accepted,
-                                    const char *message) {
-    if (!session || !event_id) return;
-    
-    if (session->ok_batch_count >= 64) {
-        /* Batch full - flush immediately */
-        connection_session_flush_ok_batch(session);
-    }
-    
-    char *id_copy = strdup(event_id);
-    char *msg_copy = message ? strdup(message) : strdup("");
-    if (!id_copy || !msg_copy) {
-        free(id_copy);
-        free(msg_copy);
-        return;
-    }
-    
-    session->ok_batch_ids[session->ok_batch_count] = id_copy;
-    session->ok_batch_accepted[session->ok_batch_count] = accepted;
-    session->ok_batch_msgs[session->ok_batch_count] = msg_copy;
-    session->ok_batch_count++;
-    session->ok_batch_deadline_us = now_us() + 1000;  /* 1ms deadline */
-}
-
-/* Flush pending OK batch as a single WS frame */
-void connection_session_flush_ok_batch(connection_session_t *session) {
-    if (!session || session->ok_batch_count == 0) return;
-    
-    json_builder_t builder;
-    json_builder_start(&builder);
-    json_builder_append_string(&builder, "OK");
-    json_builder_start_array(&builder);
-    for (size_t i = 0; i < session->ok_batch_count; i++) {
-        json_builder_append_string(&builder, session->ok_batch_ids[i] ? session->ok_batch_ids[i] : "");
-        json_builder_append_bool(&builder, session->ok_batch_accepted[i]);
-        json_builder_append_string(&builder, session->ok_batch_msgs[i] ? session->ok_batch_msgs[i] : "");
-        free(session->ok_batch_ids[i]);
-        session->ok_batch_ids[i] = NULL;
-        free(session->ok_batch_msgs[i]);
-        session->ok_batch_msgs[i] = NULL;
-    }
-    json_builder_end_array(&builder);
-    const char *json = json_builder_finish(&builder);
-    if (json && session->mg_connection) {
-        mg_ws_send(session->mg_connection, json, strlen(json), WEBSOCKET_OP_TEXT);
-    }
-    json_builder_free(&builder);
-    session->ok_batch_count = 0;
-    session->ok_batch_deadline_us = 0;
-}
-
-/* Check and flush OK batches that have hit their deadline */
-void connection_session_flush_expired_ok_batches(void *arg) {
-    (void)arg;  /* relay_t * not needed, we use global sessions list */
-    uint64_t now = now_us();
-    for (connection_session_t *s = sessions; s; s = s->next) {
-        if (s->ok_batch_count > 0 && now >= s->ok_batch_deadline_us) {
-            connection_session_flush_ok_batch(s);
-        }
-    }
 }
 
 /* ============================================================================

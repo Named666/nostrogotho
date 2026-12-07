@@ -745,7 +745,8 @@ int main(void) {
     test_heapcheck_detects_deliberate_leak();
     test_heapcheck_stable_on_balanced_loop();
 #else
-    printf("SKIP: heap sensor only: %s\n", HEAPCHECK_SKIP_REASON);
+    printf("SKIP: heap sensor unavailable: %s\n", HEAPCHECK_SKIP_REASON);
+    return HEAPCHECK_SKIP_EXIT_CODE;
 #endif
     test_insert_event();
     test_query_by_kind();

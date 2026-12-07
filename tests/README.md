@@ -18,6 +18,16 @@ The benchmark suites use `nob -bench`; `test_build_gate.js` is run separately
 with `npm --prefix tests run test:build-gate`. The interactive
 `hotreload_live_smoke.js` is intentionally not automated.
 
+For a clean, zero-database-leak run across the full suite, use the OS wrapper:
+
+```sh
+bash scripts/run-tests.sh       # Linux/macOS
+scripts\run-tests.cmd           # Windows
+```
+
+The wrappers bootstrap `nob` when needed, remove stale test databases, rebuild
+the relay, run `nob -test`, and fail if any SQLite database appears during the run.
+
 `nob -bench` builds the relay if needed and runs the two standalone benchmark
 programs. These report throughput and latency; `test_bench_followlist.js` also
 checks data integrity and relay-specific resource-limit behavior. Its 100 ms
@@ -33,6 +43,13 @@ The hot-reload suite uses an ephemeral port and the `withRelay` helper. The
 interactive `hotreload_live_smoke.js` remains manual.
 
 ## Suite coverage
+
+The JavaScript suites are the protocol contract. They create and sign every
+client event with `nostr-tools/pure`, then exercise the wire messages users
+actually depend on: `EVENT` publication, `REQ`/`CLOSE` subscriptions, and the
+relay responses `EVENT`, `EOSE`, `OK`, and `CLOSED`. NIP names below identify
+the behavior under test; a numeric limit or admission rule is called out as
+relay policy and must not be read as a NIP requirement.
 
 ### C (compiled to `build/test_<name>(.exe)`)
 
@@ -58,17 +75,24 @@ signed events or use another signing implementation for protocol client tests.
 
 | Suite | File | Scope |
 |---|---|---|
-| auth | `test_auth.js` | NIP-42 challenge and AUTH-event verification, including independent invalid fields and multiple authenticated pubkeys |
+| auth | `test_auth.js` | NIP-42 challenge flow and AUTH-event field checks; signature validity is exercised by the relay's normal event verification path |
 | nip02 | `test_nip02.js` | Kind-3 list round trips, replaceable-event ordering, `#p` queries, feed queries, and multi-author index behavior; numeric ceilings are relay policy |
 | nip13 | `test_nip13.js` | Exact-work fixtures, including kind 3; minimum PoW and claimed-target enforcement are configured relay policy, not universal requirements |
-| integration | `test_integration.js` | NIP-01 REQ/filter/CLOSED behavior, NIP-09 deletion, NIP-40 expiry, NIP-42 access policy, NIP-45 COUNT, plus relay-specific limits and persistence |
+| integration | `test_integration.js` | NIP-01 `EVENT`/`REQ`/`CLOSE`/`EOSE`/`CLOSED` flow, NIP-09 deletion, NIP-40 expiry, NIP-42 access policy, NIP-45 COUNT, plus relay-specific limits and persistence |
 | hotreload_ws | `test_hotreload_ws.js` | Two module activations preserve an existing WebSocket and NIP-01 REQ/EOSE flow |
-| nip28 | `test_nip28.js` | Signed channel events, round trips, and client hide/mute signals; distinguishes client recommendations from relay policy |
+| nip28 | `test_nip28.js` | Signed channel events, round trips, and client hide/mute signals; authentication-gate coverage lives in `test_auth.js` and `test_integration.js` |
 
 The registered JavaScript suites run through `nob -test` or
 `npm --prefix tests run test:all`. The build-gate regression checks are separate
 (`npm --prefix tests run test:build-gate`). Benchmarks, helpers, and the manual
 smoke test are not part of the `-test` registry.
+
+The registry is intentionally small. A test belongs here only when it proves a
+client-visible event, request, subscription, or response defined by a NIP. C
+tests may remain for internal helpers and policy modules, but they do not count
+as client conformance coverage. NIP-02's large-list and resource-cap cases,
+NIP-13's minimum-work checks, and NIP-28's channel admission checks are relay
+policy tests; they supplement the NIP-01 wire flow rather than redefine it.
 
 ## Conventions for new tests
 

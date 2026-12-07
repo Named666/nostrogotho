@@ -99,18 +99,6 @@ size_t connection_session_snapshot(connection_snapshot_t *connections, size_t ca
 /* Restore connections from snapshot after hot-reload */
 bool connection_session_restore(const connection_snapshot_t *connections, size_t count);
 
-/* OK coalescing: enqueue OK for batch send */
-void connection_session_enqueue_ok(connection_session_t *session,
-                                   const char *event_id,
-                                   bool accepted,
-                                   const char *message);
-
-/* Flush a specific session's OK batch */
-void connection_session_flush_ok_batch(connection_session_t *session);
-
-/* Flush all expired OK batches (call from event loop) */
-void connection_session_flush_expired_ok_batches(void *arg);
-
 /* Durable-at-ack OKs: accepted-but-unflushed events wait here until the
  * flush containing their sequence commits. Single-threaded: entries are
  * appended in monotonic sequence order per connection and released in

@@ -190,7 +190,7 @@ static void vpool_run_job(validation_job_t *job) {
         if (!ok || proto.command != PROTOCOL_CMD_EVENT) {
             /* Unparseable (or peeked wrong): loop sends the NOTICE, same
              * as the synchronous invalid-proto path. Reason verbatim. */
-            if (ok) protocol_free_message(&proto);
+            if (ok) protocol_message_free(&proto);
             else if (proto.has_rejected_event_id) {
                 /* The frame was a refused EVENT with a well-formed id: hand
                  * it to the loop so the publisher gets an OK. */
@@ -210,7 +210,7 @@ static void vpool_run_job(validation_job_t *job) {
          * proto so free only releases the envelope. */
         job->event = event_alloc();
         if (!job->event) {
-            protocol_free_message(&proto);
+            protocol_message_free(&proto);
             snprintf(job->reason, sizeof(job->reason),
                      "invalid: event id, signature or delegation is invalid");
             job->valid = false;
@@ -219,7 +219,7 @@ static void vpool_run_job(validation_job_t *job) {
         }
         *job->event = proto.payload.event.event;
         memset(&proto.payload.event.event, 0, sizeof(event_t));
-        protocol_free_message(&proto);
+        protocol_message_free(&proto);
         job->parsed_ok = true;
         /* Bloom screen: a hit returns the event UNVALIDATED for the loop's
          * authoritative exact check (resubmit on miss). A stale miss only

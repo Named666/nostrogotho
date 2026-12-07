@@ -67,7 +67,6 @@ bool server_run_impl(int port, relay_t *relay, bool hot,
 
     while (!relay->stop_requested) {
         mg_mgr_poll(&relay->manager, 10);
-        connection_session_flush_expired_ok_batches(relay);
     }
 
     /* Join workers before freeing the manager they signal. */

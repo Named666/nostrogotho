@@ -24,11 +24,6 @@ typedef struct {
 
 static nip10_ctx_t nip10_ctx;
 
-/* Send a JSON frame without touching transport types. */
-static void nip10_send_json(connection_id_t id, const char *json) {
-    nip_env_send_json(id, json);
-}
-
 /* ============================================================================
  * Capability hooks — implement only what your NIP needs, delete the rest.
  * ============================================================================ */

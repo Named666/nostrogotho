@@ -1,0 +1,163 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#08090d">
+  <meta name="description" content="Nostrogotho connects independent SQLite-backed Nostr relays into a coordinated, sharded network that can grow from one small node to global infrastructure.">
+  <title>Nostrogotho</title>
+  <link rel="stylesheet" href="splash.css">
+</head>
+<body>
+  <header class="nav shell">
+    <a class="wordmark" href="#top" aria-label="Nostrogotho home"><span class="mark"><i></i><i></i><i></i></span>nostrogotho</a>
+    <span class="nav-context">Infrastructure for everyone</span>
+    <a class="nav-proposal" href="#mechanics">HOW IT WORKS ↓</a>
+  </header>
+  <main id="top">
+    <section class="hero shell">
+      <div class="hero-intro">
+        <div class="kicker"><span class="kicker-star">✳</span> Distributed infrastructure for Nostr</div>
+        <h1>Nostr scales when<br>relays <em>share the load.</em></h1>
+        <p class="hero-deck">Nostrogotho lets Nostr relays share the work. Events are spread across independent servers, where small SQLite databases make them easy to find. Your Nostr apps keep working as usual. Start on a Raspberry Pi and add servers as demand grows.</p>
+      </div>
+      <div class="ring-stage">
+        <div class="stage-head"><span>ONE KEYSPACE · MULTIPLE OPERATORS</span><span class="ring-index">CHORD ROUTING MODEL</span></div>
+        <svg class="ring-map" viewBox="0 0 760 565" role="img" aria-labelledby="ring-title ring-desc">
+          <!--title id="ring-title">Chord routing suggestions by author key</title-->
+          <desc id="ring-desc">A schematic of the proposed 256-bit keyspace using 8-bit example values. Each author-key range maps to its clockwise successor. The example author key falls between A and X, so the ring suggests checking node X.</desc>
+          <defs>
+            <linearGradient id="wash" x1=".2" y1="0" x2=".85" y2="1"><stop stop-color="#dbd4fa"></stop><stop offset=".49" stop-color="#9bdad4"></stop><stop offset="1" stop-color="#f0c29d"></stop></linearGradient>
+            <linearGradient id="segA" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#c6baf5"></stop><stop offset="1" stop-color="#aa9ae9"></stop></linearGradient>
+            <linearGradient id="segX" x1="0" y1="0" x2="1" y2="1"><stop stop-color="#9ce1dc"></stop><stop offset="1" stop-color="#59bcb8"></stop></linearGradient>
+            <filter id="glow"><feGaussianBlur stdDeviation="6" result="blur"></feGaussianBlur><feMerge><feMergeNode in="blur"></feMergeNode><feMergeNode in="SourceGraphic"></feMergeNode></feMerge></filter>
+            <marker id="ring-arrow" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto"><path d="M0 0L8 4L0 8z" fill="#364c57"></path></marker>
+          </defs>
+          <circle cx="380" cy="273" r="202" fill="none" stroke="#e8e5dd" stroke-width="1" stroke-dasharray="2 7"></circle>
+          <circle cx="380" cy="273" r="182" fill="none" stroke="#eeece6" stroke-width="19"></circle>
+          <!-- Each routing interval ends at its clockwise successor token. -->
+          <path class="routing-arc arc-a" pathLength="1" d="M251.3 144.7 A182 182 0 0 1 508.7 144.7" fill="none" stroke="url(#segA)" stroke-width="15" stroke-linecap="round"></path>
+          <path class="routing-arc arc-x" pathLength="1" d="M508.7 144.7 A182 182 0 0 1 508.7 401.3" fill="none" stroke="url(#segX)" stroke-width="15" stroke-linecap="round"></path>
+          <path class="routing-arc arc-b" pathLength="1" d="M508.7 401.3 A182 182 0 0 1 310.3 441.1" fill="none" stroke="#f0b17e" stroke-width="15" stroke-linecap="round"></path>
+          <path class="routing-arc arc-c" pathLength="1" d="M310.3 441.1 A182 182 0 0 1 251.3 144.7" fill="none" stroke="#e2a3bb" stroke-width="15" stroke-linecap="round"></path>
+          <circle cx="380" cy="273" r="147" fill="#fffefa" stroke="#f0eee8"></circle>
+          <circle cx="380" cy="273" r="126" fill="none" stroke="#f1efea" stroke-width="1" stroke-dasharray="1 5"></circle>
+          <text x="380" y="248" text-anchor="middle" class="center-kicker">NOSTROGOTHO DATABASE</text>
+          <text x="380" y="278" text-anchor="middle" class="center-title">shared keyspace</text>
+          <text x="380" y="302" text-anchor="middle" class="center-sub">independent nodes · deterministic routing</text>
+          <g class="ring-label label-wrap"><rect x="324" y="69" width="106" height="31" rx="15"></rect><text x="377" y="88" text-anchor="middle">(E0, 20] → A</text></g>
+          <g class="ring-label label-ax"><rect x="555" y="256" width="111" height="31" rx="15"></rect><text x="610" y="275" text-anchor="middle">(20, 60] → X</text></g>
+          <g class="ring-label label-xb"><rect x="416" y="461" width="111" height="31" rx="15"></rect><text x="471" y="480" text-anchor="middle">(60, 90] → B</text></g>
+          <g class="ring-label label-bc"><rect x="92" y="258" width="112" height="31" rx="15"></rect><text x="148" y="277" text-anchor="middle">(90, E0] → C</text></g>
+          <!-- Ring tokens are node coordinates; they are not author public keys. -->
+          <g class="token token-a"><circle cx="508.7" cy="144.7" r="9"></circle><text x="530" y="125">A <tspan>0x20</tspan></text></g>
+          <g class="token token-x"><circle cx="508.7" cy="401.3" r="9"></circle><text x="530" y="428">X <tspan>0x60</tspan></text></g>
+          <g class="token token-b"><circle cx="310.3" cy="441.1" r="9"></circle><text x="267" y="478">B <tspan>0x90</tspan></text></g>
+          <g class="token token-c"><circle cx="251.3" cy="144.7" r="9"></circle><text x="202" y="126">C <tspan>0xE0</tspan></text></g>
+          <g class="author-key">
+            <circle cx="551" cy="334" r="14" class="key-halo"></circle><circle cx="551" cy="334" r="5" class="key-dot"></circle>
+            <path d="M551 334 Q560 374 513 394" class="route-dash" marker-end="url(#ring-arrow)"></path>
+            <rect x="585" y="326" width="132" height="44" rx="8" class="key-card"></rect><text x="598" y="344" class="key-overline">AUTHOR PUBKEY</text><text x="598" y="360" class="key-value">toy coordinate · 4E</text>
+          </g>
+          <g class="ring-note"><path d="M120 218h68"></path><text x="120" y="207">LOOK UP CLOCKWISE</text></g>
+          <g class="node-note"><circle cx="117" cy="338" r="17"></circle><path d="M110 338h14M117 331v14"></path><text x="145" y="334">NODE TOKENS</text><text x="145" y="350">derived from node identity</text></g>
+        </svg>
+        <div class="stage-foot"><span class="legend-item"><i class="legend-arc"></i> author-key range</span><span class="legend-item"><i class="legend-key"></i> author key → suggested node</span><span class="schematic-label">256-BIT DESIGN · 8-BIT TOY VALUES</span></div>
+      </div>
+      <div class="hero-bottomline"><span>One network, many operators</span><p>Each node contributes storage and capacity. <b>No central database sets the limits.</b></p><a href="#mechanics" aria-label="See how Nostrogotho works">↓</a></div>
+    </section>
+
+    <section class="mechanics shell" id="mechanics">
+      <div class="section-intro"><span class="section-no">THE SHARED WORKLOAD</span><h2>Many nodes.<br><em>One familiar relay.</em></h2><p>Clients keep speaking NIP-01. NIP-65 guides clients to user-advertised relays, while Chord helps Nostrogotho nodes find data within the network.</p></div>
+      <div class="mechanic-list">
+        <article class="mechanic">
+          <div class="mechanic-title"><span class="mechanic-number">01</span><div><h3>Find where to look</h3><p>The Chord ring maps each author-key range to its clockwise successor as a routing suggestion. Nodes using the same ring map compute the same route without a central directory.</p></div></div>
+          <div class="join-viz" role="img" aria-label="Before X joins, the ring suggests B for keys above 0x20 through 0x90. After X joins, it suggests X for keys above 0x20 through 0x60 and B for keys above 0x60 through 0x90.">
+            <div class="join-state"><span class="viz-label">BEFORE · THREE TOKENS</span><div class="keybar before"><i class="bar-seg seg-start"></i><i class="bar-seg seg-b"></i><i class="bar-seg seg-c"></i><i class="bar-seg seg-wrap"></i><span class="bar-token at-20">A <b>20</b></span><span class="bar-token at-90">B <b>90</b></span><span class="bar-token at-e0">C <b>E0</b></span></div><div class="range-caption"><span>author key (20, 90] → B</span><span>keyspace 00 → FF</span></div></div>
+            <div class="join-arrow" aria-hidden="true">↘</div>
+            <div class="join-state after-state"><span class="viz-label">AFTER · X ACCEPTED</span><div class="keybar after"><i class="bar-seg seg-start"></i><i class="bar-seg seg-x"></i><i class="bar-seg seg-b"></i><i class="bar-seg seg-c"></i><i class="bar-seg seg-wrap"></i><span class="bar-token at-20">A <b>20</b></span><span class="bar-token at-60">X <b>60</b></span><span class="bar-token at-90">B <b>90</b></span><span class="bar-token at-e0">C <b>E0</b></span></div><div class="range-caption"><span class="range-x">(20, 60] → X</span><span class="range-b">(60, 90] → B</span></div></div>
+          </div>
+          <div class="relay-routing">
+            <h4>NIP-65 Relay List Metadata</h4>
+            <p>In Nostr’s outbox model, each user can advertise their read and write relays in a replaceable <code>kind:10002</code> event, as defined by NIP-65.</p>
+            <ul>
+              <li><b>Fetch someone’s posts.</b> Query their write relays.</li>
+              <li><b>Fetch someone’s mentions and tagged replies.</b> Query their read relays.</li>
+              <li><b>Publish a post.</b> Send it to your write relays and to the read relays of anyone you tag.</li>
+            </ul>
+          </div>
+        </article>
+        <article class="mechanic handoff-mechanic">
+          <div class="mechanic-title"><span class="mechanic-number">02</span><div><h3>Move data without losing trust</h3><p>When more capacity is needed, a verified SQLite snapshot moves to an eligible host. The current shard writer handles writes until the network certifies the handoff.</p></div></div>
+          <div class="handoff-viz" role="img" aria-label="Capacity-aware shard handoff. Check host capacity, create a consistent SQLite snapshot, verify the manifest and pieces, catch up on changes, then activate the new shard writer for the certified epoch.">
+            <div class="handoff-step capacity-step"><div class="capacity-meter"><i></i><i></i><i></i><b>✓</b></div><b>Capacity fit</b><small>eligible host</small></div>
+            <div class="handoff-link"><i></i><span>placement</span></div>
+            <div class="handoff-step"><div class="handoff-icon db-icon"><i></i><i></i><i></i></div><b>Snapshot</b><small>SQLite · sequence q₀</small></div>
+            <div class="handoff-link"><i></i><span>manifest + pieces</span></div>
+            <div class="handoff-step transfer-step"><div class="piece-stack"><i></i><i></i><i></i><b>SHA</b></div><b>Verify &amp; catch up</b><small>hashes · changes · qₙ</small></div>
+            <div class="handoff-link cert-link"><i></i><span>certified epoch</span></div>
+            <div class="handoff-step"><div class="active-node"><span>X</span><i>✓</i></div><b>Activate writer</b><small>only after validation</small></div>
+          </div>
+          <div class="handoff-note"><span>Safety property</span><b>one authoritative writer per shard epoch</b></div>
+        </article>
+        <article class="mechanic query-mechanic">
+          <div class="mechanic-title"><span class="mechanic-number">03</span><div><h3>Answer from the right shards</h3><p>A gateway routes each request to relevant partitions, merges and de-duplicates their responses, then returns an ordinary NIP-01 reply.</p></div></div>
+          <div class="query-viz" aria-label="A Nostr client sends a NIP-01 request to a gateway; it fans out to relevant shards across nodes, merges results and returns events and EOSE.">
+            <div class="query-client"><span>CLIENT</span><b>REQ</b><small>NIP-01</small></div>
+            <div class="query-gateway"><i></i><span>GATEWAY RELAY</span><b>coordinate</b></div>
+            <div class="fanout-lines"><i></i><i></i><i></i></div>
+            <div class="shard-responses"><div><span>NODE A</span><b>Shard 02</b><small>events · watermark</small></div><div><span>NODE B</span><b>Shard 07</b><small>events · watermark</small></div><div><span>NODE C</span><b>Shard 11</b><small>events · watermark</small></div></div>
+            <div class="merge-arrow">merge · de-duplicate</div>
+            <div class="query-result"><span>EVENTS</span><span>EOSE</span></div>
+          </div>
+        </article>
+      </div>
+      <p class="scope-note"><span>↳</span> A shard’s write authority applies to the data Nostrogotho has acquired and retained. The same Nostr event can be available from independent relays.</p>
+    </section>
+
+    <section class="content-delivery shell" id="content">
+      <div class="delivery-heading">
+        <div><span class="section-no">COMPANION SYSTEM · CONTENT DELIVERY</span><h2>Find the file.<br><em>Stream from its peers.</em></h2></div>
+        <p>Large media can live beyond any one relay. A distributed directory locates providers; peers deliver verified pieces directly, letting sites fetch or stream without a central file host.</p>
+      </div>
+      <div class="delivery-flow">
+        <article class="delivery-step publish-step">
+          <div class="delivery-step-head"><span>01</span><span>PUBLISH</span></div>
+          <div class="publish-visual">
+            <div class="media-file"><div class="media-thumb"><span>▶</span><i></i><i></i><i></i></div><div class="media-meta"><b>field-notes.mp4</b><small>86.4 MB · video</small></div></div>
+            <div class="manifest"><span class="manifest-stamp">MANIFEST</span><code>SHA-256&nbsp; 6ad…42e</code><div class="manifest-pieces"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i><span>immutable pieces</span></div></div>
+          </div>
+          <h3>Make content verifiable.</h3><p>A content hash and piece manifest identify the file. Every piece can be checked, regardless of which peer serves it.</p>
+        </article>
+        <div class="delivery-connector connector-one" aria-hidden="true"><i></i><i></i><i></i></div>
+        <article class="delivery-step discovery-step">
+          <div class="delivery-step-head"><span>02</span><span>DISCOVER</span></div>
+          <div class="discovery-visual">
+            <div class="lookup-query"><span>LOOK UP CONTENT HASH</span><b>6ad…42e</b><i>⌕</i></div>
+            <div class="relay-map">
+              <svg viewBox="0 0 300 98" role="presentation" aria-hidden="true"><path d="M48 49L142 20M48 49L142 78M150 20L252 49M150 78L252 49M150 20L150 78"></path><circle cx="48" cy="49" r="5"></circle><circle cx="150" cy="20" r="5"></circle><circle cx="150" cy="78" r="5"></circle><circle cx="252" cy="49" r="5"></circle></svg>
+              <div class="relay-node relay-left"><b>R</b><span>RELAY</span></div><div class="relay-node relay-top"><b>R</b><span>RELAY</span></div><div class="relay-node relay-bottom"><b>R</b><span>RELAY</span></div><div class="relay-node relay-right"><b>R</b><span>RELAY</span></div>
+              <div class="provider-record"><span>PROVIDER RECORDS</span><b>peer 01 · peer 03</b><small>who has these pieces</small></div>
+            </div>
+            <div class="lookup-foot"><span class="lookup-pulse"></span> distributed directory · expiring hints</div>
+          </div>
+          <h3>Find available peers.</h3><p>Relays share short-lived provider records through distributed lookup, helping clients find copies without relying on one directory.</p>
+        </article>
+        <div class="delivery-connector connector-two" aria-hidden="true"><i></i><i></i><i></i></div>
+        <article class="delivery-step stream-step">
+          <div class="delivery-step-head"><span>03</span><span>FETCH + STREAM</span></div>
+          <div class="stream-visual">
+            <div class="browser-window"><div class="browser-chrome"><i></i><i></i><i></i><span>your-site.example</span></div><div class="player-frame"><div class="player-sun"></div><div class="player-hill hill-back"></div><div class="player-hill hill-front"></div><div class="player-play">▶</div><div class="stream-status"><span>STREAMING</span><b>38%</b></div></div><div class="player-timeline"><i></i></div></div>
+            <div class="peer-sources"><span>PIECES FROM PEERS</span><div><b>01</b><i></i><i></i><i></i><i></i></div><div><b>03</b><i></i><i></i><i></i><i></i></div></div>
+            <span class="sdk-badge">JS DEV KIT <b>IN BROWSER</b></span>
+          </div>
+          <h3>Fetch and verify as you go.</h3><p>Clients retrieve pieces from peers, check each hash, and can begin streaming as verified data arrives.</p>
+        </article>
+      </div>
+      <div class="delivery-principle"><span class="principle-symbol">↗</span><p><b>Relays coordinate discovery. Peers move the bytes.</b> The relay directory tells the browser where to ask; the file itself is delivered by sharing peers.</p><div class="content-types"><span>images</span><span>video</span><span>HTML</span><span>repositories</span><span>folders</span><span>any file</span></div></div>
+    </section>
+
+    <section class="proposal-footer" id="proposal"><div class="shell proposal-inner"><span class="proposal-symbol">n</span><p><b>Run a node. Contribute code. Support the decentralized internet.</b> Nostrogotho is an open-source architecture for distributed Nostr infrastructure that combines local SQLite storage, deterministic Chord routing, and peer-to-peer coordination.</p><a href="#mechanics">See how it works ↑</a></div></section>
+  </main>
+  <footer class="footer shell"><a class="wordmark" href="#top"><span class="mark"><i></i><i></i><i></i></span>nostrogotho</a><span>One network · independent operators</span><a href="#mechanics">Build on Nostr ↓</a></footer>
+</body></html>

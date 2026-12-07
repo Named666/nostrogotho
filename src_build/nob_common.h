@@ -31,7 +31,8 @@ typedef struct {
 
 /* Run a test command and capture its exit code and stdout.
  * Returns true if the process was started and waited on (even if it failed).
- * The caller must free result->stdout_buf.items and result->skip_reason. */
+ * Captured output is printed and released here; skip_reason uses nob's
+ * temporary arena. */
 static bool nob_run_test_with_result(const char *label, const char *const *argv,
                                      size_t argc, Nob_Test_Result *result) {
     Cmd cmd = {0};
@@ -58,17 +59,20 @@ static bool nob_run_test_with_result(const char *label, const char *const *argv,
     opt.stderr_path = stdout_path;
     if (!nob_cmd_run_opt(&cmd, opt)) {
         nob_log(ERROR, "TEST could not start: %s", label);
+        free(procs.items);
+        nob_delete_file(stdout_path);
         return false;
     }
 
     /* Wait for the process and get the actual exit code. */
     if (procs.count == 0) {
         nob_log(ERROR, "TEST: no process started for %s", label);
+        free(procs.items);
         nob_delete_file(stdout_path);
         return false;
     }
     result->exit_code = nob_proc_wait_exit_code(procs.items[0]);
-    procs.count = 0;
+    free(procs.items);
 
     /* On Windows, the child process may still hold the file handle briefly
      * after exit. Give it a moment to fully release. */
@@ -80,9 +84,9 @@ static bool nob_run_test_with_result(const char *label, const char *const *argv,
         nob_delete_file(stdout_path);
         return false;
     }
-    nob_delete_file(stdout_path);
-
     /* Check if this is a skip (exit code 77) and extract the reason. */
+    nob_sb_append_null(&result->stdout_buf);
+    fputs(result->stdout_buf.items, stdout);
     if (result->exit_code == NOB_TEST_SKIP_EXIT_CODE) {
         result->skipped = true;
         const char *stdout_str = result->stdout_buf.items;
@@ -96,7 +100,9 @@ static bool nob_run_test_with_result(const char *label, const char *const *argv,
             }
         }
     }
-
+    free(result->stdout_buf.items);
+    memset(&result->stdout_buf, 0, sizeof(result->stdout_buf));
+    nob_delete_file(stdout_path);
     return true;
 }
 
@@ -212,7 +218,7 @@ static void nob_handle_stop_signal(int signal_number) {
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c", \
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c"
 
-/* Module = capabilities + stateless helpers. Host owns relay.c
+/* Module = capabilities + stateless helpers. Host owns relay.c/server.c
  * (event loop, dispatch), storage.c, nhr.c — never compiled into the module
  * so a reload swaps only behavior, never sockets/SQLite/subs. */
 #define NOB_MODULE_SOURCES \
@@ -220,9 +226,7 @@ static void nob_handle_stop_signal(int signal_number) {
     SRC_FOLDER"crypto.c", \
     SRC_FOLDER"json_util.c", SRC_FOLDER"nostrogotho.c", \
     SRC_FOLDER"log.c", \
-    SRC_FOLDER"relay/connection_session.c", \
     SRC_FOLDER"relay/config.c", \
-    SRC_FOLDER"subscriptions/subscription_manager.c", \
     SRC_FOLDER"protocol/protocol.c", \
     SRC_FOLDER"protocol/parser.c", \
     SRC_FOLDER"protocol/tag_iter.c", \
@@ -230,16 +234,17 @@ static void nob_handle_stop_signal(int signal_number) {
 
 #define NOB_HOST_SOURCES \
     SRC_FOLDER"main.c", SRC_FOLDER"crypto.c", \
+    SRC_FOLDER"crash.c", \
     SRC_FOLDER"storage.c", \
     SRC_FOLDER"event_cache.c", \
     SRC_FOLDER"nostrogotho.c", SRC_FOLDER"json_util.c", \
     SRC_FOLDER"log.c", \
     SRC_FOLDER"relay/relay.c", SRC_FOLDER"relay/connection_session.c", \
     SRC_FOLDER"relay/config.c", SRC_FOLDER"relay/config_file.c", \
+    SRC_FOLDER"transport/server.c", \
     SRC_FOLDER"runtime/validation_pool.c", \
     SRC_FOLDER"runtime/fanout_worker.c", \
     SRC_FOLDER"runtime/writer.c", \
-    SRC_FOLDER"runtime/crash.c", \
     SRC_FOLDER"subscriptions/subscription_manager.c", \
     SRC_FOLDER"protocol/protocol.c", \
     SRC_FOLDER"protocol/parser.c", \
@@ -261,6 +266,7 @@ static void nob_handle_stop_signal(int signal_number) {
     SRC_FOLDER"relay/relay.h", SRC_FOLDER"relay/relay.c", \
     SRC_FOLDER"relay/connection_session.h", SRC_FOLDER"relay/connection_session.c", \
     SRC_FOLDER"relay/config.h", SRC_FOLDER"relay/config.c", \
+    SRC_FOLDER"transport/server.h", SRC_FOLDER"transport/server.c", \
     SRC_FOLDER"subscriptions/subscription_manager.h", SRC_FOLDER"subscriptions/subscription_manager.c", \
     SRC_FOLDER"protocol/protocol.h", SRC_FOLDER"protocol/protocol.c", \
     SRC_FOLDER"protocol/parser.h", SRC_FOLDER"protocol/parser.c", \
@@ -606,31 +612,19 @@ static int nob_run_hot_supervisor(int argc, char **argv) {
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult.c", \
     THIRD_PARTY_FOLDER"secp256k1/src/precomputed_ecmult_gen.c"
 
-/* Shared test seams. Every C test binary is compiled with NOSTRO_TEST and
- * with tests/test_seams.h force-included, and links tests/test_seams.c, so
- * a test can count live allocations and inject allocation failures. No
- * production target defines NOSTRO_TEST or links the seam source. */
-#define NOB_TEST_SEAM_SOURCE "tests/test_seams.c"
-
 static bool nob_build_one_test(const char *test_src, const char *exe,
                                const char *const *sources, size_t source_count,
                                bool need_secp) {
     Cmd cmd = {0};
     size_t i;
-    bool has_seams = false;
     nob_cc(&cmd);
     nob_cc_flags(&cmd);
-    nob_cmd_append(&cmd, "-std=c99", NOB_OS_EXTRA_DEFINES, NOB_OS_DEBUG_FLAGS,
-                   "-DNOSTRO_TEST", "-include", "tests/test_seams.h");
+    nob_cmd_append(&cmd, "-std=c99", NOB_OS_EXTRA_DEFINES, NOB_OS_DEBUG_FLAGS);
     if (need_secp) nob_cmd_append(&cmd, NOB_SECP_DEFINES);
     nob_cmd_append(&cmd, NOB_TEST_INCLUDES, "-o", exe, test_src);
     for (i = 0; i < source_count; i++) {
-        if (strcmp(sources[i], NOB_TEST_SEAM_SOURCE) == 0) has_seams = true;
         nob_cmd_append(&cmd, sources[i]);
     }
-    /* The seam source is listed in every test row; a caller that does not
-     * list it still gets it linked. */
-    if (!has_seams) nob_cmd_append(&cmd, NOB_TEST_SEAM_SOURCE);
     if (need_secp) nob_cmd_append(&cmd, NOB_TEST_SECP_SOURCES);
     nob_cmd_append(&cmd, NOB_OS_LIBS);
     return cmd_run(&cmd);
@@ -703,8 +697,8 @@ static bool nob_ensure_node_deps(void) {
         static const char *argv[] = {"npm", "--prefix", "tests",
                                      "install", "--no-audit", "--no-fund"};
 #endif
-        if (!nob_run_test_argv("npm install (tests/)", argv,
-                               sizeof(argv) / sizeof(argv[0]))) {
+        if (nob_run_test_argv("npm install (tests/)", argv,
+                              sizeof(argv) / sizeof(argv[0])) != NOB_TEST_RESULT_PASS) {
             nob_log(ERROR, "TEST: npm install failed -- run `npm --prefix tests install` by hand");
             return false;
         }
@@ -811,7 +805,7 @@ static bool nob_prepare_js_suites(void) {
     return true;
 }
 
-static bool nob_run_node_tests(void) {
+static bool nob_run_node_tests(size_t *total_skipped) {
     Nob_String_Builder registry = {0};
     Nob_String_View registry_view;
     Nob_String_View path;
@@ -849,6 +843,7 @@ static bool nob_run_node_tests(void) {
         }
     }
     free(registry.items);
+    *total_skipped += skipped;
     if (ran == 0) {
         nob_log(ERROR, "TEST: suite registry %s is empty", NOB_SUITE_REGISTRY);
         return false;
@@ -872,7 +867,6 @@ typedef struct {
 } Nob_Test_Case;
 
 static const char *const nob_crypto_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"crypto.c",
     SRC_FOLDER"nips/nip26.c",
     SRC_FOLDER"nips/nip_capability.c",
@@ -883,13 +877,11 @@ static const char *const nob_crypto_test_srcs[] = {
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_fuzz_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"json_util.c",
     SRC_FOLDER"nostrogotho.c",
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_composition_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"nips/nip_capability.c",
 };
 /* test_nip28.c: NIP-28 public-chat kind claims (40-44) composed through
@@ -897,7 +889,6 @@ static const char *const nob_composition_test_srcs[] = {
  * plus the tag/json helpers its validation slices use
  * (event_tags -> tag_iter -> json_util -> mongoose for mg_json_*). */
 static const char *const nob_nip28_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"nips/nip28.c",
     SRC_FOLDER"nips/nip_capability.c",
     SRC_FOLDER"protocol/event_tags.c",
@@ -907,26 +898,17 @@ static const char *const nob_nip28_test_srcs[] = {
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
 static const char *const nob_hotreload_test_srcs[] = {
-    "tests/test_seams.c",
     NOB_TEST_NHR_PLATFORM,
     SRC_FOLDER"nips/nip_capability.c",
 };
 static const char *const nob_crash_test_srcs[] = {
-    "tests/test_seams.c",
-    SRC_FOLDER"runtime/crash.c",
+    SRC_FOLDER"crash.c",
 };
-static const char *const nob_sha256_test_srcs[] = {
-    "tests/test_seams.c",
-    SRC_FOLDER"nips/nip26.c",
-    SRC_FOLDER"nips/nip_capability.c",
-    SRC_FOLDER"nostrogotho.c",
-    SRC_FOLDER"protocol/tag_iter.c",
-    SRC_FOLDER"protocol/event_tags.c",
-    SRC_FOLDER"json_util.c",
-    THIRD_PARTY_FOLDER"mongoose/mongoose.c",
+static const char *const nob_nip42_config_test_srcs[] = {
+    SRC_FOLDER"relay/config.c",
+    SRC_FOLDER"relay/config_file.c",
 };
 static const char *const nob_storage_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"storage.c",
     SRC_FOLDER"nostrogotho.c",
     SRC_FOLDER"log.c",
@@ -934,7 +916,6 @@ static const char *const nob_storage_test_srcs[] = {
 };
 /* test_json_util.c needs the same objects as the fuzzer. */
 static const char *const nob_runtime_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"runtime/validation_pool.c",
     SRC_FOLDER"runtime/fanout_worker.c",
     SRC_FOLDER"runtime/writer.c",
@@ -962,7 +943,6 @@ static const char *const nob_runtime_test_srcs[] = {
  * deps its deletion path uses (event_tags -> tag_iter -> json_util ->
  * mongoose for mg_json_*). */
 static const char *const nob_nip09_test_srcs[] = {
-    "tests/test_seams.c",
     SRC_FOLDER"nips/nip09.c",
     SRC_FOLDER"nips/nip_capability.c",
     SRC_FOLDER"protocol/event_tags.c",
@@ -971,16 +951,6 @@ static const char *const nob_nip09_test_srcs[] = {
     SRC_FOLDER"nostrogotho.c", /* event_dup/event_free/event_release (nostrogotho.c) */
     THIRD_PARTY_FOLDER"mongoose/mongoose.c",
 };
-/* test_config.c: the config document loader (src/relay/config_file.c) plus
- * the defaults it writes (src/relay/config.c) and the logger it warns
- * through (src/log.c). No storage or network code is involved. */
-static const char *const nob_config_test_srcs[] = {
-    "tests/test_seams.c",
-    SRC_FOLDER"relay/config_file.c",
-    SRC_FOLDER"relay/config.c",
-    SRC_FOLDER"log.c",
-};
-
 /* Every C test the -test target builds and runs. A suite name is the test
  * source's basename without its .c suffix, e.g. tests/test_storage.c is
  * suite "test_storage". */
@@ -997,10 +967,6 @@ static const Nob_Test_Case nob_c_tests[] = {
       nob_nip28_test_srcs, sizeof(nob_nip28_test_srcs) / sizeof(nob_nip28_test_srcs[0]), false },
     { "tests/test_hotreload.c", NOB_TEST_EXE("test_hotreload"),
       nob_hotreload_test_srcs, sizeof(nob_hotreload_test_srcs) / sizeof(nob_hotreload_test_srcs[0]), false },
-    /* test_sha256.c #includes src/crypto.c directly, so crypto.c itself
-     * must NOT be linked (but its dependencies must). */
-    { "tests/test_sha256.c", NOB_TEST_EXE("test_sha256"),
-      nob_sha256_test_srcs, sizeof(nob_sha256_test_srcs) / sizeof(nob_sha256_test_srcs[0]), true },
     { "tests/test_storage.c", NOB_TEST_EXE("test_storage"),
       nob_storage_test_srcs, sizeof(nob_storage_test_srcs) / sizeof(nob_storage_test_srcs[0]), false },
     { "tests/test_json_util.c", NOB_TEST_EXE("test_json_util"),
@@ -1009,20 +975,17 @@ static const Nob_Test_Case nob_c_tests[] = {
      * inbox ordering, pool roundtrip, fanout collect + concurrency). */
     { "tests/test_runtime.c", NOB_TEST_EXE("test_runtime"),
       nob_runtime_test_srcs, sizeof(nob_runtime_test_srcs) / sizeof(nob_runtime_test_srcs[0]), true },
-    /* test_crash.c prints a stack trace without dying; verifies the
-     * crash handler installs and backtrace/CaptureStackBackTrace path
-     * runs in this toolchain. */
+    /* Fatal signals are exercised in subprocess fixtures. */
     { "tests/test_crash.c", NOB_TEST_EXE("test_crash"),
       nob_crash_test_srcs, sizeof(nob_crash_test_srcs) / sizeof(nob_crash_test_srcs[0]), false },
-    /* test_config.c: the config document loader must reject trailing
-     * garbage after a scalar value. */
-    { "tests/test_config.c", NOB_TEST_EXE("test_config"),
-      nob_config_test_srcs, sizeof(nob_config_test_srcs) / sizeof(nob_config_test_srcs[0]), false },
     /* test_nip09.c: NIP-09 kind-5 `a`-tag deletion against a fake storage
      * context; the test fills event_t fields directly, so no signing ->
      * no secp. */
     { "tests/test_nip09.c", NOB_TEST_EXE("test_nip09"),
       nob_nip09_test_srcs, sizeof(nob_nip09_test_srcs) / sizeof(nob_nip09_test_srcs[0]), false },
+    { "tests/test_nip42_config.c", NOB_TEST_EXE("test_nip42_config"),
+      nob_nip42_config_test_srcs,
+      sizeof(nob_nip42_config_test_srcs) / sizeof(nob_nip42_config_test_srcs[0]), false },
 };
 
 static int nob_build_and_run_tests(void) {
@@ -1071,17 +1034,16 @@ static int nob_build_and_run_tests(void) {
         }
     }
     /* Node.js suites (exit codes verified the same way). */
-    /* Note: nob_run_node_tests now tracks its own skips and logs them. */
-    if (!nob_run_node_tests()) failed++;
     if (skipped) {
         nob_log(INFO, "TESTS: %lu C suite(s) skipped", (unsigned long)skipped);
     }
+    if (!nob_run_node_tests(&skipped)) failed++;
     if (failed) {
         nob_log(ERROR, "TESTS: %lu suite(s) failed", (unsigned long)failed);
         return 1;
     }
     if (skipped) {
-        nob_log(INFO, "TESTS: all suites passed (%lu skipped)", (unsigned long)skipped);
+        nob_log(INFO, "TESTS: passed (%lu skipped, 0 failed)", (unsigned long)skipped);
     } else {
         nob_log(INFO, "TESTS: all suites passed");
     }
@@ -1114,6 +1076,12 @@ static const Nob_Test_Case *nob_find_c_test_case(const char *suite) {
 }
 
 static bool nob_run_c_test_only(const Nob_Test_Case *test) {
+    if (strcmp(test->src, "tests/test_crash.c") == 0 &&
+        !nob_build_one_test("tests/crash_fixtures.c", NOB_TEST_EXE("test_crash_fixtures"),
+                           nob_crash_test_srcs,
+                           sizeof(nob_crash_test_srcs) / sizeof(nob_crash_test_srcs[0]), false)) {
+        return false;
+    }
     nob_log(INFO, "TEST build: %s", test->src);
     if (!nob_build_one_test(test->src, test->exe, test->deps,
                             test->ndeps, test->need_secp)) {

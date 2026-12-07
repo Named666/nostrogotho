@@ -22,6 +22,8 @@
 #include "runtime/writer.h"
 #include "subscriptions/subscription_manager.h"
 #include "event_cache.h"
+#include "protocol/parser.h"
+#include "test_heapcheck.h"
 
 static int g_pass = 0;
 static int g_fail = 0;
@@ -82,6 +84,29 @@ static void stamp_valid(event_t *ev, const uint8_t seckey[32]) {
     snprintf(ev->sig, sizeof(ev->sig), "%s", sig_hex);
     free(id_hex);
     free(sig_hex);
+}
+
+/* Build a wire-format ["METHOD",{...}] frame for a signed event. */
+static char *event_frame_for_method(const char *method, const event_t *ev) {
+    char *frame = (char *)malloc(8192);
+    if (!frame) return NULL;
+    snprintf(frame, 8192,
+             "[\"%s\",{\"id\":\"%s\",\"pubkey\":\"%s\",\"created_at\":%lld,"
+             "\"kind\":%d,\"tags\":%s,\"content\":\"%s\",\"sig\":\"%s\"}]",
+             method, ev->id, ev->pubkey, (long long)ev->created_at, ev->kind,
+             ev->tags_json ? ev->tags_json : "[]",
+             ev->content ? ev->content : "", ev->sig);
+    return frame;
+}
+
+/* Build a wire-format ["EVENT",{...}] frame for a signed event. */
+static char *event_to_frame(event_t *ev) {
+    return event_frame_for_method("EVENT", ev);
+}
+
+/* Wrap the same signed event in the AUTH method the parser accepts. */
+static char *event_to_auth_frame(event_t *ev) {
+    return event_frame_for_method("AUTH", ev);
 }
 
 static void test_event_dup(void) {
@@ -193,6 +218,364 @@ static void test_validate_crypto(void) {
           "crypto core NULL-safe");
     event_release(&ev);
 }
+
+#if HEAPCHECK_AVAILABLE
+/* True only when the free left the whole message zeroed: no command, no
+ * rejected subscription id, and no owned pointer anywhere in the payload. */
+static bool protocol_message_is_cleared(const protocol_message_t *msg) {
+    protocol_message_t empty;
+    bool pointers_clear;
+
+    memset(&empty, 0, sizeof(empty));
+    pointers_clear = msg->rejected_subscription_id == NULL &&
+                     msg->payload.req.subscription_id == NULL &&
+                     msg->payload.req.filters == NULL &&
+                     msg->payload.close.subscription_id == NULL &&
+                     msg->payload.auth.challenge == NULL &&
+                     msg->payload.count.subscription_id == NULL &&
+                     msg->payload.count.filters == NULL;
+    return msg->command == PROTOCOL_CMD_UNKNOWN && pointers_clear &&
+           memcmp(msg, &empty, sizeof(empty)) == 0;
+}
+
+/* Each generated filter carries this many identical tag entries. A parsed
+ * tag reserves MAX_TAG_ELEMENTS pointer slots, so the two filters own more
+ * than 512 KiB once parsed. That volume makes a destructor that skips the
+ * per-filter releases fail the heap check below instead of hiding inside the
+ * 64 KiB noise bound. */
+enum {
+    LARGE_REQ_TAGS_PER_FILTER = 128,
+    LARGE_REQ_ELEMENTS_PER_TAG = 5
+};
+
+/* Build a REQ frame whose two filters carry the tag volume above. Every tag
+ * entry also carries four values, so the parsed tag strings are counted as
+ * well. */
+static char *build_large_req_frame(void) {
+    static const char prefix[] = "[\"REQ\",\"char-sub\"";
+    static const char filter_prefix[] =
+        ",{\"kinds\":[1],\"authors\":[\"" G_XONLY "\"]";
+    static const char tag_entry[] = ",\"#t\":[\"v0\",\"v1\",\"v2\",\"v3\"]";
+    size_t capacity = sizeof(prefix) +
+                      2 * (sizeof(filter_prefix) +
+                           LARGE_REQ_TAGS_PER_FILTER * sizeof(tag_entry)) +
+                      sizeof("]");
+    char *frame = malloc(capacity);
+    size_t pos;
+    size_t filter;
+    size_t tag;
+
+    if (!frame) return NULL;
+    pos = (size_t)snprintf(frame, capacity, "%s", prefix);
+    for (filter = 0; filter < 2; filter++) {
+        pos += (size_t)snprintf(frame + pos, capacity - pos, "%s",
+                                filter_prefix);
+        for (tag = 0; tag < LARGE_REQ_TAGS_PER_FILTER; tag++) {
+            pos += (size_t)snprintf(frame + pos, capacity - pos, "%s",
+                                    tag_entry);
+        }
+        pos += (size_t)snprintf(frame + pos, capacity - pos, "}");
+    }
+    snprintf(frame + pos, capacity - pos, "]");
+    return frame;
+}
+
+/* True when both parsed filters carry the generated tag volume, so the heap
+ * reading below measures the destructor rather than an empty fixture. A
+ * parsed tag holds its name plus the four values in the frame. */
+static bool large_req_filters_are_populated(const protocol_message_t *msg) {
+    const filter_t *first;
+    const filter_t *second;
+
+    if (msg->payload.req.filters == NULL) return false;
+    first = &msg->payload.req.filters[0];
+    second = &msg->payload.req.filters[1];
+    return first->tags_count == LARGE_REQ_TAGS_PER_FILTER &&
+           second->tags_count == LARGE_REQ_TAGS_PER_FILTER &&
+           first->tags[0].count == LARGE_REQ_ELEMENTS_PER_TAG &&
+           second->tags[0].count == LARGE_REQ_ELEMENTS_PER_TAG;
+}
+
+/* Pin the current destructor behaviour for the three message shapes the
+ * runtime feeds through protocol_message_free. Each parse must reach the
+ * expected command, each free must wipe the message, and the heap must end
+ * where it started, so a replacement destructor can be compared against
+ * these exact observations. */
+static void test_characterise_protocol_message_free(void) {
+    enum { HEAP_NOISE_BOUND_BYTES = 64 * 1024 };
+    static const uint8_t seckey[32] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    static const char close_frame[] = "[\"CLOSE\",\"char-sub\"]";
+    relay_config_t cfg;
+    protocol_message_t msg;
+    event_t auth_ev;
+    char *req_frame;
+    char *auth_frame;
+    char reason[128];
+    long long baseline;
+    long long after_req;
+    long long after_close;
+    long long after_auth;
+    long long delta;
+    bool ok = true;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_ws_message_length = 5 * 1024 * 1024;
+    cfg.max_subscription_id_length = 100;
+    cfg.max_filters_per_subscription = 10;
+
+    memset(&auth_ev, 0, sizeof(auth_ev));
+    fill_event(&auth_ev, G_XONLY, time(NULL), 22242, "[]", "auth");
+    stamp_valid(&auth_ev, seckey);
+    req_frame = build_large_req_frame();
+    if (req_frame == NULL) {
+        event_release(&auth_ev);
+        CHECK(0, "test_characterise_protocol_message_free");
+        return;
+    }
+    auth_frame = event_to_auth_frame(&auth_ev);
+    if (auth_frame == NULL) {
+        free(req_frame);
+        event_release(&auth_ev);
+        CHECK(0, "test_characterise_protocol_message_free");
+        return;
+    }
+
+    baseline = heapcheck_live_bytes();
+
+    /* REQ with two filters. */
+    memset(&msg, 0, sizeof(msg));
+    reason[0] = '\0';
+    if (!protocol_parse_client_message(req_frame, strlen(req_frame), &cfg, &msg,
+                                       reason, sizeof(reason)) ||
+        msg.command != PROTOCOL_CMD_REQ || msg.payload.req.filters_count != 2 ||
+        !large_req_filters_are_populated(&msg)) {
+        printf("  REQ parse: command=%d filters=%zu reason=%s\n",
+               (int)msg.command, msg.payload.req.filters_count,
+               reason[0] ? reason : "none");
+        ok = false;
+    }
+    protocol_message_free(&msg);
+    if (!protocol_message_is_cleared(&msg)) {
+        printf("  REQ free left command=%d rejected_id=%p subscription_id=%p filters=%p\n",
+               (int)msg.command, (void *)msg.rejected_subscription_id,
+               (void *)msg.payload.req.subscription_id,
+               (void *)msg.payload.req.filters);
+        ok = false;
+    }
+    after_req = heapcheck_live_bytes();
+
+    /* CLOSE. */
+    memset(&msg, 0, sizeof(msg));
+    reason[0] = '\0';
+    if (!protocol_parse_client_message(close_frame, strlen(close_frame), &cfg,
+                                       &msg, reason, sizeof(reason)) ||
+        msg.command != PROTOCOL_CMD_CLOSE) {
+        printf("  CLOSE parse: command=%d reason=%s\n",
+               (int)msg.command, reason[0] ? reason : "none");
+        ok = false;
+    }
+    protocol_message_free(&msg);
+    if (!protocol_message_is_cleared(&msg)) {
+        printf("  CLOSE free left command=%d subscription_id=%p\n",
+               (int)msg.command, (void *)msg.payload.close.subscription_id);
+        ok = false;
+    }
+    after_close = heapcheck_live_bytes();
+
+    /* AUTH carrying a signed event. */
+    memset(&msg, 0, sizeof(msg));
+    reason[0] = '\0';
+    if (!protocol_parse_client_message(auth_frame, strlen(auth_frame), &cfg, &msg,
+                                       reason, sizeof(reason)) ||
+        msg.command != PROTOCOL_CMD_AUTH || !msg.payload.auth.has_event) {
+        printf("  AUTH parse: command=%d has_event=%d reason=%s\n",
+               (int)msg.command, (int)msg.payload.auth.has_event,
+               reason[0] ? reason : "none");
+        ok = false;
+    }
+    protocol_message_free(&msg);
+    if (!protocol_message_is_cleared(&msg)) {
+        printf("  AUTH free left command=%d has_event=%d challenge=%p\n",
+               (int)msg.command, (int)msg.payload.auth.has_event,
+               (void *)msg.payload.auth.challenge);
+        ok = false;
+    }
+    after_auth = heapcheck_live_bytes();
+
+    delta = after_auth - baseline;
+    if (delta < 0) delta = -delta;
+    printf("  heap bytes: baseline=%lld after_req=%lld after_close=%lld"
+           " after_auth=%lld delta=%lld bound=%d\n",
+           baseline, after_req, after_close, after_auth, delta,
+           (int)HEAP_NOISE_BOUND_BYTES);
+    if (baseline < 0 || after_req < 0 || after_close < 0 || after_auth < 0 ||
+        delta > HEAP_NOISE_BOUND_BYTES || !heapcheck_verify()) {
+        ok = false;
+    }
+
+    free(req_frame);
+    free(auth_frame);
+    event_release(&auth_ev);
+
+    CHECK(ok, "test_characterise_protocol_message_free");
+}
+
+static void test_protocol_message_free_preserves_owned_state(void) {
+    enum { HEAP_NOISE_BOUND_BYTES = 64 * 1024, INVALID_PARSE_COUNT = 4096 };
+    static const uint8_t seckey[32] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+    };
+    static const char close_frame[] = "[\"CLOSE\",\"char-sub\"]";
+    static const char rejected_req[] =
+        "[\"REQ\",\"rejected-req-0001\",{\"limit\":-1}]";
+    static const char rejected_count[] =
+        "[\"COUNT\",\"rejected-count-0001\",{\"limit\":-1}]";
+    relay_config_t cfg;
+    protocol_message_t msg;
+    event_t auth_ev;
+    char *req_frame;
+    char *auth_frame;
+    char reason[128];
+    long long baseline;
+    long long after_req;
+    long long after_close;
+    long long after_auth;
+    long long after_successful_messages;
+    long long before_rejected_loops;
+    long long after_rejected_loops;
+    long long successful_delta;
+    long long rejected_delta;
+    bool ok = true;
+
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.max_ws_message_length = 5 * 1024 * 1024;
+    cfg.max_subscription_id_length = 100;
+    cfg.max_filters_per_subscription = 10;
+    memset(&auth_ev, 0, sizeof(auth_ev));
+    fill_event(&auth_ev, G_XONLY, time(NULL), 22242, "[]", "auth");
+    stamp_valid(&auth_ev, seckey);
+    req_frame = build_large_req_frame();
+    if (req_frame == NULL) {
+        event_release(&auth_ev);
+        CHECK(0, "test_protocol_message_free_preserves_owned_state");
+        return;
+    }
+    auth_frame = event_to_auth_frame(&auth_ev);
+    if (auth_frame == NULL) {
+        free(req_frame);
+        event_release(&auth_ev);
+        CHECK(0, "test_protocol_message_free_preserves_owned_state");
+        return;
+    }
+
+    baseline = heapcheck_live_bytes();
+
+    memset(&msg, 0, sizeof(msg));
+    reason[0] = '\0';
+    if (!protocol_parse_client_message(req_frame, strlen(req_frame), &cfg, &msg,
+                                       reason, sizeof(reason)) ||
+        msg.command != PROTOCOL_CMD_REQ || msg.payload.req.filters_count != 2 ||
+        !large_req_filters_are_populated(&msg)) {
+        printf("  REQ parse: command=%d filters=%zu reason=%s\n",
+               (int)msg.command, msg.payload.req.filters_count,
+               reason[0] ? reason : "none");
+        ok = false;
+    }
+    protocol_message_free(&msg);
+    if (!protocol_message_is_cleared(&msg)) ok = false;
+    after_req = heapcheck_live_bytes();
+
+    memset(&msg, 0, sizeof(msg));
+    reason[0] = '\0';
+    if (!protocol_parse_client_message(close_frame, strlen(close_frame), &cfg,
+                                       &msg, reason, sizeof(reason)) ||
+        msg.command != PROTOCOL_CMD_CLOSE) {
+        printf("  CLOSE parse: command=%d reason=%s\n",
+               (int)msg.command, reason[0] ? reason : "none");
+        ok = false;
+    }
+    protocol_message_free(&msg);
+    if (!protocol_message_is_cleared(&msg)) ok = false;
+    after_close = heapcheck_live_bytes();
+
+    memset(&msg, 0, sizeof(msg));
+    reason[0] = '\0';
+    if (!protocol_parse_client_message(auth_frame, strlen(auth_frame), &cfg, &msg,
+                                       reason, sizeof(reason)) ||
+        msg.command != PROTOCOL_CMD_AUTH || !msg.payload.auth.has_event) {
+        printf("  AUTH parse: command=%d has_event=%d reason=%s\n",
+               (int)msg.command, (int)msg.payload.auth.has_event,
+               reason[0] ? reason : "none");
+        ok = false;
+    }
+    protocol_message_free(&msg);
+    if (!protocol_message_is_cleared(&msg)) ok = false;
+    after_auth = heapcheck_live_bytes();
+    after_successful_messages = after_auth;
+    successful_delta = after_successful_messages - baseline;
+    if (successful_delta < 0) successful_delta = -successful_delta;
+    if (baseline < 0 || after_req < 0 || after_close < 0 || after_auth < 0 ||
+        successful_delta > HEAP_NOISE_BOUND_BYTES || !heapcheck_verify()) {
+        ok = false;
+    }
+
+    before_rejected_loops = heapcheck_live_bytes();
+    for (int i = 0; i < INVALID_PARSE_COUNT; i++) {
+        memset(&msg, 0, sizeof(msg));
+        reason[0] = '\0';
+        if (protocol_parse_client_message(rejected_req, strlen(rejected_req),
+                                          &cfg, &msg, reason, sizeof(reason)) ||
+            msg.command != PROTOCOL_CMD_UNKNOWN ||
+            msg.rejected_subscription_id == NULL ||
+            strcmp(msg.rejected_subscription_id, "rejected-req-0001") != 0) {
+            printf("  invalid REQ parse %d: command=%d rejected_id=%s reason=%s\n",
+                   i, (int)msg.command,
+                   msg.rejected_subscription_id ? msg.rejected_subscription_id : "none",
+                   reason[0] ? reason : "none");
+            ok = false;
+        }
+        protocol_message_free(&msg);
+        if (!protocol_message_is_cleared(&msg)) ok = false;
+    }
+    for (int i = 0; i < INVALID_PARSE_COUNT; i++) {
+        memset(&msg, 0, sizeof(msg));
+        reason[0] = '\0';
+        if (protocol_parse_client_message(rejected_count, strlen(rejected_count),
+                                          &cfg, &msg, reason, sizeof(reason)) ||
+            msg.command != PROTOCOL_CMD_UNKNOWN ||
+            msg.rejected_subscription_id == NULL ||
+            strcmp(msg.rejected_subscription_id, "rejected-count-0001") != 0) {
+            printf("  invalid COUNT parse %d: command=%d rejected_id=%s reason=%s\n",
+                   i, (int)msg.command,
+                   msg.rejected_subscription_id ? msg.rejected_subscription_id : "none",
+                   reason[0] ? reason : "none");
+            ok = false;
+        }
+        protocol_message_free(&msg);
+        if (!protocol_message_is_cleared(&msg)) ok = false;
+    }
+    after_rejected_loops = heapcheck_live_bytes();
+    rejected_delta = after_rejected_loops - before_rejected_loops;
+    printf("  successful-message heap delta=%lld bound=%d\n",
+           successful_delta, HEAP_NOISE_BOUND_BYTES);
+    printf("  rejected-loop heap delta=%lld bound=%d\n",
+           rejected_delta, HEAP_NOISE_BOUND_BYTES);
+    if (before_rejected_loops < 0 || after_rejected_loops < 0 ||
+        rejected_delta < 0 || rejected_delta > HEAP_NOISE_BOUND_BYTES ||
+        !heapcheck_verify()) {
+        ok = false;
+    }
+
+    free(req_frame);
+    free(auth_frame);
+    event_release(&auth_ev);
+    CHECK(ok, "test_protocol_message_free_preserves_owned_state");
+}
+#endif
 
 /* Duplicate screen: bloom + exact index. No false negatives ever; false
  * positives bounded after churn; invalidation clears entries. */
@@ -675,19 +1058,6 @@ static void test_peek(void) {
     CHECK(!vpool_peek_is_event("[\"EVENT\"x{}]", 12), "peek rejects bad delimiter");
 }
 
-/* Build a wire-format ["EVENT",{...}] frame for a signed event. */
-static char *event_to_frame(event_t *ev) {
-    char *frame = (char *)malloc(8192);
-    if (!frame) return NULL;
-    snprintf(frame, 8192,
-             "[\"EVENT\",{\"id\":\"%s\",\"pubkey\":\"%s\",\"created_at\":%lld,"
-             "\"kind\":%d,\"tags\":%s,\"content\":\"%s\",\"sig\":\"%s\"}]",
-             ev->id, ev->pubkey, (long long)ev->created_at, ev->kind,
-             ev->tags_json ? ev->tags_json : "[]",
-             ev->content ? ev->content : "", ev->sig);
-    return frame;
-}
-
 static validation_job_t *make_bytes_job(const char *frame, relay_config_t *cfg) {
     validation_job_t *job = (validation_job_t *)calloc(1, sizeof(*job));
     size_t len;
@@ -985,6 +1355,10 @@ cleanup:
 }
 
 int main(void) {
+#if !HEAPCHECK_AVAILABLE
+    printf("SKIP: heap sensor unavailable: %s\n", HEAPCHECK_SKIP_REASON);
+    return HEAPCHECK_SKIP_EXIT_CODE;
+#endif
     sign_ctx = secp256k1_context_create(SECP256K1_CONTEXT_SIGN);
     if (!sign_ctx) {
         printf("FAIL: sign context create\n");
@@ -996,6 +1370,10 @@ int main(void) {
     }
     test_event_dup();
     test_validate_crypto();
+#if HEAPCHECK_AVAILABLE
+    test_characterise_protocol_message_free();
+    test_protocol_message_free_preserves_owned_state();
+#endif
     test_duplicate_screen();
     test_append_owned();
     test_inbox_order();

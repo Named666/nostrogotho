@@ -142,7 +142,8 @@ allocates 64 KiB (and no longer leaks it).
 |--------|---------------------|---------|-------------|
 | `-database PATH`, `--db PATH` | `DATABASE_URL` | `./nostrogotho.sqlite` | SQLite database path or URI. |
 | `-port PORT`, `--port PORT` | None | `7447` | Listener TCP port. |
-| `-service-url URL` | `SERVICE_URL` | Empty | Public URL used by NIP-42 and NIP-62. |
+| `-service-url URL` | `SERVICE_URL` | Empty | Optional public URL used by NIP-42 relay-tag validation and NIP-62. |
+| `nip42.enabled` | — | `false` | Optional general NIP-42 authentication requirement; consider enabling it in production. Protected/private-data checks remain enforced when disabled. |
 | `-min-pow BITS` | `MIN_POW_DIFFICULTY` | `0` | Required NIP-13 difficulty; `0` disables it. |
 | `-created-at-lower-limit SECONDS` | `CREATED_AT_LOWER_LIMIT` | `0` | Maximum accepted event age; `0` disables it. |
 | `-created-at-upper-limit SECONDS` | `CREATED_AT_UPPER_LIMIT` | `900` | Maximum allowed future timestamp; `0` disables it. |
@@ -163,12 +164,15 @@ The relay implements 12 NIPs via the capability interface. Status as of 2026-10-
 | 26 | Delegated Event Signing | publication_policy (delegation) | ✅ Complete |
 | 28 | Public Chat Channels | kind_handler (kinds 40-44 validation) | ✅ Complete |
 | 40 | Expiration Timestamp | publication_policy + delivery_policy + maintenance (expiry/GC) | ✅ Complete |
-| 42 | Client Authentication | lifecycle + connection + message_intercept + publication_policy + delivery_policy (kind-4 DM gating) + query_policy (DM early-reject) + protocol_response (challenge) | ✅ Complete |
+| 42 | Client Authentication | lifecycle + connection + message_intercept + publication_policy + delivery_policy (kind-4 DM gating) + query_policy (DM early-reject) + protocol_response (challenge) | ✅ Complete; general auth is optional (`nip42.enabled`, default `false`) |
 | 45 | Event Counts | protocol_response (COUNT) | ✅ Complete |
 | 62 | Request to Vanish | kind_handler (kind 62 vanish) | ✅ Complete |
 | 67 | EOSE Completeness Hint | protocol_response (EOSE hints) | ✅ Complete |
 
-NIP-28 is relay-side validation only. Kind 40 `content` must be a JSON object; kinds 41/42/43 require at least one non-empty `e` tag (marker-agnostic, with no referent lookup); kind 44 requires at least one non-empty `p` tag. Kind 41 events are stored and queried as normal events — there is no latest-per-channel replacement. The NIP-42 write gate still applies.
+NIP-28 is relay-side validation only. Kind 40 `content` must be a JSON object; kinds 41/42/43 require at least one non-empty `e` tag (marker-agnostic, with no referent lookup); kind 44 requires at least one non-empty `p` tag. Kind 41 events are stored and queried as normal events — there is no latest-per-channel replacement. When `nip42.enabled` is true, the NIP-42 write gate applies to ordinary
+events. When disabled, ordinary writes and non-private queries do not require
+authentication; protected/private-data checks still apply. Consider enabling
+NIP-42 authentication in production.
 
 **NIP-11 `supported_nips`:** `[1, 5, 9, 10, 11, 12, 13, 17, 18, 20, 25, 26, 28, 32, 38, 40, 42, 45, 51, 62, 67, 70, 88]`
 
@@ -221,7 +225,7 @@ time ranges, and content search; stored events are delivered before EOSE.
 | 28 | Supported | Supports kinds 40-44 with relay-side validation; kind 41 events are stored as normal events (no per-channel replacement). |
 | 33 | Supported | Replaces parameterized replaceable events using their `d` tag. |
 | 40 | Supported | Omits expired events from stored event queries. |
-| 42 | Supported | Issues cryptographically random single-use challenges and verifies signed client authentication events with relay-tag binding (wrong-relay and tagless AUTH is rejected; replays fail). Kind-4 DMs are gated per-event to authenticated participants (author or `p` tag) across live, stored, and COUNT queries, with query-time early rejection. |
+| 42 | Supported | Issues cryptographically random per-connection challenges and verifies signed client authentication events with relay-tag binding (wrong-relay and tagless AUTH is rejected). An outstanding challenge remains valid when resent, allowing clients to finish signing AUTH while protected queries are rejected; successful AUTH is idempotent and supports multiple pubkeys. Kind-4 DMs are gated per-event to authenticated participants (author or `p` tag) across live, stored, and COUNT queries, with query-time early rejection. |
 | 45 | Supported | Handles `COUNT` queries. |
 | 62 | Supported | Processes Request to Vanish events targeting this relay or `ALL_RELAYS`. |
 | 67 | Supported | Emits an EOSE completeness hint when a query exceeds its configured limit. |

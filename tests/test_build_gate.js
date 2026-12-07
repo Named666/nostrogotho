@@ -175,9 +175,118 @@ function testRebuildsStaleHost() {
 
 }
 
+function unusedNipSendJsonWrappersRemoved() {
+  const nipsDir = path.join(ROOT, 'src', 'nips');
+  // NIP sources define one send-json wrapper per numbered file when the
+  // wrapper is generated from the template and never wired into a hook.
+  const definition = /^\s*(?:static\s+)?[A-Za-z_][A-Za-z0-9_]*\s+\**\s*(nip\d+_send_json)\s*\(/;
+  const matches = [];
+  for (const entry of fs.readdirSync(nipsDir, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.c')) continue;
+    // The template's placeholder is scaffolding, not a shipped wrapper.
+    if (entry.name === 'nip_template.c') continue;
+    const lines = fs.readFileSync(path.join(nipsDir, entry.name), 'utf8').split(/\r?\n/);
+    lines.forEach((line, index) => {
+      const match = line.match(definition);
+      if (match) matches.push(`src/nips/${entry.name}:${index + 1} ${match[1]}`);
+    });
+  }
+  assert.deepEqual(
+    matches,
+    [],
+    `unused NIP send-json wrapper definitions remain:\n${matches.join('\n')}`,
+  );
+}
+
+function okBatchSubsystemRemoved() {
+  const files = [
+    path.join(ROOT, 'src', 'relay', 'connection_session.c'),
+    path.join(ROOT, 'src', 'relay', 'connection_session.h'),
+    path.join(ROOT, 'src', 'transport', 'server.c'),
+  ];
+  // The coalescing subsystem had three entry points and five per-session
+  // fields. A remaining reference means the dead path is still wired in.
+  const removedNames = [
+    'connection_session_enqueue_ok',
+    'connection_session_flush_ok_batch',
+    'connection_session_flush_expired_ok_batches',
+    'ok_batch_ids',
+    'ok_batch_accepted',
+    'ok_batch_msgs',
+    'ok_batch_count',
+    'ok_batch_deadline_us',
+  ];
+  const matches = [];
+  for (const file of files) {
+    const relative = path.relative(ROOT, file).split(path.sep).join('/');
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    lines.forEach((line, index) => {
+      for (const name of removedNames) {
+        if (line.includes(name)) {
+          matches.push(`${relative}:${index + 1} ${name}`);
+        }
+      }
+    });
+  }
+  assert.deepEqual(
+    matches,
+    [],
+    `OK-batch subsystem references remain:\n${matches.join('\n')}`,
+  );
+}
+
+function protocolMessageFreeSingleImplementation() {
+  const sourceFiles = [];
+  for (const root of ['src', 'tests']) {
+    const visit = (directory) => {
+      for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+        const fullPath = path.join(directory, entry.name);
+        if (entry.isDirectory()) visit(fullPath);
+        else if (/\.(c|h|js)$/.test(entry.name)) sourceFiles.push(fullPath);
+      }
+    };
+    visit(path.join(ROOT, root));
+  }
+
+  const oldName = 'protocol_' + 'free_message';
+  const canonicalName = 'protocol_message_free';
+  const oldDefinitions = [];
+  const oldCallers = [];
+  for (const file of sourceFiles) {
+    if (file.endsWith(path.join('tests', 'test_build_gate.js'))) continue;
+    const text = fs.readFileSync(file, 'utf8');
+    const relative = path.relative(ROOT, file).split(path.sep).join('/');
+    if (new RegExp(`\\b${oldName}\\s*\\([^;]*\\)\\s*\\{`).test(text)) {
+      oldDefinitions.push(relative);
+    }
+    if (new RegExp(`\\b${oldName}\\s*\\(`).test(text)) oldCallers.push(relative);
+  }
+  assert.deepEqual(
+    oldDefinitions,
+    [],
+    `expected one free-function definition, but found ${oldDefinitions.length + 1}: ` +
+      `${oldDefinitions.length} old and 1 canonical (${oldDefinitions.join(', ')})`,
+  );
+  assert.deepEqual(oldCallers, [], `old free-function callers remain: ${oldCallers.join(', ')}`);
+
+  const protocolHeader = fs.readFileSync(path.join(ROOT, 'src/protocol/protocol.h'), 'utf8');
+  const protocolSource = fs.readFileSync(path.join(ROOT, 'src/protocol/protocol.c'), 'utf8');
+  assert.equal((protocolHeader.match(new RegExp(`\\bvoid\\s+${canonicalName}\\s*\\(\\s*protocol_message_t\\s*\\*`, 'g')) ?? []).length, 1,
+    'canonical free function must have one declaration');
+  assert.equal((protocolSource.match(new RegExp(`\\bvoid\\s+${canonicalName}\\s*\\(\\s*protocol_message_t\\s*\\*[^)]*\\)\\s*\\{`, 'g')) ?? []).length, 1,
+    'canonical free function must have one definition');
+
+  const runtimeTest = fs.readFileSync(path.join(ROOT, 'tests/test_runtime.c'), 'utf8');
+  assert.match(runtimeTest, /test_characterise_protocol_message_free[\s\S]*?protocol_message_free\s*\(/,
+    'AC-5 characterization must call the canonical free function');
+}
+
 const TESTS = new Map([
   ['build_gate:test_only_runs_named_suite', testOnlyRunsNamedSuite],
   ['build_gate:test_rebuilds_stale_host', testRebuildsStaleHost],
+  ['dead_code:unused_nip_send_json_wrappers_removed', unusedNipSendJsonWrappersRemoved],
+  ['dead_code:ok_batch_subsystem_removed', okBatchSubsystemRemoved],
+  ['consolidation:protocol_message_free_single_implementation', protocolMessageFreeSingleImplementation],
 ]);
 
 const requested = process.argv[2];
