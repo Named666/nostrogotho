@@ -1,4 +1,6 @@
 .git
+nsec.key
+nsec.key.??????
 build
 *.sqlite
 *.sqlite-*

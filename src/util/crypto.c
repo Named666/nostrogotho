@@ -731,6 +731,30 @@ static secp256k1_keypair relay_keypair;
 static bool relay_key_loaded;
 static char relay_pubkey_hex[MAX_PUBKEY_SIZE + 1];
 
+bool crypto_relay_key_generate(char seckey_hex[65]) {
+    time_t now = time(NULL);
+    if (!verify_ctx || now == (time_t) -1) return false;
+    uint64_t unix_time = (uint64_t) now;
+    uint8_t seed[40], key[32];
+    for (unsigned i = 0; i < 8; i++)
+        seed[i] = (uint8_t) (unix_time >> (56 - 8 * i));
+#ifdef _WIN32
+    bool ok = BCryptGenRandom(NULL, seed + 8, 32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#else
+    FILE *random = fopen("/dev/urandom", "rb");
+    bool ok = random && fread(seed + 8, 1, 32, random) == 32;
+    if (random) fclose(random);
+#endif
+    if (ok) {
+        sha256(seed, sizeof seed, key);
+        ok = secp256k1_ec_seckey_verify(verify_ctx, key) != 0;
+        if (ok) hex_encode(key, sizeof key, seckey_hex);
+    }
+    for (volatile uint8_t *p = seed; p < seed + sizeof seed; p++) *p = 0;
+    for (volatile uint8_t *p = key; p < key + sizeof key; p++) *p = 0;
+    return ok;
+}
+
 bool crypto_relay_key_load(const char *seckey_hex) {
     uint8_t sk[32];
     secp256k1_xonly_pubkey xpk;

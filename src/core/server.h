@@ -44,5 +44,8 @@ void server_set_ready_hook(void (*fn)(unsigned restored));
  * running server; on error the running credentials stay. */
 bool server_tls_check(const ng_config_t *c);
 void server_tls_reload(const ng_config_t *c);
+/* Rebuild outbound acquisition sessions after an acquisition config reload.
+ * Returns false if the new setup failed; the previous one is restored. */
+bool server_acquire_reload(const ng_config_t *next, const ng_config_t *previous);
 
 #endif /* SERVER_H_ */

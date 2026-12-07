@@ -77,7 +77,7 @@ static rank_view_t views[] = {
 #define NVIEWS ((int) (sizeof(views) / sizeof(views[0])))
 
 int ngdb_rank_policy(const char *name) {
-    if (!ngdb_proj_on || !name) return -1;
+    if (!ng_atomic_load(&ngdb_proj_on) || !name) return -1;
     for (int i = 0; i < NVIEWS; i++)
         if (strcmp(views[i].name, name) == 0) return i;
     return -1;

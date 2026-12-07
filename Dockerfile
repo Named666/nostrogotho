@@ -23,4 +23,4 @@ USER nostr
 VOLUME /data
 EXPOSE 7447
 STOPSIGNAL SIGTERM
-CMD ["nostrogotho", "--config", "/etc/nostrogotho.conf", "--db", "/data/relay.sqlite", "--port", "7447"]
+CMD ["sh", "-c", "if [ ! -e /data/nostrogotho.conf ]; then cp /etc/nostrogotho.conf /data/nostrogotho.conf || exit 1; fi; exec nostrogotho --config /data/nostrogotho.conf --db /data/relay.sqlite --port 7447"]

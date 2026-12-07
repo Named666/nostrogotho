@@ -35,12 +35,11 @@ Defaults that matter: `db_sync = full` (a publish is OK'd only after its
 commit is durable), `nip42 = 1` (lazy AUTH: challenged when a request needs
 it, as strfry / khatru do), `sync_enabled = 0` (NIP-77 off), `acquire = 0`
 and `acquire_repair_secs = 0` (no upstream connections), `projections = 0`.
-`bootstrap_relays` lists seven NIP-77-compatible `wss://` relays verified in
+`acquire_relays` defaults to seven NIP-77-compatible `wss://` relays verified in
 docs/NIP77-LIVE.md (offchain.pub, nostr.bitcoiner.social, relay.ditto.pub,
 nostr.data.haus, freelay.sovbit.host, relay.angor.io, relay.nos.social).
-It is only the seed used when `acquire = 1` or `acquire_repair_secs > 0`
-and `acquire_relays` is empty; it does not turn either of those on.
-An explicit `acquire_relays` list replaces it (the two are not merged).
+It opens connections only when `acquire = 1`. Set `acquire_relays` to replace
+the default list.
 
 ## TLS (wss://) without a proxy
 
@@ -470,7 +469,7 @@ To swap in a new binary without closing connections: `./nob upgrade` (above).
 |---|---|
 | personal | `members_only = 1` or `rate_*` tight, `nip42 = 1` |
 | public | defaults + `relay_url`, `trusted_proxies`, `rate_*`, `min_pow_difficulty` as needed |
-| proxy / cache | `acquire = 1` (seeds from `bootstrap_relays` unless `acquire_relays` is set), `acquire_fetch_misses = 1` |
+| proxy / cache | `acquire = 1`, `acquire_relays` (defaults to seven public relays), `acquire_fetch_misses = 1` |
 | archive / sync peer | `sync_enabled = 1` (NIP-77), optionally `acquire = 1` and `acquire_repair_secs` (repair uses the same seed) |
 | search | `search = 1` (default), `query_cache_mb` |
 

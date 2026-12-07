@@ -1,7 +1,6 @@
 """Shared helpers for the relay functional tests: a minimal WebSocket client,
 signed event construction (coincurve) and relay process management."""
 import atexit, hashlib, json, os, pathlib, re, shutil, signal, socket, struct, subprocess, sys, tempfile, time
-from coincurve import PrivateKey
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 BIN = os.environ.get("RELAY_BIN", str(ROOT / "build/main"))
@@ -51,7 +50,10 @@ def _cleanup():
 
 class Key:
     def __init__(self, sk=None):
-        self.sk = sk or PrivateKey()
+        if sk is None:
+            from coincurve import PrivateKey
+            sk = PrivateKey()
+        self.sk = sk
         self.pk = self.sk.public_key.format(compressed=True)[1:].hex()
 
     def ev(self, content="", kind=1, tags=None, ca=None):

@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Hinted upstreams (acquire_hinted_relays): besides the configured
-upstreams, the acquirer connects to the wss:// relays the authors of
-interest name as write relays in their NIP-65 lists, most-named first,
-within acquire_hinted_relays and acquire_max_connections. A hinted session
-only carries the authors that name it; it retires when none does any more
-or when it stays unreachable; local names are refused unless
+"""Discovered upstreams (acquire_hinted_relays): besides the configured
+upstreams, the acquirer connects to wss:// relays named as write relays in
+NIP-65 lists, most-named first, within acquire_hinted_relays and
+acquire_max_connections. Targeted subscriptions carry the authors that name
+the relay; live/backfill uses acquire_firehose. Local names are refused unless
 acquire_hinted_private = 1."""
 import os, re, shutil, socket, sqlite3, sys, tempfile, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +66,21 @@ check("h2 is asked only for the authors that name it", authors(h2) == {Y.pk, W.p
 check("hinted session sends no broad (firehose) REQ", all(m[1].startswith("ngt") for m in h2.reqs()))
 log = cat.logtext()
 check("hinted relay logged with its author count", f"hinted relay {h2.url} (NIP-65 write relay of 2 " in log, log[-500:])
+ws.close(); cat.stop()
+
+# With no acquire_interest, discovered NIP-65 write relays fill spare
+# acquisition slots and use the normal live/backfill stream.
+before = len(h1.reqs())
+cat = Relay(f"acquire = 1\nacquire_relay = {u1.url}\nacquire_hinted_relays = 1\n"
+            f"acquire_hinted_private = 1\nacquire_interest_refresh_secs = 1\n"
+            f"acquire_tls_ca_file = {ca}\nacquire_fetch_misses = 0\n")
+ws = WS(cat.port)
+ws.publish(X.ev("", 10002, [["r", h1.url, "write"]], now - 100))
+def discovered():
+    events, _ = ws.req("discovered", {"ids": [nx["id"]]})
+    return bool(events)
+check("discovered relay is acquired without author interest", wait(discovered))
+check("discovered relay gets a live stream", any(m[1] == "ngl" for m in h1.reqs()[before:]))
 ws.close(); cat.stop()
 
 # 2. budget 4: h1, h3 and h2 join, the unreachable one retires, a NIP-65 change retires h3

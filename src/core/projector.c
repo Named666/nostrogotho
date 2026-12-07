@@ -73,6 +73,7 @@ static void *pj_thread(void *arg) {
 }
 
 bool projector_start(void) {
+    if (started) return true;
     if (!enabled) return true;
     stopping = false; pending = false; more = false;
     started = pthread_create(&th, NULL, pj_thread, NULL) == 0;

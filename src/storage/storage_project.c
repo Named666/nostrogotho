@@ -403,9 +403,9 @@ ng_status_t ngdb_interest(const char *roots_csv, int max_authors, const int64_t 
     return NG_OK;
 }
 
-/* Hinted upstreams (acquire_hinted_relays): the relays the authors of
- * interest name as their write relays in NIP-65 lists (evidence 1; kind-3
- * hints are legacy and shared, observations need a connection first),
+/* Hinted upstreams (acquire_hinted_relays): NIP-65 write relays (evidence 1),
+ * selected from authors of interest when set, otherwise all discovered
+ * authors. Kind-3 hints are legacy and shared; observations need a connection.
  * ranked by how many of those authors name them. wss:// only (verified
  * TLS: nothing is sent in clear to a hinted address), not already a
  * session, and not backing off (relay_source.retry_at <= now: after a
@@ -419,15 +419,25 @@ int ngdb_hinted(const char *roots_csv, int max_authors, int64_t now, const int64
         " JOIN relay_source rs ON rs.relay_id = ar.relay_id"
         " WHERE rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?3"
         " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id";
+    static const char discovered_sql[] =
+        "SELECT rs.relay_id, rs.canonical_url, count(DISTINCT ar.pubkey) AS n"
+        " FROM author_relay ar JOIN relay_source rs ON rs.relay_id = ar.relay_id"
+        " WHERE ar.direction IN (2, 3) AND ar.evidence_kind = 1"
+        " AND rs.canonical_url LIKE 'wss://%' AND rs.retry_at <= ?1"
+        " GROUP BY rs.relay_id ORDER BY n DESC, rs.relay_id";
     sqlite3_stmt *st = NULL;
     if (max <= 0) return 0;
-    if (sqlite3_prepare_v2(ngdb_conn, sql, -1, &st, NULL) != SQLITE_OK) {
+    bool all = !roots_csv || !*roots_csv;
+    if (sqlite3_prepare_v2(ngdb_conn, all ? discovered_sql : sql, -1, &st, NULL) != SQLITE_OK) {
         fprintf(stderr, "SQL error: %s\n", sqlite3_errmsg(ngdb_conn));
         return -1;
     }
-    sqlite3_bind_text(st, 1, roots_csv, -1, SQLITE_STATIC);
-    sqlite3_bind_int(st, 2, max_authors);
-    sqlite3_bind_int64(st, 3, now);
+    if (all) sqlite3_bind_int64(st, 1, now);
+    else {
+        sqlite3_bind_text(st, 1, roots_csv, -1, SQLITE_STATIC);
+        sqlite3_bind_int(st, 2, max_authors);
+        sqlite3_bind_int64(st, 3, now);
+    }
     int n = 0, rc;
     while (n < max && (rc = sqlite3_step(st)) == SQLITE_ROW) {
         int64_t id = sqlite3_column_int64(st, 0);

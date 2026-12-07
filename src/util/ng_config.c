@@ -5,9 +5,12 @@
 
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#define NG_DEFAULT_ACQUIRE_FILTER "{\"kinds\":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,40,41,42,43,44,45,10000,10001,10002,10003,10004,10005,10006,10007,10020,10030,21600,30000,30001,30002,30003,30004,30005,30006,30007,30008,30009,30023,30024,30078,30600,31922,31923,31924,31925,31989,31990,34550,38383]}"
 
 static void limits_defaults(ng_limits_t *l) {
     l->max_message_length = (size_t) 5 << 20;
@@ -66,6 +69,14 @@ bool ng_config_publish(const ng_config_t *cfg) {
     if (r) published = r;
     if (!next || !r) { free(next); return false; }
     *next = *cfg;
+    if (cfg->acquire.filter_owned && cfg->acquire.filter) {
+        size_t n = strlen(cfg->acquire.filter);
+        char *filter = (char *) malloc(n + 1);
+        if (!filter) { free(next); return false; }
+        memcpy(filter, cfg->acquire.filter, n + 1);
+        next->acquire.filter = filter;
+        next->acquire.filter_owned = true;
+    }
     ng_limits_t *l = &next->limits;
     if (l->default_limit > l->max_limit) l->default_limit = l->max_limit;
     if (l->max_event_size > l->max_message_length) l->max_event_size = l->max_message_length;
@@ -83,7 +94,7 @@ bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur) {
     KEEP(db_sync); KEEP(db_max_mb); KEEP(io_threads); KEEP(workers); KEEP(query_threads); KEEP(listen_backlog);
     KEEP(conn_outbound_max); KEEP(total_outbound_max); KEEP(worker_queue_max);
     KEEP(writer_queue_max); KEEP(conn_pending_max); KEEP(read_pause); KEEP(stats_log_secs);
-    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(acquire); KEEP(verified); KEEP(mirror);
+    KEEP(metrics); KEEP(config_reload); KEEP(projections); KEEP(verified); KEEP(mirror);
     KEEP(limits.max_message_length); KEEP(limits.search); KEEP(limits.tag_index_letters);
     KEEP(limits.tag_index_max_per_event); KEEP(limits.tag_index); KEEP(limits.tag_index_memory_mb);
     KEEP(limits.tag_index_snapshot_secs); KEEP(limits.query_cache_mb); KEEP(limits.query_cache_ttl);
@@ -119,6 +130,8 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.max_bytes_per_sec = (size_t) 4 << 20;
     cfg->acquire.backfill_limit = 500;
     cfg->acquire.backfill_jobs = 1;
+    cfg->acquire.backfill_lookback_secs = 86400;
+    cfg->acquire.filter = NG_DEFAULT_ACQUIRE_FILTER;
     cfg->acquire.reconnect_min_ms = 1000;
     cfg->acquire.reconnect_max_ms = 300000;
     cfg->acquire.cursor_overlap_secs = 60;
@@ -128,7 +141,7 @@ void ng_config_defaults(ng_config_t *cfg) {
     cfg->acquire.targeted_lookback_secs = 7 * 86400;
     cfg->acquire.firehose = 1;
     cfg->acquire.fetch_misses = 1;
-    snprintf(cfg->acquire.bootstrap, sizeof cfg->acquire.bootstrap, "%s", NG_BOOTSTRAP_RELAYS);
+    snprintf(cfg->acquire.relays, sizeof cfg->acquire.relays, "%s", NG_DEFAULT_ACQUIRE_RELAYS);
     cfg->acquire.repair_secs = 0;
     cfg->acquire.repair_window_secs = 86400;
     cfg->acquire.repair_max_items = 100000;
@@ -182,13 +195,6 @@ static bool url_list_item(const char *list, int i, const char **b, size_t *n) {
     }
 }
 
-/* acquire_relays if it has a non-blank entry, otherwise bootstrap_relays. */
-static const char *acquire_seed(const ng_acquire_t *a) {
-    const char *p = a->relays;
-    while (isspace((unsigned char) *p)) p++;
-    return *p ? a->relays : a->bootstrap;
-}
-
 static ng_status_t check_url_list(const char *list, int *n_out) {
     int n = 0;
     for (;;) {
@@ -206,18 +212,15 @@ static ng_status_t check_url_list(const char *list, int *n_out) {
 
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap) {
     const char *b; size_t n;
-    if (!url_list_item(acquire_seed(a), i, &b, &n) || n == 0 || n >= cap) return false;
+    if (!url_list_item(a->relays, i, &b, &n) || n == 0 || n >= cap) return false;
     memcpy(out, b, n); out[n] = '\0';
     return true;
 }
 
 ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays) {
-    int n_boot = 0, n_acq = 0;
-    ng_status_t st = check_url_list(a->bootstrap, &n_boot);
+    int n = 0;
+    ng_status_t st = check_url_list(a->relays, &n);
     if (st != NG_OK) return st;
-    st = check_url_list(a->relays, &n_acq);
-    if (st != NG_OK) return st;
-    int n = n_acq ? n_acq : n_boot;
     if (n_relays) *n_relays = n;
     for (int i = 0;; i++) {                     /* acquire_interest: 64-hex pubkeys */
         const char *b; size_t len;
@@ -361,7 +364,86 @@ bool ng_parse_duration(const char *v, size_t lo, size_t hi, size_t *out) {
 }
 
 /* Value kinds of the key table. */
-typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_HEX64, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR } kind_t;
+/* BIP 173 maps 5-bit values to these characters in this order. */
+static const char bench32_charset[] = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+static const char npub_prefix[] = "npub1";
+
+static uint32_t bech32_step(uint32_t checksum, unsigned value) {
+    static const uint32_t generator[] = {
+        0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3
+    };
+    uint32_t top = checksum >> 25;
+    checksum = ((checksum & 0x1ffffff) << 5) ^ value;
+    for (unsigned i = 0; i < 5; i++)
+        if ((top >> i) & 1) checksum ^= generator[i];
+    return checksum;
+}
+
+static uint32_t npub_checksum(void) {
+    uint32_t checksum = 1;
+    for (size_t i = 0; i < 4; i++) checksum = bech32_step(checksum, (unsigned char) npub_prefix[i] >> 5);
+    checksum = bech32_step(checksum, 0);
+    for (size_t i = 0; i < 4; i++) checksum = bech32_step(checksum, npub_prefix[i] & 31);
+    return checksum;
+}
+
+bool ng_config_encode_npub(const char *hex, char out[64]) {
+    uint8_t bytes[32];
+    if (strlen(hex) != 64 || !hex_decode(hex, sizeof bytes, bytes)) return false;
+    memcpy(out, npub_prefix, 5);
+    size_t pos = 5;
+    unsigned bits = 0;
+    uint32_t acc = 0, checksum = npub_checksum();
+    for (size_t i = 0; i < sizeof bytes; i++) {
+        acc = (acc << 8) | bytes[i];
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            unsigned value = (acc >> bits) & 31;
+            out[pos++] = bench32_charset[value];
+            checksum = bech32_step(checksum, value);
+        }
+    }
+    unsigned last = (acc << (5 - bits)) & 31;
+    out[pos++] = bench32_charset[last];
+    checksum = bech32_step(checksum, last);
+    for (unsigned i = 0; i < 6; i++) checksum = bech32_step(checksum, 0);
+    checksum ^= 1;
+    for (int shift = 25; shift >= 0; shift -= 5)
+        out[pos++] = bench32_charset[(checksum >> shift) & 31];
+    out[pos] = '\0';
+    return true;
+}
+
+static bool decode_npub(const char *npub, char hex[65]) {
+    if (strlen(npub) != 63) return false;
+    bool uppercase = strncmp(npub, "NPUB1", 5) == 0;
+    if (!uppercase && strncmp(npub, npub_prefix, 5) != 0) return false;
+    uint8_t bytes[32];
+    size_t pos = 0;
+    unsigned bits = 0;
+    uint32_t acc = 0, checksum = npub_checksum();
+    for (size_t i = 5; i < 63; i++) {
+        unsigned char ch = (unsigned char) npub[i];
+        if (uppercase && ch >= 'a' && ch <= 'z') return false;
+        const char *digit = strchr(bench32_charset, uppercase ? tolower(ch) : ch);
+        if (!digit) return false;
+        unsigned value = (unsigned) (digit - bench32_charset);
+        checksum = bech32_step(checksum, value);
+        if (i >= 57) continue;        /* checksum characters */
+        acc = (acc << 5) | value;
+        bits += 5;
+        if (bits >= 8) {
+            bits -= 8;
+            bytes[pos++] = (uint8_t) (acc >> bits);
+        }
+    }
+    if (checksum != 1 || (acc & 15) != 0) return false;
+    hex_encode(bytes, sizeof bytes, hex);
+    return true;
+}
+
+typedef enum { K_SYNC, K_NIP86, K_THREADS, K_BACKLOG, K_SIZE, K_INT, K_STR, K_DYNSTR, K_HEX64, K_NPUB, K_APPEND, K_HEXLIST, K_DUR, K_VMODE, K_MIRROR } kind_t;
 typedef struct {
     const char *key;
     kind_t kind;
@@ -401,7 +483,7 @@ static const cfg_key_t keys[] = {
     { "relay_name",         K_STR,     0, sizeof(((ng_relay_info_t *) 0)->name), F(info.name) },
     { "relay_description",  K_STR,     0, sizeof(((ng_relay_info_t *) 0)->description), F(info.description) },
     { "relay_pubkey",       K_HEX64,   0, 65, F(info.pubkey) },
-    { "relay_self",         K_HEX64,   0, 65, F(info.self) },
+    { "relay_self",         K_NPUB,    0, 65, F(info.self) },
     { "relay_secret_key_file", K_STR,  0, sizeof(((ng_relay_info_t *) 0)->secret_key_file), F(info.secret_key_file) },
     { "relay_contact",      K_STR,     0, sizeof(((ng_relay_info_t *) 0)->contact), F(info.contact) },
     { "relay_icon",         K_STR,     0, sizeof(((ng_relay_info_t *) 0)->icon), F(info.icon) },
@@ -453,16 +535,16 @@ static const cfg_key_t keys[] = {
     { "plain_allow_from",   K_STR,     0, sizeof(((ng_policy_t *) 0)->plain_allow_from), F(policy.plain_allow_from) },
     { "trusted_proxies",    K_STR,     0, sizeof(((ng_policy_t *) 0)->trusted_proxies), F(policy.trusted_proxies) },
     { "acquire",            K_INT,     0, 1,                           F(acquire.enabled) },
-    { "bootstrap_relays",   K_STR,     0, sizeof(((ng_acquire_t *) 0)->bootstrap), F(acquire.bootstrap) },
     { "acquire_relays",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
     { "acquire_relay",      K_APPEND,  0, sizeof(((ng_acquire_t *) 0)->relays), F(acquire.relays) },
-    { "acquire_filter",     K_STR,     0, sizeof(((ng_acquire_t *) 0)->filter), F(acquire.filter) },
+    { "acquire_filter",     K_DYNSTR, 0, NG_ACQUIRE_FILTER_MAX,       F(acquire.filter) },
     { "acquire_max_connections",   K_INT, 1, NG_ACQ_MAX_RELAYS,     F(acquire.max_connections) },
     { "acquire_max_subs_per_relay", K_INT, 1, 64,                   F(acquire.max_subs_per_relay) },
     { "acquire_queue_max",  K_INT,     1, (size_t) 1 << 20,            F(acquire.queue_max) },
     { "acquire_max_bytes_per_sec", K_SIZE, 0, (size_t) 1 << 32,     F(acquire.max_bytes_per_sec) },
     { "acquire_backfill_limit", K_INT, 1, 5000,                        F(acquire.backfill_limit) },
     { "acquire_backfill_jobs", K_INT,  0, 16,                          F(acquire.backfill_jobs) },
+    { "acquire_backfill_lookback_secs", K_INT, 0, INT_MAX,             F(acquire.backfill_lookback_secs) },
     { "acquire_reconnect_min_ms", K_INT, 10, 3600000,                  F(acquire.reconnect_min_ms) },
     { "acquire_reconnect_max_ms", K_INT, 10, 86400000,                 F(acquire.reconnect_max_ms) },
     { "acquire_cursor_overlap_secs", K_INT, 0, 86400,                  F(acquire.cursor_overlap_secs) },
@@ -553,11 +635,23 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         memcpy(field, value, n + 1);
         return NG_OK;
     }
+    case K_DYNSTR: {
+        size_t n = strlen(value);
+        if (n >= k->hi) return NG_E_RANGE;
+        for (size_t i = 0; i < n; i++) if ((unsigned char) value[i] < 0x20) return NG_E_INVALID;
+        char *copy = (char *) malloc(n + 1);
+        if (!copy) return NG_E_NOMEM;
+        memcpy(copy, value, n + 1);
+        *(const char **) (void *) field = copy;
+        cfg->acquire.filter_owned = true;
+        return NG_OK;
+    }
     case K_APPEND: {                            /* repeatable: one list item per occurrence */
         size_t n = strlen(value), have = strlen(field);
         if (!n) return NG_E_INVALID;
         for (size_t i = 0; i < n; i++)
             if ((unsigned char) value[i] <= 0x20 || value[i] == ',') return NG_E_INVALID;
+        if (!strcmp(key, "acquire_relay") && !strcmp(field, NG_DEFAULT_ACQUIRE_RELAYS)) have = 0;
         if (have + (have ? 1 : 0) + n >= k->hi) return NG_E_RANGE;
         if (have) field[have++] = ',';
         memcpy(field + have, value, n + 1);
@@ -573,7 +667,10 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value) 
         memcpy(field + have, value, n + 1);
         return NG_OK;
     }
+    case K_NPUB:
     case K_HEX64:
+        if (k->kind == K_NPUB && strlen(value) == 63)
+            return decode_npub(value, field) ? NG_OK : NG_E_INVALID;
         if (*value && (strlen(value) != 64 || !hex_is(value, 64))) return NG_E_INVALID;
         memcpy(field, value, strlen(value) + 1);
         return NG_OK;
@@ -617,21 +714,44 @@ ng_status_t ng_config_load(ng_config_t *cfg, const char *path, bool required,
         err->status = NG_E_IO;
         return NG_E_IO;
     }
-    char line[512];
+    size_t cap = 1024;
+    char *line = (char *) malloc(cap);
+    if (!line) { fclose(f); err->status = NG_E_NOMEM; return NG_E_NOMEM; }
     ng_status_t st = NG_OK;
-    while (fgets(line, sizeof(line), f)) {
+    for (;;) {
+        size_t len = 0;
+        int ch;
+        while ((ch = fgetc(f)) != EOF && ch != '\n') {
+            if (ch == 0) { err->line++; st = NG_E_INVALID; break; }
+            if (len >= NG_CONFIG_MAX_LINE) { err->line++; st = NG_E_RANGE; break; }
+            if (len + 1 >= cap) {
+                size_t next_cap = cap * 2;
+                char *next = (char *) realloc(line, next_cap);
+                if (!next) { st = NG_E_NOMEM; break; }
+                line = next; cap = next_cap;
+            }
+            line[len++] = (char) ch;
+        }
+        if (st != NG_OK) break;
+        if (ch == EOF && len == 0) break;
+        line[len] = '\0';
         err->line++;
-        if (!strchr(line, '\n') && !feof(f)) { st = NG_E_INVALID; break; }   /* overlong */
         char *k, *v;
         ng_status_t r = ng_config_parse_line(line, &k, &v);
         if (r == NG_E_AGAIN) continue;
         if (r == NG_OK) {
             snprintf(err->key, sizeof(err->key), "%s", k);
+            const char *old_filter = cfg->acquire.filter;
+            bool old_filter_owned = cfg->acquire.filter_owned;
             r = ng_config_set(cfg, k, v);
+            if (r == NG_OK && strcmp(k, "acquire_filter") == 0 && old_filter_owned && old_filter != cfg->acquire.filter)
+                free((void *) old_filter);
         }
         if (r != NG_OK) { st = r; break; }
+        if (ch == EOF) break;
     }
     if (st == NG_OK && ferror(f)) st = NG_E_IO;
+    free(line);
     fclose(f);
     err->status = st;
     if (st == NG_OK) { err->line = 0; err->key[0] = '\0'; }

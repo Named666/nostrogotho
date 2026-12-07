@@ -1,4 +1,10 @@
 /* storage_sqlite - SQLite backend lifecycle (see storage_internal.h). */
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+#if defined(__linux__) && !defined(_FILE_OFFSET_BITS)
+#define _FILE_OFFSET_BITS 64
+#endif
 #include "storage_internal.h"
 #include "storage_vfs.h"
 #include "platform/ng_atomic.h"
@@ -155,8 +161,13 @@ static void apply_max_pages(sqlite3 *db) {
 }
 static bool db_search = true;
 void storage_set_search(bool on) { db_search = on; }
-bool ngdb_proj_on = false;
-void storage_set_projections(bool on) { ngdb_proj_on = on; }
+ng_atomic_bool ngdb_proj_on;
+void storage_set_projections(bool on) { ng_atomic_store(&ngdb_proj_on, on); }
+bool storage_runtime_projections(bool on) {
+    if (!ngdb_conn || !ngdb_proj_schema(on)) return false;
+    ng_atomic_store(&ngdb_proj_on, on);
+    return true;
+}
 bool ngdb_search_enabled(void) { return db_search; }
 static int db_tag_cap = NG_TAG_CAP_DEFAULT;
 static char db_tag_letters[64] = SQ_TAG_LETTERS_DEFAULT;
@@ -521,6 +532,15 @@ static sqlite3_int64 max_seq(void) {
     return m;
 }
 
+int64_t storage_latest_created_at(void) {
+    sqlite3_stmt *st = NULL;
+    int64_t latest = 0;
+    if (sqlite3_prepare_v2(ngdb_conn, "SELECT COALESCE(MAX(created_at), 0) FROM event", -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) latest = sqlite3_column_int64(st, 0);
+    sqlite3_finalize(st);
+    return latest;
+}
+
 /* Index every stored event with seq > after, in seq order. */
 static bool mem_replay(uint64_t after, size_t *n) {
     sqlite3_stmt *st = NULL;
@@ -684,13 +704,12 @@ static void register_fns(sqlite3 *db) {
     sqlite3_create_function(db, "ng_touch", 1, SQLITE_UTF8 | SQLITE_DIRECTONLY, NULL, sql_touch, NULL, NULL);
 }
 
-/* One relay per database file: an advisory flock on the file itself, held
+/* One relay per database file: an advisory lock on the file itself, held
  * from before the first write until deinit (or process exit). SQLite would
  * serialise two processes, not forbid them; this makes "exactly one writer"
  * a checked fact, also across a restart (the old process releases it when it
  * closes the database, the next image takes it). Plain paths only: URIs
- * ("file:...") and in-memory names are left alone. Linux flock locks do not
- * interact with SQLite's own fcntl locks. */
+ * ("file:...") and in-memory names are left alone. */
 #ifndef _WIN32
 static int db_lock_fd = -1;
 static void db_unlock(void) { if (db_lock_fd >= 0) { close(db_lock_fd); db_lock_fd = -1; } }
@@ -699,13 +718,25 @@ static bool db_lock(const char *path) {
     if (!path || !*path || strncmp(path, "file:", 5) == 0 || strcmp(path, ":memory:") == 0) return true;
     int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) return true;                       /* SQLite reports the real error */
-    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
-        const bool busy = errno == EWOULDBLOCK;
+#if defined(__linux__) && defined(F_OFD_SETLK)
+    /* A whole-file flock can conflict with SQLite on Windows-backed WSL
+     * mounts. Lock one byte beyond SQLite's maximum database size. An OFD
+     * lock survives SQLite closing its own descriptors for the same file. */
+    struct flock lock = { .l_type = F_WRLCK, .l_whence = SEEK_SET,
+                          .l_start = 1LL << 48, .l_len = 1 };
+    int rc = fcntl(fd, F_OFD_SETLK, &lock);
+#else
+    int rc = flock(fd, LOCK_EX | LOCK_NB);
+#endif
+    if (rc != 0) {
+        const bool busy = errno == EWOULDBLOCK || errno == EAGAIN || errno == EACCES;
         if (busy)
             fprintf(stderr, "database %s is in use by another process (one relay, one writer per database; "
                             "to restart without downtime send SIGUSR2 to the running relay)\n", path);
+        else
+            fprintf(stderr, "cannot lock database %s: %s\n", path, strerror(errno));
         close(fd);
-        return !busy;
+        return false;
     }
     db_lock_fd = fd;
     return true;
@@ -828,7 +859,7 @@ static bool storage_init_sqlite3(const char *dsn) {
     if (!exec_or_close("COMMIT;")) return false;
     if (!ngdb_acq_schema()) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     ngdb_seq_init((int64_t) max_seq());
-    if (!ngdb_proj_schema(ngdb_proj_on)) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
+    if (!ngdb_proj_schema(ng_atomic_load(&ngdb_proj_on))) { sqlite3_close_v2(ngdb_conn); ngdb_conn = NULL; return false; }
     /* tag_index = memory: the SQL builder sees no indexed letter (its tag
      * conditions are JSON checks); storage_read.c drives tag filters from
      * memidx. tag_index = sqlite: the tag table. */

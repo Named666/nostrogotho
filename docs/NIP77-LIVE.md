@@ -55,15 +55,14 @@ earlier sessions: the sets are at most ~240 events, one round; multi-round
 behaviour with large sets is covered by tests/interop_strfry.py (local strfry)
 and tests/test_nip77.py, not by live relays.
 
-## Compatible list (`bootstrap_relays`)
+## Compatible list (`acquire_relays`)
 
 These seven were verified working with our NIP-77 initiator (read-only; do
 not re-probe them just to refresh this list). They are the default of the
-`bootstrap_relays` config key (comma- or space-separated `wss://` URLs).
-The list is the acquire / NIP-77 repair seed when `acquire_relays` is empty;
-`sync_enabled` and `acquire_repair_secs` stay off by default, so the default
-list opens no connections on its own. An explicit `acquire_relays` list
-replaces it (not merged).
+`acquire_relays` config key (comma- or space-separated `wss://` URLs).
+`acquire` and `acquire_repair_secs` stay off by default, so the default
+list opens no connections on its own. An explicit `acquire_relays` value
+replaces the default.
 
 | URL | evidence |
 |---|---|

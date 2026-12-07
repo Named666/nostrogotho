@@ -125,7 +125,7 @@ static void test_load(void) {
     f = fopen(path, "w"); CHECK(f); if (!f) return;
     for (int i = 0; i < 600; i++) fputc('x', f);
     fputs("\n", f); fclose(f);
-    CHECK(ng_config_load(&c, path, true, &e) == NG_E_INVALID && e.line == 1);   /* overlong line */
+    CHECK(ng_config_load(&c, path, true, &e) == NG_E_INVALID && e.line == 1);   /* malformed line */
     remove(path);
     ng_config_defaults(&c);
     CHECK(ng_config_load(&c, path, false, &e) == NG_OK);       /* missing, optional */
@@ -166,9 +166,9 @@ static void test_acquire(void) {
     ng_config_t c; ng_config_defaults(&c);
     int n = -1; char u[64];
     CHECK(c.acquire.enabled == 0 && c.acquire.repair_secs == 0);
-    CHECK(!strcmp(c.acquire.bootstrap, NG_BOOTSTRAP_RELAYS));
-    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT); /* off: seed is bootstrap */
-    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT);
+    CHECK(!strcmp(c.acquire.relays, NG_DEFAULT_ACQUIRE_RELAYS));
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_DEFAULT_ACQUIRE_RELAY_COUNT);
+    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_DEFAULT_ACQUIRE_RELAY_COUNT);
     CHECK(ng_config_set(&c, "acquire_relays", " ws://a:7000 ,wss://b.example/x ") == NG_OK);
     CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 2);
     CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "ws://a:7000"));
@@ -224,7 +224,7 @@ static void test_acquire(void) {
     CHECK(ng_config_set(&c, "projections", "1") == NG_OK && c.projections == 1);
 }
 
-static void test_bootstrap(void) {
+static void test_acquire_relays(void) {
     ng_config_t c; ng_config_defaults(&c);
     int n = -1; char u[64];
     static const char *expect[] = {
@@ -236,47 +236,50 @@ static void test_bootstrap(void) {
         "wss://relay.angor.io",
         "wss://relay.nos.social",
     };
-    CHECK(sizeof expect / sizeof expect[0] == NG_BOOTSTRAP_RELAY_COUNT);
-    CHECK(!strcmp(c.acquire.bootstrap, NG_BOOTSTRAP_RELAYS));
+    CHECK(sizeof expect / sizeof expect[0] == NG_DEFAULT_ACQUIRE_RELAY_COUNT);
+    CHECK(!strcmp(c.acquire.relays, NG_DEFAULT_ACQUIRE_RELAYS));
     CHECK(c.acquire.enabled == 0 && c.acquire.repair_secs == 0);
-    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT);
-    for (int i = 0; i < NG_BOOTSTRAP_RELAY_COUNT; i++)
+    CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_DEFAULT_ACQUIRE_RELAY_COUNT);
+    for (int i = 0; i < NG_DEFAULT_ACQUIRE_RELAY_COUNT; i++)
         CHECK(ng_acquire_relay(&c.acquire, i, u, sizeof u) && !strcmp(u, expect[i]));
-    CHECK(!ng_acquire_relay(&c.acquire, NG_BOOTSTRAP_RELAY_COUNT, u, sizeof u));
+    CHECK(!ng_acquire_relay(&c.acquire, NG_DEFAULT_ACQUIRE_RELAY_COUNT, u, sizeof u));
+    CHECK(ng_config_set(&c, "acquire_relay", "ws://one.example") == NG_OK &&
+          ng_acquire_check(&c.acquire, &n) == NG_OK && n == 1);
+    ng_config_defaults(&c);
 
     /* comma or whitespace separators, spaces around commas trimmed */
-    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example wss://b.example") == NG_OK);
+    CHECK(ng_config_set(&c, "acquire_relays", "wss://a.example wss://b.example") == NG_OK);
     CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 2);
     CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "wss://a.example"));
     CHECK(ng_acquire_relay(&c.acquire, 1, u, sizeof u) && !strcmp(u, "wss://b.example"));
-    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example, wss://b.example ,wss://c.example") == NG_OK);
+    CHECK(ng_config_set(&c, "acquire_relays", "wss://a.example, wss://b.example ,wss://c.example") == NG_OK);
     CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 3);
     CHECK(ng_acquire_relay(&c.acquire, 2, u, sizeof u) && !strcmp(u, "wss://c.example"));
 
-    /* acquire_relays replaces the seed; it is not merged with bootstrap */
+    /* acquire_relays replaces its default. */
     CHECK(ng_config_set(&c, "acquire_relays", "ws://127.0.0.1:1") == NG_OK);
     CHECK(ng_acquire_check(&c.acquire, &n) == NG_OK && n == 1);
     CHECK(ng_acquire_relay(&c.acquire, 0, u, sizeof u) && !strcmp(u, "ws://127.0.0.1:1"));
     CHECK(!ng_acquire_relay(&c.acquire, 1, u, sizeof u));
 
-    /* acquire = 1 with the default bootstrap is valid; empty both is not */
+    /* acquire = 1 with the default list is valid; an empty list is not. */
     ng_config_defaults(&c);
-    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_BOOTSTRAP_RELAY_COUNT);
-    CHECK(ng_config_set(&c, "bootstrap_relays", "") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire", "1") == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == NG_DEFAULT_ACQUIRE_RELAY_COUNT);
+    CHECK(ng_config_set(&c, "acquire_relays", "") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
 
     /* empty tokens, bad scheme, over-long URL, more than NG_ACQ_MAX_RELAYS */
-    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example,,wss://b.example") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
-    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://a.example,") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
-    CHECK(ng_config_set(&c, "bootstrap_relays", "https://a.example") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
-    CHECK(ng_config_set(&c, "bootstrap_relays", "wss://") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "wss://a.example,,wss://b.example") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "wss://a.example,") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "https://a.example") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "acquire_relays", "wss://") == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
     {
         char longu[NG_ACQ_MAX_URL + 16];
         memset(longu, 'x', sizeof longu);
         memcpy(longu, "wss://", 6);
         longu[NG_ACQ_MAX_URL + 1] = 0;          /* 256-byte URL */
-        CHECK(ng_config_set(&c, "bootstrap_relays", longu) == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+        CHECK(ng_config_set(&c, "acquire_relays", longu) == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
         longu[NG_ACQ_MAX_URL] = 0;              /* 255-byte URL, host present */
-        CHECK(ng_config_set(&c, "bootstrap_relays", longu) == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == 1);
+        CHECK(ng_config_set(&c, "acquire_relays", longu) == NG_OK && ng_acquire_check(&c.acquire, &n) == NG_OK && n == 1);
     }
     {
         char many[NG_ACQ_MAX_RELAYS * 16], *w = many;
@@ -286,12 +289,9 @@ static void test_bootstrap(void) {
         }
         *w = 0;
         CHECK(ng_config_set(&c, "acquire", "0") == NG_OK);
-        CHECK(ng_config_set(&c, "bootstrap_relays", many) == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_RANGE); /* cap even when off */
+        CHECK(ng_config_set(&c, "acquire_relays", many) == NG_OK && ng_acquire_check(&c.acquire, NULL) == NG_E_RANGE); /* cap even when off */
     }
-    /* a typo in unused bootstrap still fails (both lists are checked) */
-    CHECK(ng_config_set(&c, "bootstrap_relays", "http://x") == NG_OK);
-    CHECK(ng_config_set(&c, "acquire_relays", "ws://127.0.0.1:1") == NG_OK);
-    CHECK(ng_acquire_check(&c.acquire, NULL) == NG_E_INVALID);
+    CHECK(ng_config_set(&c, "bootstrap_relays", "ws://x") == NG_E_UNKNOWN);
 }
 
 static void test_duration_and_verified(void) {
@@ -333,16 +333,36 @@ static void test_duration_and_verified(void) {
     CHECK(ng_config_keep_startup(&next, &c) && next.verified.mode == NG_VERIFIED_PASSIVE);   /* startup-only: a reload keeps it */
 }
 
+static void test_relay_self_npub(void) {
+    /* Published NIP-19 npub test vector. */
+    const char hex[] = "7e7e9c42a91bfef19fa929e5fda1b72e0ebc1a4c1141673e2794234d86addf4e";
+    const char npub[] = "npub10elfcs4fr0l0r8af98jlmgdh9c8tcxjvz9qkw038js35mp4dma8qzvjptg";
+    const char uppercase[] = "NPUB10ELFCS4FR0L0R8AF98JLMGDH9C8TCXJVZ9QKW038JS35MP4DMA8QZVJPTG";
+    ng_config_t c;
+    ng_config_defaults(&c);
+    char encoded[64];
+    CHECK(ng_config_encode_npub(hex, encoded) && !strcmp(encoded, npub));
+    CHECK(ng_config_set(&c, "relay_self", npub) == NG_OK && !strcmp(c.info.self, hex));
+    CHECK(ng_config_set(&c, "relay_self", uppercase) == NG_OK && !strcmp(c.info.self, hex));
+    strcpy(encoded, uppercase);
+    encoded[62] = 'g';
+    CHECK(ng_config_set(&c, "relay_self", encoded) == NG_E_INVALID);
+    strcpy(encoded, npub);
+    encoded[62] = 'q';
+    CHECK(ng_config_set(&c, "relay_self", encoded) == NG_E_INVALID);
+}
+
 int main(void) {
     test_parse_line();
     test_parse_size();
     test_acquire();
-    test_bootstrap();
+    test_acquire_relays();
     test_keys();
     test_load();
     test_limits_and_info();
     test_duration_and_verified();
     test_mirror();
+    test_relay_self_npub();
     if (fails) { fprintf(stderr, "%d failure(s)\n", fails); return 1; }
     printf("test_config_parse: all passed\n");
     return 0;

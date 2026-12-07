@@ -388,8 +388,8 @@ typedef struct storage_context {
      * error (rolled back to before the step). interest: per relay, the
      * authors of interest (roots + their follows) whose relay evidence
      * names it, or relays [0, n_all) when none does; lists[i] malloc'd.
-     * hinted: relays (not in exclude) where most authors of interest say
-     * they write (NIP-65), wss:// only, not backing off after failures
+     * hinted: relays (not in exclude) where authors say they write (NIP-65),
+     * all known authors when roots_csv is empty; wss:// only, not backing off after failures
      * (relay_source.retry_at <= now); up to max, most authors first. */
     int (*project_step)(int max, int64_t *applied_seq);
     ng_status_t (*interest)(const char *roots_csv, int max_authors, const int64_t *relay_ids, int n_rel, int n_all,
@@ -432,6 +432,9 @@ void storage_set_search(bool on);
 /* Social projections on (change-capture triggers, rebuild when switched
  * on). Startup only, before init(). */
 void storage_set_projections(bool on);
+/* On an open read-write thread connection, install/remove projection
+ * triggers and rebuild their state for a live acquisition enable. */
+bool storage_runtime_projections(bool on);
 /* Change generations for the response cache (storage_sqlite.c): startup,
  * before the writer opens. storage_change_gen: the generation of the given
  * kinds (n = 0: of everything); equal values before two queries mean no
@@ -512,6 +515,8 @@ void storage_wal_stats(unsigned long long *commits, unsigned long long *frames);
  * deleted newest row's seq comes back; 0 = none). One consumer. */
 int64_t storage_seq_head(void);
 int64_t storage_seq_reused_take(void);
+/* Highest created_at currently stored; read during startup before workers. */
+int64_t storage_latest_created_at(void);
 
 /* COUNTs answered from a projection (storage_read.c fast paths). */
 unsigned long long storage_projection_fast_reads(void);

@@ -589,6 +589,52 @@ static unsigned char *handover_buf;               /* the previous image's connec
  * restart runs them on the watcher thread while the loops still serve; a
  * SIGTERM meanwhile ends ngws_server_run, whose own stops then wait here. */
 static pthread_mutex_t stop_mu = PTHREAD_MUTEX_INITIALIZER;
+static bool acq_ready;                 /* guarded by stop_mu */
+static bool projects_latched;          /* projection schema and thread are running */
+
+bool server_acquire_reload(const ng_config_t *next, const ng_config_t *previous) {
+    bool ok = false;
+    pthread_mutex_lock(&stop_mu);
+    if (!acq_ready) goto done;
+    storage_context_t *st = relay_core_storage();
+    if (!st) goto done;
+    bool enable_projects = next->acquire.enabled && !projects_latched;
+    if (st->thread_open && !st->thread_open(false)) goto done;
+    if (enable_projects) {
+        if (!storage_runtime_projections(true)) {
+            if (st->thread_close) st->thread_close();
+            goto done;
+        }
+        projector_configure(true);
+        if (!projector_start()) {
+            (void) storage_runtime_projections(false);
+            if (st->thread_close) st->thread_close();
+            projector_configure(false);
+            goto done;
+        }
+        projects_latched = true;
+    }
+    acquire_stop();
+    ok = acquire_prepare(&next->acquire, next->mirror) && acquire_start();
+    if (!ok) {
+        acquire_stop();               /* discard a partly prepared new setup */
+        if (!acquire_prepare(&previous->acquire, previous->mirror) || !acquire_start()) {
+            acquire_stop();
+            acq_ready = false;
+            fprintf(stderr, "config reload: could not restore the previous acquisition sessions\n");
+        }
+        if (enable_projects) {
+            projector_stop();
+            (void) storage_runtime_projections(false);
+            projector_configure(false);
+            projects_latched = false;
+        }
+    }
+    if (st->thread_close) st->thread_close();
+done:
+    pthread_mutex_unlock(&stop_mu);
+    return ok;
+}
 
 bool server_run(int port) {
     if (!relay_core_storage() || port < 0 || port > 65535) return false;
@@ -607,7 +653,7 @@ bool server_run(int port) {
     relay_core_set_publisher(ngb_writer_publish);
     relay_core_set_job_runner(ngb_writer_job);       /* NIP-86 changes: durable before the reply */
     relay_core_set_ip_sweep(sweep_ips);
-    if (acquire_fetch_enabled()) relay_core_set_fetcher(acquire_fetch);
+    relay_core_set_fetcher(acquire_fetch);
     relay_core_set_admission(core_admit);
     relay_core_set_query_bytes_max(opt.conn_outbound_max / 2);
     const char *bv = getenv("NG_BATCH_VERIFY");      /* NG_BATCH_VERIFY=0 disables (A/B benchmarks) */
@@ -656,6 +702,12 @@ bool server_run(int port) {
         if (srv && !projector_start()) { fprintf(stderr, "server: could not start the projector thread\n"); ok = false; }
         if (srv && ok && !nip_plugins_start()) ok = false;      /* background plugin work (the NIP-05 verifier) */
         if (srv && ok && !acquire_start()) { fprintf(stderr, "server: could not start the acquisition thread\n"); ok = false; }
+        else if (srv && ok) {
+            pthread_mutex_lock(&stop_mu);
+            acq_ready = true;
+            projects_latched = opt.acquire.enabled || opt.projections;
+            pthread_mutex_unlock(&stop_mu);
+        }
         if (srv && ok && segment_import_requested() && !segment_import_begin()) ok = false;   /* --segment-import */
         listen_info.loops = n_loops; listen_info.backlog = ngws_listen_backlog(&cfg);
         ok = ok && srv && ngws_server_run(srv);
@@ -663,6 +715,7 @@ bool server_run(int port) {
     }
 
     pthread_mutex_lock(&stop_mu);
+    acq_ready = false;
     nip_plugins_stop();         /* before the writer: its last job still completes */
     segment_import_stop();      /* like acquire: before the workers and writer stop (no-ops after a live restart stopped them) */
     acquire_stop();             /* its last EVENTs still reach the workers and writer */
@@ -722,6 +775,7 @@ bool server_stop_for_restart(void) {
     else if (waited_q) fprintf(stderr, "restart: handshakes and requests in flight finished in %ld ms (connections kept serving)\n", waited_q);
     if (!ngws_server_freeze(s)) return false;
     pthread_mutex_lock(&stop_mu);
+    acq_ready = false;
     long grace = env_int("NG_STOP_GRACE_MS", 1000);
     fprintf(stderr, "restart: freezing connections (stragglers get %ld ms)\n", grace);
     for (long t = 0; !ngws_server_frozen(s) && t < grace + 2000; t += 2) sleep_ms(2);

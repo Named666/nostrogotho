@@ -2,8 +2,10 @@
 """Runtime config startup regression tests (no third-party Python packages)."""
 import os
 from pathlib import Path
+import re
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import time
@@ -67,9 +69,10 @@ for text, valid, explicit in [
     ("listen_backlog = 0\n", False, True),
     ("acquire = 0\n", True, True),
     ("acquire_relays = ws://127.0.0.1:1\n", True, True),   # listed but off: no connection
-    ("acquire = 1\nbootstrap_relays =\n", False, True),    # on without any seed
-    ("acquire = 1\nbootstrap_relays = ws://127.0.0.1:1\n", True, True),  # bootstrap only; do not use the public default in tests
-    ("acquire = 1\nbootstrap_relays = wss://a.example wss://b.example\nacquire_max_connections = 2\n", True, True),
+    ("acquire = 1\nacquire_relays =\n", False, True),    # on without any seed
+    ("acquire = 1\nacquire_relays = ws://127.0.0.1:1\n", True, True),
+    ("acquire = 1\nacquire_relays = wss://a.example wss://b.example\nacquire_max_connections = 2\n", True, True),
+    ("bootstrap_relays = ws://127.0.0.1:1\n", False, True),
     ("acquire = 1\nacquire_relays = http://x\n", False, True),
     ("acquire = 2\n", False, True),
     ("acquire_relays = ws://a, ,ws://b\n", False, True),   # empty entry
@@ -78,4 +81,43 @@ for text, valid, explicit in [
      "acquire_relays = wss://r.example\n", False, True),
 ]:
     check(text, valid, explicit)
-print("PASS: 29 runtime config startup cases")
+print("PASS: 30 runtime config startup cases")
+
+
+with tempfile.TemporaryDirectory(prefix="ng-relay-identity-") as root:
+    config = Path(root) / "nostrogotho.conf"
+    key = Path(root) / "nsec.key"
+    config.write_text("relay_name = Identity test")
+    args = [BINARY, "--config", str(config), "--db", str(Path(root) / "test.sqlite"), "--port", "0"]
+    subprocess.run(args + ["--check-config"], cwd=root, check=True, capture_output=True)
+    assert not key.exists()
+
+    for first_start in (True, False):
+        log = Path(root) / "relay.log"
+        with log.open("wb") as output, subprocess.Popen(args, cwd=root, stderr=output) as proc:
+            try:
+                wait_listen(proc, log, timeout=10)
+                proc.send_signal(signal.SIGINT)
+                assert proc.wait(timeout=10) == 0
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+
+        if first_start:
+            saved_key = key.read_bytes()
+            saved_config = config.read_text()
+            assert re.fullmatch(rb"[0-9a-f]{64}\n", saved_key)
+            assert stat.S_IMODE(key.stat().st_mode) == 0o600
+            match = re.fullmatch(r"relay_name = Identity test\nrelay_self = (npub1[a-z0-9]{58})\n", saved_config)
+            assert match
+            assert match[1] in log.read_text()
+        else:
+            assert key.read_bytes() == saved_key
+            assert config.read_text() == saved_config
+            assert "Generated relay signing key" not in log.read_text()
+
+    key.unlink()
+    stopped = subprocess.run(args, cwd=root, capture_output=True, timeout=10)
+    assert stopped.returncode != 0 and b"nsec.key" in stopped.stderr and not key.exists()
+
+print("PASS: relay identity creation, persistence, and restart")

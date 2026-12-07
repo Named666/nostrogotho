@@ -631,7 +631,7 @@ static bool tag_overflow_present(void) {
  * Expired (NIP-40) and deleted events count exactly as on the generic
  * path: until their row is gone. */
 static bool followers_target(const filter_t *f, uint8_t pk[32]) {
-    if (!ngdb_proj_on || f->ids_count || f->authors_count || f->search || f->since > 0 || f->until > 0 ||
+    if (!ng_atomic_load(&ngdb_proj_on) || f->ids_count || f->authors_count || f->search || f->since > 0 || f->until > 0 ||
         f->kinds_count != 1 || f->kinds[0] != 3 || f->tags_count != 1) return false;
     const tag_t *t = &f->tags[0];
     if (t->count != 2 || !t->elements[0] || strcmp(t->elements[0], "p") != 0 || !t->elements[1] ||

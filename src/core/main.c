@@ -17,6 +17,7 @@
 #include "segment.h"
 #include "relay_core.h"
 #include <sys/stat.h>
+#include <sys/file.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <errno.h>
@@ -40,8 +41,8 @@ static bool parse_int(const char *text, int *value) {
  * Startup: read_config (defaults, file, overrides) -> apply_startup (the
  * settings read once) -> apply_policy -> ng_config_publish. A reload
  * (config_watch: file change or SIGHUP) runs the same read, keeps the
- * startup-only settings, applies the policy and publishes the new snapshot;
- * connections and subscriptions are untouched. */
+ * startup-only settings, applies the policy and publishes the new snapshot.
+ * Acquisition sessions are rebuilt when their settings change. */
 static ng_config_t cfg;                 /* the startup config (main thread) */
 static const char *config_path = "nostrogotho.conf";
 static bool config_required;
@@ -93,7 +94,7 @@ static bool apply_startup(void) {
     ng_status_t acq = ng_acquire_check(&cfg.acquire, &n_up);
     if (acq != NG_OK) {
         fprintf(stderr, "invalid acquire settings: %s (acquire = 1 needs 1..acquire_max_connections ws(s):// URLs "
-                        "in acquire_relays (or bootstrap_relays if that is empty), and acquire_reconnect_min_ms <= acquire_reconnect_max_ms)\n",
+                        "in acquire_relays, and acquire_reconnect_min_ms <= acquire_reconnect_max_ms)\n",
                 ng_status_str(acq));
         return false;
     }
@@ -107,25 +108,101 @@ static bool apply_startup(void) {
     return true;
 }
 
-/* The relay's signing key (relay-generated NIP-29 / NIP-43 events). The
- * file holds the 64-hex secret; the key never reaches a log. relay_self
- * defaults to its pubkey and must match it when set. */
+static bool create_relay_key(const char *path, bool *created) {
+    char temp[PATH_MAX + sizeof ".XXXXXX"];
+    snprintf(temp, sizeof temp, "%s.XXXXXX", path);
+    char secret[65];
+    if (!crypto_relay_key_generate(secret)) {
+        fprintf(stderr, "Failed to generate relay signing key\n");
+        return false;
+    }
+    secret[64] = '\n';
+    int fd = mkstemp(temp);          /* mode 0600 */
+    bool ok = fd >= 0;
+    if (ok) {
+        ok = write(fd, secret, sizeof secret) == sizeof secret && fsync(fd) == 0;
+        if (close(fd) != 0) ok = false;
+        if (ok) {
+            *created = link(temp, path) == 0;   /* publish only a complete key */
+            ok = *created || errno == EEXIST;
+        }
+        if (!ok) perror(path);
+        unlink(temp);
+    } else {
+        perror(path);
+    }
+    for (volatile char *p = secret; p < secret + sizeof secret; p++) *p = 0;
+    return ok;
+}
+
+static bool save_relay_self(const char *pubkey, const char *npub) {
+    int fd = open(config_path, O_WRONLY | O_APPEND | O_CREAT, 0644);
+    if (fd < 0) { perror(config_path); return false; }
+    bool ok = flock(fd, LOCK_EX) == 0;
+    if (ok) {
+        ng_config_t current;
+        ng_config_defaults(&current);
+        ok = ng_config_load(&current, config_path, true, NULL) == NG_OK;
+        if (ok && current.info.self[0]) {
+            ok = strcmp(current.info.self, pubkey) == 0;
+        } else if (ok) {
+            char line[sizeof "\nrelay_self = \n" + 63];
+            int len = snprintf(line, sizeof line, "\nrelay_self = %s\n", npub);
+            off_t end = lseek(fd, 0, SEEK_END);
+            ok = end >= 0;
+            if (ok && (write(fd, line, (size_t) len) != len || fsync(fd) != 0)) {
+                (void) ftruncate(fd, end);
+                ok = false;
+            }
+        }
+    }
+    if (close(fd) != 0) ok = false;
+    if (!ok) fprintf(stderr, "%s: failed to persist relay_self\n", config_path);
+    return ok;
+}
+
+/* Explicit paths keep their working-directory semantics. The implicit key
+ * lives beside the config, so it can be found from any working directory. */
 static bool load_relay_key(void) {
     ng_relay_info_t *info = &cfg.info;
-    if (!info->secret_key_file[0]) return true;
-    FILE *f = fopen(info->secret_key_file, "r");
-    if (!f) { perror(info->secret_key_file); return false; }
+    bool use_default = !info->secret_key_file[0], created = false;
+    char default_path[PATH_MAX];
+    const char *path = info->secret_key_file;
+    if (use_default) {
+        const char *slash = strrchr(config_path, '/');
+        size_t prefix = slash ? (size_t) (slash - config_path + 1) : 0;
+        if (prefix > sizeof default_path - sizeof "nsec.key") {
+            fprintf(stderr, "%s: default relay key path is too long\n", config_path);
+            return false;
+        }
+        memcpy(default_path, config_path, prefix);
+        memcpy(default_path + prefix, "nsec.key", sizeof "nsec.key");
+        path = default_path;
+    }
+    FILE *f = fopen(path, "r");
+    if (!f && errno == ENOENT && use_default && !info->self[0]) {
+        if (!create_relay_key(path, &created)) return false;
+        f = fopen(path, "r");
+    }
+    if (!f) { perror(path); return false; }
     char buf[130] = {0};
     size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-    fclose(f);
+    bool read_ok = !ferror(f);
+    if (fclose(f) != 0) read_ok = false;
     while (n && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) buf[--n] = '\0';
-    bool ok = crypto_relay_key_load(buf);
-    memset(buf, 0, sizeof buf);
-    if (!ok) { fprintf(stderr, "%s: not a 64-hex secp256k1 secret key\n", info->secret_key_file); return false; }
+    bool ok = read_ok && n == 64 && crypto_relay_key_load(buf);
+    for (volatile char *p = buf; p < buf + sizeof buf; p++) *p = 0;
+    if (!ok) { fprintf(stderr, "%s: could not read a 64-hex secp256k1 secret key\n", path); return false; }
     const char *pk = crypto_relay_pubkey();
     if (info->self[0] && strcmp(info->self, pk) != 0) {
-        fprintf(stderr, "relay_self does not match the key in %s (its pubkey is %s)\n", info->secret_key_file, pk);
+        fprintf(stderr, "relay_self does not match the key in %s (its pubkey is %s)\n", path, pk);
         return false;
+    }
+    if (use_default && !info->self[0]) {
+        char npub[64];
+        if (!ng_config_encode_npub(pk, npub)) return false;
+        if (created) fprintf(stderr, "Generated relay signing key in %s (relay_self = %s)\n", path, npub);
+        if (!save_relay_self(pk, npub)) return false;
     }
     snprintf(info->self, sizeof(info->self), "%s", pk);
     return true;
@@ -323,16 +400,34 @@ static void restart_begin(void) {
  * whole and the running config stays. */
 static void reload_config(void) {
     static ng_config_t next;            /* the watcher thread's scratch */
-    if (!read_config(&next) || !apply_policy(&next.policy)) {
+    if (next.acquire.filter_owned) free((void *) next.acquire.filter);
+    next.acquire.filter_owned = false;
+    if (!read_config(&next) || ng_acquire_check(&next.acquire, NULL) != NG_OK || !apply_policy(&next.policy)) {
         fprintf(stderr, "config reload: %s rejected, the running config stays\n", config_path);
         return;
     }
     server_tls_reload(&next);           /* certificate files may change without the config (renewal) */
     const ng_config_t *cur = ng_cfg();
+    if (next.acquire.filter && cur->acquire.filter &&
+        strcmp(next.acquire.filter, cur->acquire.filter) == 0) {
+        if (next.acquire.filter_owned) free((void *) next.acquire.filter);
+        next.acquire.filter = cur->acquire.filter;  /* compare filter content, not reload allocation address */
+        next.acquire.filter_owned = false;
+    }
     if (!next.info.self[0]) memcpy(next.info.self, cur->info.self, sizeof next.info.self); /* from the key */
     bool restart = ng_config_keep_startup(&next, cur);
     if (memcmp(&next, cur, sizeof next) == 0 && !restart) return;
-    if (!ng_config_publish(&next)) { fprintf(stderr, "config reload: out of memory, the running config stays\n"); return; }
+    bool acq_changed = memcmp(&next.acquire, &cur->acquire, sizeof next.acquire) != 0;
+    if (acq_changed && !server_acquire_reload(&next, cur)) {
+        (void) apply_policy(&cur->policy);
+        fprintf(stderr, "config reload: acquisition change rejected, the running config stays\n");
+        return;
+    }
+    if (!ng_config_publish(&next)) {
+        if (acq_changed) (void) server_acquire_reload(cur, &next);
+        (void) apply_policy(&cur->policy);
+        fprintf(stderr, "config reload: out of memory, the running config stays\n"); return;
+    }
     fprintf(stderr, "config reload: applied %s%s\n", config_path,
             restart ? " (changed startup-only keys take effect at the next start)" : "");
 }
@@ -409,7 +504,10 @@ static bool init_storage(const char *db_path) {
         return false;
     }
 
-    if (!load_relay_key()) return false;
+    if (!load_relay_key()) {
+        crypto_deinit();
+        return false;
+    }
     storage_context_init_sqlite3(&storage_ctx);
     if (!storage_ctx.init ||
         !storage_ctx.init(db_path ? db_path : "./nostrogotho.sqlite")) {

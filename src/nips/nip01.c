@@ -278,4 +278,3 @@ static nip_plugin_t nip01_plugin = {
 __attribute__((constructor)) static void nip01_register_at_startup(void) {
     nip_plugin_register(&nip01_plugin);
 }
-

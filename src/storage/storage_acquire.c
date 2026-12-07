@@ -214,7 +214,7 @@ ng_status_t ngdb_source_observe(const char *event_id, int64_t relay_id, int64_t 
     sqlite3_bind_int64(st, 3, now);
     ng_status_t r = step_done(st);
     /* observed-source evidence for the author (projections, Phase C) */
-    if (r == NG_OK && ngdb_proj_on) r = ngdb_observed_author(idb, relay_id, now);
+    if (r == NG_OK && ng_atomic_load(&ngdb_proj_on)) r = ngdb_observed_author(idb, relay_id, now);
     return r;
 }
 

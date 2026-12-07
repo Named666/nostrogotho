@@ -1,6 +1,7 @@
 /* acquire - integrated upstream relay ingestion (docs/ARCHITECTURE-1.md 5,
  * 5.1, Phase B). With acquire = 1 the relay subscribes to each URL of
- * acquire_relays and feeds what they send into the SAME pipeline as a
+ * acquire_relays and discovered NIP-65 write relays (within the connection
+ * budget), and feeds what they send into the SAME pipeline as a
  * client EVENT: every upstream is a connection-like producer whose
  * ["EVENT", <event>] messages its worker parses, verifies (id, BIP-340),
  * admits and hands to the single writer. The core's OK answer tells this
@@ -41,8 +42,8 @@
  * (when acquire = 1) and for the mirror lines (cfg->mirror, '\n'
  * separated). false on a bad mirror line or a database error. */
 bool acquire_prepare(const ng_acquire_t *cfg, const char *mirrors);
-/* Start the acquisition thread (after workers and writer started); no
- * thread when there is neither an acquire upstream nor a mirror line. */
+/* Start the acquisition thread (after workers and writer started). It also
+ * runs while acquisition is off, so a reload can enable it. */
 bool acquire_start(void);
 /* Close every upstream and join the thread (before the writer stops). */
 void acquire_stop(void);

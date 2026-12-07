@@ -1,5 +1,7 @@
 nob
 nob.old
+nsec.key
+nsec.key.??????
 build/
 *.sqlite
 *.sqlite-shm

@@ -18,6 +18,7 @@
 
 #include <sqlite3.h>
 #include "platform/ng_alloc.h"
+#include "platform/ng_atomic.h"
 #include "platform/ng_platform.h"
 #include "storage.h"
 
@@ -80,7 +81,7 @@ bool ngdb_acq_schema(void);
 /* Social projections (storage_project.c): tables always; change-capture
  * triggers only when enabled (rebuilding when they were absent). */
 bool ngdb_proj_schema(bool enabled);
-extern bool ngdb_proj_on;
+extern ng_atomic_bool ngdb_proj_on;
 #define PJ_MAX_FOLLOWS 20000            /* p tags taken from one kind-3 (follow_edge) */
 #define PJ_FRESH_MAX   4096             /* outbox rows a projection read checks for pending changes (else: the generic path) */
 int ngdb_project_step(int max, int64_t *applied_seq);

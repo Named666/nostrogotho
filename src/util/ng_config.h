@@ -20,6 +20,9 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include "ng_status.h"
+
+#define NG_CONFIG_MAX_LINE ((size_t) 1 << 20)
+#define NG_ACQUIRE_FILTER_MAX ((size_t) 1 << 20)
 #include "platform/ng_atomic.h"
 
 #define NG_MAX_IO_LOOPS 64      /* io_threads upper bound */
@@ -119,29 +122,28 @@ typedef struct {
  * and the relay behaves exactly as without these keys. */
 #define NG_ACQ_MAX_RELAYS 64    /* acquire_max_connections / list cap */
 #define NG_ACQ_MAX_URL 255      /* one ws(s):// entry in a relay list */
-/* Default of bootstrap_relays: NIP-77-compatible relays verified in
- * docs/NIP77-LIVE.md (read-only). Consumed as the acquire / repair seed
- * only when acquire = 1 or acquire_repair_secs > 0 and acquire_relays is
- * empty; those knobs stay off by default. */
-#define NG_BOOTSTRAP_RELAYS \
+/* Default acquisition relays: NIP-77-compatible relays verified in
+ * docs/NIP77-LIVE.md (read-only). No connection is opened unless acquire = 1. */
+#define NG_DEFAULT_ACQUIRE_RELAYS \
     "wss://offchain.pub,wss://nostr.bitcoiner.social,wss://relay.ditto.pub," \
     "wss://nostr.data.haus,wss://freelay.sovbit.host,wss://relay.angor.io," \
     "wss://relay.nos.social"
-#define NG_BOOTSTRAP_RELAY_COUNT 7
+#define NG_DEFAULT_ACQUIRE_RELAY_COUNT 7
 typedef struct {
     int enabled;                /* acquire: 0 = off (default), 1 = on */
     char relays[NG_ACQ_MAX_RELAYS * 64]; /* acquire_relays (replace) / acquire_relay (append one): comma- or space-separated URLs */
-    char bootstrap[NG_ACQ_MAX_RELAYS * 64]; /* bootstrap_relays: default seed when relays is empty */
-    char filter[480];           /* acquire_filter: NIP-01 filter JSON sent upstream ("" = all kinds) */
+    const char *filter;         /* acquire_filter: dynamically sized NIP-01 JSON */
+    bool filter_owned;          /* true for config-local allocation; snapshots clone it */
     int max_connections;        /* acquire_max_connections: upstream sockets (and relays) */
     int max_subs_per_relay;     /* acquire_max_subs_per_relay: open upstream REQs per relay */
     int queue_max;              /* acquire_queue_max: remote events waiting for the writer */
     size_t max_bytes_per_sec;   /* acquire_max_bytes_per_sec: inbound per relay, 0 = unlimited */
     int backfill_limit;         /* acquire_backfill_limit: "limit" of one backfill page */
     int backfill_jobs;          /* acquire_backfill_jobs: concurrent backfill jobs per relay */
+    int backfill_lookback_secs; /* acquire_backfill_lookback_secs: first-start history (0 = timestamp 0) */
     int reconnect_min_ms;       /* acquire_reconnect_min_ms: first reconnect delay */
     int reconnect_max_ms;       /* acquire_reconnect_max_ms: backoff cap */
-    int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: resume since = cursor - overlap */
+    int cursor_overlap_secs;    /* acquire_cursor_overlap_secs: restart since = newest stored created_at - overlap */
     /* targeted subscriptions (Phase C): authors of interest = these roots
      * and whom they follow, asked of the relays their relay evidence names */
     char interest[NG_ACQ_MAX_RELAYS * 65]; /* acquire_interest (repeatable): hex pubkeys, comma-separated */
@@ -151,7 +153,7 @@ typedef struct {
     int targeted_lookback_secs; /* acquire_targeted_lookback_secs: first since of a new author set */
     char tls_ca_file[256];      /* acquire_tls_ca_file: PEM CA bundle for wss:// ("" = the system bundle) */
     int tls_insecure;           /* acquire_tls_insecure: 1 = do not verify upstream certificates (tests only) */
-    int hinted_relays;          /* acquire_hinted_relays: extra wss:// upstreams from the NIP-65 lists of the authors of interest (default 8, 0 = off) */
+    int hinted_relays;          /* acquire_hinted_relays: extra wss:// upstreams discovered in NIP-65 lists (default 8, 0 = off) */
     int hinted_private;         /* acquire_hinted_private: 1 = hinted relays may resolve to loopback / private addresses (tests, LANs) */
     int firehose;               /* acquire_firehose: the acquire_filter live + backfill streams (1, default) or only targeted (0) */
     int fetch_misses;           /* acquire_fetch_misses: ask the upstreams for ids / profiles a REQ missed locally (1, default) */
@@ -163,14 +165,12 @@ typedef struct {
 /* Cross-key check of the acquire block (pure): NG_OK when off, or when on
  * with 1..max_connections seed URLs, each ws:// or wss:// with a host,
  * at most NG_ACQ_MAX_URL bytes, and reconnect_min_ms <= reconnect_max_ms.
- * The seed is acquire_relays if it has any entry, otherwise bootstrap_relays.
- * Both lists are validated (empty is fine). More than NG_ACQ_MAX_RELAYS
+ * The seed is acquire_relays. More than NG_ACQ_MAX_RELAYS
  * entries is NG_E_RANGE even when off. *n_relays (may be NULL) gets the
  * effective seed count. */
 ng_status_t ng_acquire_check(const ng_acquire_t *a, int *n_relays);
 
-/* Copy the i-th URL of the effective seed (acquire_relays if set, else
- * bootstrap_relays; 0-based, trimmed) into out. false when there is no
+/* Copy the i-th configured acquire_relays URL (0-based, trimmed) into out. false when there is no
  * such entry or it does not fit. */
 bool ng_acquire_relay(const ng_acquire_t *a, int i, char *out, size_t cap);
 
@@ -263,7 +263,7 @@ static inline const ng_relay_info_t *ng_info(void) { return &ng_cfg()->info; }
 bool ng_config_publish(const ng_config_t *cfg);
 
 /* Settings read once at startup (threads, budgets, storage, indexes,
- * acquire, identity keys): copy them from cur into next so a reload keeps
+ * identity keys): copy them from cur into next so a reload keeps
  * the running values. true if any of them differed (the reload reports
  * that a restart is needed for those). */
 bool ng_config_keep_startup(ng_config_t *next, const ng_config_t *cur);
@@ -281,6 +281,7 @@ ng_status_t ng_config_set(ng_config_t *cfg, const char *key, const char *value);
  * blank/comment-only line (nothing to apply), NG_E_INVALID if there is no
  * '=' or the key is empty. */
 ng_status_t ng_config_parse_line(char *line, char **key, char **value);
+bool ng_config_encode_npub(const char *hex, char out[64]);
 
 /* Decimal integer (strtoull syntax, no '-') with optional K/M/G suffix
  * (x1024^n) in [lo, hi]. false on syntax error, negative input, overflow
@@ -301,8 +302,8 @@ typedef struct {
 
 /* Read path into *cfg (start from ng_config_defaults). A missing file is
  * NG_OK when !required. Stops at the first bad line: returns its status and
- * fills *err (may be NULL); keys before it are already applied. Lines over
- * 511 bytes are NG_E_INVALID. NG_E_IO for open/read errors (errno set). */
+ * fills *err (may be NULL); keys before it are already applied. Lines longer
+ * than NG_CONFIG_MAX_LINE return NG_E_RANGE. NG_E_IO for open/read errors. */
 ng_status_t ng_config_load(ng_config_t *cfg, const char *path, bool required,
                            ng_config_error_t *err);
 

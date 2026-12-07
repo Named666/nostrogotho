@@ -166,6 +166,7 @@ bool check_event(const event_t *ev);
  * crypto_sign_event sets pubkey, id and sig of ev (any thread: the key and
  * the context are read-only after load). The
  * secret is never printed. */
+bool crypto_relay_key_generate(char seckey_hex[65]);
 bool crypto_relay_key_load(const char *seckey_hex);
 void crypto_relay_key_forget(void);
 const char *crypto_relay_pubkey(void);
